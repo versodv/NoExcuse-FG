@@ -1,122 +1,141 @@
-# AMD Radeon RX 7800 XT (RDNA 3) — FSR 4.0.2 MLFG vs. FSR 3.1.6 Benchmark, Latency & Frame Pacing Report
+# NoExcuse (`noexcuse-fg`) — Benchmarks, Pacing & Latency Report (`v1.5.6`)
 
-**Test Platform:** AMD Radeon RX 7800 XT (RDNA 3 / Navi 32, 60 CUs, DirectX 12, Hardware FP16 WMMA `16×16×16`)  
-**Wrapper Build:** RDNA 3 FP16 WMMA Optimized (`v1.0.0` baseline core — `9` zero-`alloca` WMMA kernels + hybrid occupancy-tuned fused FasterNet blocks; `v1.2.3` further expands this to `27` optimized WMMA kernels plus `2× / 3× / 4×` Multi-Frame Generation)
-
----
-
-## 1. Steady-State GPU Compute Cost & Optimization Gains (1440p, Locked Boost)
-
-Measured across all 196 dispatches at steady-state boost clock (`80` warmup + `20` averaged frames, clock-normalized against unmodified `pass190`):
-
-| Metric / Pass (1440p) | Unoptimized FP16 Island | Optimized (`v1.0.0+`) | Delta / Speedup |
-| :--- | :---: | :---: | :---: |
-| `pass156` (Stride-2 Conv, `alloca[48] → 0`) | `0.0273 ms` | **`0.0181 ms`** | **`1.51×`** |
-| `pass166` (Stride-2 Conv, `alloca[64] → 0`) | `0.0267 ms` | **`< 0.0174 ms`** | **`> 1.53×`** |
-| `pass154` (3×3 Conv, `alloca[32] → 0`) | `0.0765 ms` | **`0.0639 ms`** | **`1.20×`** |
-| `pass186` (2×2 Upsample, 4× fewer Scratch loads) | `0.0315 ms` | **`0.0274 ms`** | **`1.15×`** |
-| `pass88` (3×3 Conv, `alloca[48] → 0`) | `0.0267 ms` | **`0.0237 ms`** | **`1.13×`** |
-| `pass59` (3×3 Conv, `alloca[64] → 0`) | `0.0438 ms` | **`0.0399 ms`** | **`1.10×`** |
-| **Active GPU Compute (all 196 dispatches)** | `1.829 ms` | **`1.737 ms`** *(raw `1.805 ms`)* | **`-0.092 ms` (`-5.0%`)** |
-| **Pure End-to-End GPU Time (full boost)** | `1.987 ms` | **`1.89–2.01 ms`** | **`~5%` faster** |
-| **Numerical & Visual Accuracy (1080p PSNR vs GT `t-0.5`)** | `32.40 dB` (`0 NaN/Inf`) | **`32.40 dB` (`0 NaN/Inf`)** | **100% bit-exact** |
-
-*Extra VRAM Footprint (FSR 4.0.2 RDNA 3 FP16 Island vs Stock):* **`+32.5 MB`** (`+32 MB` FP16 shadow ScratchBuffer + `+512 KB` FP16 weights).
+This report aggregates verified real-game and synthetic measurements across **AMD RDNA 3 (`RX 7800 XT`)** and **AMD RDNA 2 (`RX 6800`)**, alongside the historical FSR 4.0.2 vs. FSR 3.1.6 baseline comparison.
 
 ---
 
-## 2. Multi-Resolution, HDR & Stress Stability (600-Frame Multi-Res Suite)
+## 1. Live Real-Game Verification — RDNA 3 (`RX 7800 XT`, `v1.5.6`, `1440p @ 240 Hz`)
 
-| Resolution / Mode | Avg Total FG Time (Cold/Variable Boost) | Locked-Boost Steady-State | Stability (`DeviceRemoved`) |
-| :--- | :---: | :---: | :---: |
-| `1920×1080` SDR | `2.79–2.83 ms` | — | `0x00000000` (Pass) |
-| `2560×1440` SDR | `3.74–3.88 ms` | **`1.89–2.01 ms`** | `0x00000000` (Pass) |
-| `2560×1440` HDR (`R16G16B16A16_FLOAT`) | `3.46–3.88 ms` | — | `0x00000000` (Pass) |
-| `2560×1440` Async Compute | `3.44–3.73 ms` | — | `0x00000000` (Pass) |
-| `3840×2160` 4K HDR10 | `5.84–6.61 ms` | — | `0x00000000` (Pass) |
+Measured on **AMD Radeon RX 7800 XT** (`2560×1440 @ 240 Hz`, RDNA 3 `NATIVE` FP16 WMMA, `54`-pass optimized kernels + Anti-Lag 2 `0x0C + 0x04` keepalive):
 
----
+### A. `v1.5.6` Multi-Game Uncapped & Auto Verification (`0` Stalls Across `117,520` Presents)
 
-## 3. Frame Pacing & GPU Saturation A/B Benchmark: FSR 4.0.2 vs. FSR 3.1.6 (1440p)
+| Game | Configuration (`Async` / `HUDLess` / `Anti-Lag 2`) | Presents | `MFG-STALL` | `2×` Out FPS | `4×` Out FPS | `6×` Out FPS (Uncapped) | Avg Jitter (`2×–6×`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **The Witcher 3: Wild Hunt** | `Async=ON` · `HUDLess=YES` · `AL2=ACTIVE` · `Fullscreen` · `VRR=OFF` | `34,629` | **`0`** *(was 12)* | `184.6 FPS` (`94%` GPU) | `334.9 FPS` (`234.8` 1%L) | **`446.4 FPS`** (`223.4` 1%L, `104.5` 0.1%L) | **`0.24–0.26 ms`** |
+| **Cyberpunk 2077** | `Async=ON` · `HUDLess=NO` · `AL2=ACTIVE` · `Borderless` | `42,696` | **`0`** *(in-game)* | `102.5 FPS` | `152.2 FPS` (`3×`) · `233.6` (`5×`) | **`267.4 FPS`** (`49.1 s` sustained) | **`0.24–0.28 ms`** |
+| **Pragmata** | `Async=OFF` · `HUDLess=YES` · `AL2=OFF` | `40,195` | **`0`** | `193.7 FPS` (`98%` GPU) | `361.5 FPS` (`0.11 ms`) | **`502.6 FPS`** (`347.1` 1%L, `94%` GPU) | **`0.11–0.19 ms`** |
 
-**Test Workload:** `~9.5 ms` synthetic AAA Direct-Queue render pass (`±6%` per-frame scene variance + `+15%` burst spikes every 37 frames), 2 frames in flight, `40` warmup + `180` measured frames on RX 7800 XT.
+- **New `Auto` Mode (*Pragmata*, `v1.5.6`):** Cleanly locked `2× → 3×` with zero gap/oscillation at **`234.8 FPS`** (`0.19 ms` jitter).
+- **Live Scale Hot-Swap (*Cyberpunk 2077*, `v1.5.6`):** 5× live Neural Scale switches completed in **`0.0 ms`**; `AUTO-HUDLESS-GUARD` latched cleanly once with zero mid-gameplay re-probe flashes.
+- **VRR-Capped Sub-Frame Precision (*Cyberpunk 2077*, `RX 7800 XT` @ 240 Hz):** **`0.03 ms`** measured sub-frame jitter in `4×` (`57.9 Base → 231.6 Out FPS`).
 
-| Scenario (1440p) | Output FG FPS | Base FPS | 1% Low (FG FPS) | Base Frametime | Avg Jitter (`\|dDT\|`) | P95 Jitter (`\|dDT\|`) | FG Queue Time | Game GPU Time | Stutter (`>1.5× / >2×`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **FSR 4.0.2** Uncapped (`Async=ON`, 99% GPU) | `174.3` | `87.2` | `89.8` | `11.47 ms` | `2.15 ms` | `8.02 ms` | `10.98 ms` | `9.28 ms` | `6 / 1` |
-| **FSR 4.0.2** Uncapped (`ForceSync`, 99% GPU) | `139.2` | `69.6` | `99.5` | `14.37 ms` | `2.53 ms` | `6.41 ms` | `3.71 ms` | `9.90 ms` | `0 / 0` |
-| **FSR 4.0.2 Paced 72 (`Async=ON`, ~88% GPU)** | **`144.1`** | **`72.0`** | **`113.8`** | **`13.89 ms`** | **`0.51 ms`** | **`3.21 ms`** | `10.81 ms` | `9.46 ms` | **`0 / 0`** |
-| **FSR 4.0.2** Paced 72 (`ForceSync`, ~88% GPU) | `143.8` | `71.9` | `87.7` | `13.91 ms` | `1.40 ms` | `4.37 ms` | `3.16 ms` | `9.82 ms` | `2 / 0` |
-| **FSR 3.1.6** Uncapped (`Async=ON`, 99% GPU) | `189.2` | `94.6` | `92.0` | `10.57 ms` | `3.83 ms` | `18.06 ms` | `9.12 ms` | `9.31 ms` | `17 / 2` |
-| **FSR 3.1.6 Paced 72 (`Async=ON`, ~85% GPU)** | **`144.0`** | **`72.0`** | **`132.4`** | **`13.89 ms`** | **`0.06 ms`** | **`0.09 ms`** | `9.63 ms` | `8.98 ms` | **`0 / 0`** |
+### B. *Resident Evil Requiem* (`1440p @ 240 Hz`, HDR10 PQ, FSR Quality `67%`, `HUDLess=YES`, `Async=OFF`)
 
-*Built-in Hybrid Sleep+Spin Pacer Precision (`TargetBaseFps=72`, 219 frames):* `Avg = 13.89 ms`, `Med = 13.89 ms`, `P95 = 13.89 ms`, `P99 = 13.89 ms`, `Max = 13.89 ms`, `Avg |dDT| = 0.00 ms`.
-
----
-
-## 4. Direct Comparison: FSR 4.0.2 MLFG (RDNA 3) vs. FSR 3.1.6 Optical Flow FG
-
-| Dimension | FSR 3.1.6 Optical Flow FG | FSR 4.0.2 MLFG (RDNA 3 FP16 WMMA) | Difference / Winner |
-| :--- | :--- | :--- | :--- |
-| **Interpolation Method** | Analytical Optical Flow + Reprojection | 196-Pass Neural Network (FP16 WMMA) | **FSR 4.0.2** (superior disocclusion & fast-motion stability) |
-| **Isolated GPU Cost (1080p cold/short run)** | `1.44–1.64 ms` | `2.63–2.89 ms` | **FSR 3.1.6** (`~1.2 ms` lighter) |
-| **Isolated GPU Cost (1440p locked boost)** | `~1.0–1.5 ms` | **`1.89–2.01 ms`** (`1.74 ms` active) | **FSR 3.1.6** (`~0.5–0.9 ms` lighter) |
-| **Uncapped Output FPS (1440p, 99% GPU)** | `189.2 FPS` (`94.6` base) | `174.3 FPS` (`87.2` base) | **FSR 3.1.6** (`+8.5%` peak FPS) |
-| **Uncapped 1% Low (1440p, 99% GPU)** | `92.0 FPS` | `89.8 FPS` | Virtually tied (`-2.4%`) |
-| **Uncapped P95 Jitter (1440p, 99% GPU)** | `18.06 ms` (`17` stutters) | **`8.02 ms`** (`6` stutters) | **FSR 4.0.2** (`2.25×` lower P95 spike under contention) |
-| **Paced 72 Output FPS (`Async=ON`)** | `144.0 FPS` | `144.1 FPS` | Tied (target locked) |
-| **Paced 72 1% Low (`Async=ON`)** | **`132.4 FPS`** | `113.8 FPS` | **FSR 3.1.6** (`+16.3%` higher 1% Low due to more GPU headroom) |
-| **Paced 72 Avg / P95 Jitter (`Async=ON`)** | **`0.06 ms / 0.09 ms`** | `0.51 ms / 3.21 ms` | **FSR 3.1.6** (both hit `0 / 0` stutters) |
-| **Additional VRAM Overhead** | Baseline | `+32.5 MB` | Negligible on 16 GB RX 7800 XT (`0.2%`) |
-| **Max Supported Resolution** | `8K+` | `4K (3840×2160)` *(auto-falls back to 3.1.6 above 4K)* | **FSR 3.1.6** for `>4K` |
-
----
-
-## 5. End-to-End Latency Breakdown (1440p, RX 7800 XT)
-
-Frame Generation inherently adds a **1× base-frame interpolation hold** (`1000 / Base_FPS`) plus any unhidden FG GPU compute or 99%-GPU render-queue backpressure:
-
-### A. Measured 1440p Contention Benchmark (`~9.5 ms` Base Render Load)
-
-| Mode | Base Frametime | FG Added Latency (Hold + Compute/Queue) | Latency Delta vs FG Off | Pacing Verdict |
-| :--- | :---: | :---: | :---: | :--- |
-| **FSR 4.0.2** Uncapped (`Async=ON`, 99% GPU) | `11.47 ms` | `~13–16 ms` *(11.5 ms hold + queue backpressure)* | `+13–16 ms` | High peak FPS (`174.3`), `8.02 ms` P95 jitter |
-| **FSR 4.0.2** Uncapped (`ForceSync`, 99% GPU) | `14.37 ms` | `~18–20 ms` *(14.4 ms hold + 3.7 ms serial FG)* | `+18–20 ms` | `0` stutters, `-20%` peak FPS, highest latency |
-| **FSR 4.0.2 Paced 72 (`Async=ON`, ~88% GPU)** | `13.89 ms` | **`~14–15 ms`** *(13.9 ms hold, no queue stall)* | **`+14–15 ms`** | **Best MLFG profile: `113.8` 1% Low, `0.51 ms` jitter, `0` stutters** |
-| **FSR 3.1.6** Uncapped (`Async=ON`, 99% GPU) | `10.57 ms` | `~12–15 ms` *(10.6 ms hold + queue backpressure)* | `+12–15 ms` | Highest peak FPS (`189.2`), `18.06 ms` P95 spike |
-| **FSR 3.1.6 Paced 72 (`Async=ON`, ~85% GPU)** | `13.89 ms` | **`~14 ms`** *(13.9 ms hold)* | **`+14 ms`** | Lowest jitter (`0.06 ms`), `132.4` 1% Low, `0` stutters |
-
-### B. Modeled AAA Game Example — Cyberpunk 2077 (1440p Ultra + FSR Quality, ~75 Native Base FPS)
-
-Modeled from measured RX 7800 XT 1440p steady-state FG GPU costs (`FSR 3.1.6 ~1.2 ms`, `FSR 4.0.2 ~1.95 ms`, `~30–40%` Async Compute overlap, `~22 ms` baseline system latency with Anti-Lag 2):
-
-| Configuration | Effective Base FPS | Output FPS | FG Compute Overhead | Est. Total System Latency | Latency Delta vs Native |
+| Mode (`RX 7800 XT`) | Output FPS | Base FPS | 1% Low | Avg Jitter | MLFG GPU Time |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Native (FG Off, Anti-Lag 2) | `75 FPS` (`13.3 ms`) | `75 FPS` | `0.0 ms` | `~22 ms` | Baseline |
-| **FSR 3.1.6 Optical Flow FG** | `~70 FPS` (`14.3 ms`) | `~140 FPS` | `~1.2 ms` | **`~37–39 ms`** | `+15–17 ms` |
-| **FSR 4.0.2 MLFG (RDNA 3 FP16 WMMA)** | `~66 FPS` (`15.1 ms`) | `~132 FPS` | **`~1.95 ms`** | **`~39–41 ms`** | `+17–19 ms` |
+| `FG=OFF` | `121.8 FPS` | `120.8 FPS` | — | `0.98 ms` | — |
+| `2×` | **`143.1 FPS`** | `71.4 FPS` | `92.9 FPS` | `0.17 ms` | `1.41 ms` |
+| `3×` (`126.0 s`) | **`215.5 FPS`** | `71.9 FPS` | `170.1 FPS` | `0.14 ms` | `1.61 ms` |
+| `4×` | **`264.7 FPS`** | `66.1 FPS` | `215.9 FPS` | **`0.10 ms`** | `1.89 ms` |
+| `5×` (`67.7 s`) | **`336.3 FPS`** | `67.3 FPS` | `232.6 FPS` | **`0.10 ms`** | `2.04 ms` |
+| `6×` (`28.1 s`) | **`381.2 FPS`** | `63.6 FPS` | `293.8 FPS` | **`0.10 ms`** | `2.29 ms` |
+| `Auto` @ 240 Hz | **`217.7 FPS`** | — | — | `0.13 ms` | `1.85 ms` |
+
+*RDNA 2 Path (`ForceRDNA2=1`, Final Boss Fight, `FAST 75%`, `0` errors):* `4×` (`184.0 s`) = **`229.2 FPS`** (`186.8` 1% Low, `0.14 ms` jitter, `2.18 ms` MLFG); `5×` = **`278.2 FPS`** (`210.4` 1% Low, `0.15 ms` jitter).
 
 ---
 
-## 6. Key Findings
+## 2. Live Real-Game Benchmarks — RDNA 2 (`RX 6800`, `1440p @ 240 Hz`)
 
-1. **Performance Gap Between FSR 4.0.2 and FSR 3.1.6 on RDNA 3 Is Small:** At steady-state 1440p boost on RX 7800 XT, optimized FSR 4.0.2 MLFG (`1.89–2.01 ms`) costs only **`~0.5–0.9 ms` more GPU time** than FSR 3.1.6 Optical Flow (`~8%` lower uncapped peak FPS, `~2 ms` extra latency) while delivering neural ML frame reconstruction.
-2. **Why 99% GPU Load Causes Pacing Jitter (Both FSR 4.0.2 and FSR 3.1.6):** Under 99% GPU saturation, Async Compute FG overlaps with the Direct render queue (`FG Queue Time` stretches from `~2.0 ms` isolated to `10.98 ms` concurrent), causing `8.02 ms` P95 jitter spikes in FSR 4.0.2 and `18.06 ms` spikes in FSR 3.1.6.
-3. **Why `Async=ON` + `TargetBaseFps` Beats `ForceSync`:** Leaving Async Compute enabled while capping base FPS **`~10%` below uncapped average** (`~85–88%` GPU utilization) preserves Async overlap while giving the GPU headroom to absorb scene spikes — boosting FSR 4.0.2 **1% Low by `+26.7%` (`89.8 → 113.8 FPS`)**, reducing average jitter by **`4.2×` (`2.15 → 0.51 ms`)**, and eliminating stutters (`0 / 0`) without the `-20%` peak FPS penalty or `+4 ms` serial latency penalty of `ForceSync`.
+Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 240 Hz`, FSR 4 Balanced `59%`, `RT=OFF`, `Async=ON`, `Anti-Lag 2=ACTIVE`, `v1.5.4–v1.5.5` baseline):
+
+### A. 4-Profile Performance Scaling (`NATIVE` → `QUALITY` → `BALANCED` → `FAST 75%` / `FAST 50%`)
+
+| Profile (`RDNA2Int8`) | `2×` MLFG GPU (vs `NATIVE`) | `2×` Out FPS & Jitter | `4×` MLFG GPU / Out FPS | `6×` MLFG GPU / Out FPS | `Auto` @ 240 Hz |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`NATIVE`** (`0`) | `7.14 ms` (`1.00×`) | `143.3 FPS` (`71.7` base) | `7.30 ms` | `7.55 ms` | `211.2 FPS` (`107.9` 1%L · `0.34 ms`) |
+| **`QUALITY`** (`1`) | **`5.76 ms`** (`-19.7%`, `1.24×`) | `150.3 FPS` | — | — | **`219.2 FPS`** (`137.6` 1%L · `0.30 ms`) |
+| **`BALANCED`** (`2`) | **`4.36 ms`** (`-38.9%`, `1.64×`) | `169.1 FPS` (`84.5` base) | **`4.98 ms`** | **`5.26 ms`** | `218.3 FPS` (`127.7` 1%L · `0.35 ms`) |
+| **`FAST 75%`** (`3`) | **`3.30 ms`** (**`-53.8%`**, `2.16×`) | **`207.4 FPS`** (`0.22 ms`) | **`3.90 ms`** / **`311.2 FPS`** (`0.17 ms`) | **`4.43 ms`** / **`340.7 FPS`** | **`224.5 FPS`** (**`172.5` 1%L `+59.9%`** · **`0.16 ms`**) |
+| **`FAST 50%`** (`3`) | **`2.81 ms`** (**`-60.6%`**, `2.54×`) | **`244.7 FPS`** (`0.20 ms`) | **`3.35 ms`** | **`4.15 ms`** / **`398.1 FPS`** (`241.5` 1%L) | Verified live at `99% GPU` (`2.98–3.01 ms`) |
+
+### B. Fixed-Scene Zero-Restart Live Hot-Swap (`RX 6800`, Stationary Camera, `94–99% GPU`)
+*Cyberpunk 2077 `2560×1440`, FSR 4 Quality `67%`, `2×`, `VRR=OFF`, `110+` live hot-swaps (`97,463` presents, `0` errors, `0 MB` VRAM drift):*
+
+| Live Profile (Zero Restart) | Base FPS (`ms`) | Out FPS (`ms`) | `MLFG` GPU (`ms`) | Net Gain vs `NATIVE` |
+| :--- | :---: | :---: | :---: | :---: |
+| **`NATIVE (SW-WMMA)`** | `62.9` (`15.9 ms`) | `125.8` (`8.0 ms`) | `7.73 ms` | Baseline |
+| **`QUALITY (INT8 DYN)`** | `66.7` (`15.0 ms`) | `133.5` (`7.5 ms`) | `6.00 ms` | **`-22.4%` MLFG** · `+6.1%` FPS |
+| **`BALANCED (INT8 HYB)`** | `69.0–69.4` (`14.0–14.5 ms`) | `138.0–138.7` (`7.2 ms`) | `5.06–5.78 ms` | **`-25%`–`-35%` MLFG** · `+9.7%` FPS |
+| **`FAST (75% INT8)`** | `72.6` (`13.8 ms`) | `145.1` (`6.8 ms`) | `4.28 ms` | **`-44.6%` MLFG** · **`+15.3%` FPS** |
+| **`FAST (50% INT8)`** | **`77.0`** (`13.0 ms`) | **`154.0`** (`6.5 ms`) | **`3.06–3.19 ms`** | **`-60.4%` MLFG (`2.53×`)** · **`+22.4%` FPS** |
+
+---
+
+## 3. Image Quality (PSNR) & Sustained 1440p GPU Timing (`RX 7800 XT`)
+
+### A. 4-Scene OOD OutRGB PSNR vs. RDNA 3 HW-WMMA Reference (`ood_psnr.exe`, `2560×1440`)
+
+| Profile | Normal SDR | OOD Night | OOD HDR 1000-nit | OOD FastMotion |
+| :--- | :---: | :---: | :---: | :---: |
+| **`RDNA2 NATIVE`** (`100%`, stock AMD I/O) | **`49.32 dB`** | **`49.74 dB`** | **`48.77 dB`** | `24.49 dB` |
+| **`RDNA2 QUALITY`** (`100%`, `47/78` DP4A) | **`41.23 dB`** | **`39.85 dB`** | **`39.60 dB`** | **`19.80 dB`** |
+| **`RDNA2 BALANCED`** (`100%`, Hybrid INT8) | **`35.28 dB`** | **`35.57 dB`** | **`36.12 dB`** | **`16.79 dB`** |
+| **`RDNA2 FAST 75%`** (`75%` neural + 100% `pass190`) | `26.05 dB` | `27.32 dB` | `19.98 dB` | `8.29 dB` |
+| **`RDNA2 FAST 50%`** (`50%` neural + 100% `pass190`) | `26.96 dB` | `24.83 dB` | `19.00 dB` | `9.46 dB` |
+
+### B. Sustained Isolated `FG_ONLY` 1440p GPU Timing (`RX 7800 XT`, `54`-pass RDNA 3 vs RDNA 2 Profiles)
+
+| Backend / Profile | Sustained `FG_ONLY` (1440p) | Notes |
+| :--- | :---: | :--- |
+| **`RDNA3 NATIVE`** (`100%`, `54`-pass HW-WMMA) | **`1.36 ms`** | Down from `1.987 ms` unoptimized (`1.46×` faster) |
+| **`RDNA2 NATIVE`** (`100%`, FP16 SW-WMMA) | `2.24 ms` | Exact FP16 reference (`49.32 dB` SDR) |
+| **`RDNA2 QUALITY`** (`100%`, Dynamic INT8) | `2.14 ms` | `47/78` DP4A passes |
+| **`RDNA2 BALANCED`** (`100%`, Hybrid INT8) | `1.93–2.06 ms` | Full `100%` neural resolution |
+| **`RDNA2 FAST 75%`** (`75%` + 100% `pass190`) | **`1.41 ms`** | Matches RDNA 3 NATIVE compute time |
+| **`RDNA2 FAST 50%`** (`50%` + 100% `pass190`) | **`1.14 ms`** | Maximum GPU headroom |
+
+*Note: Measured metrics use PSNR, MAE, and `ID3D12QueryHeap` GPU timestamps. SSIM/FLIP, temporal stability, and per-tile PSNR are not yet formally measured.*
+
+---
+
+## 4. Synthetic DX12 Verification Suite (`v1.5.6`)
+
+| Test Suite | Target Path | Result |
+| :--- | :--- | :--- |
+| `test_mfg_swapchain.exe` (`6×` + Hot-Swap + `ResizeBuffers`) | RDNA 3 (`RX 7800 XT`) | **`ALL_TESTS_PASSED`** (`fgCallbacks=136`, `devRem=0x00000000`, `rc=0`) |
+| `test_mfg_swapchain.exe` (`FAST` + Hot-Swap + `ResizeBuffers`) | RDNA 2 (`ForceRDNA2=1`, `RDNA2Int8=3`) | **`ALL_TESTS_PASSED`** (`fgCallbacks=136`, `devRem=0x00000000`, `rc=0`) |
+| `test_cross_engine_stress.exe` (`15` isolated edge-case suites) | RDNA 3 & RDNA 2 | **`15/15 PASS`** (`0` crashes, `0` D3D12 errors; covers HDR10/scRGB, DRS, odd/ultrawide/>4K, `1080p @ 50%` fallback, broken HUDLess `6×`, GoT `6×`) |
+
+---
+
+## 5. Historical Baseline: FSR 4.0.2 MLFG vs. FSR 3.1.6 Optical Flow (`RX 7800 XT`, `v1.0.0` Core)
+
+*Controlled synthetic AAA Direct-Queue contention benchmark (`~9.5 ms` base render pass, `±6%` variance + `+15%` spikes every 37 frames, 2 frames in flight, `1440p`, `v1.0.0` `1.89–2.01 ms` core; note that `v1.5.6` RDNA 3 core is further reduced to `~1.36 ms`):*
+
+| Scenario (1440p) | Output FG FPS | Base FPS | 1% Low (FG FPS) | Avg Jitter (`\|dDT\|`) | P95 Jitter (`\|dDT\|`) | Stutter (`>1.5× / >2×`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **FSR 4.0.2** Uncapped (`Async=ON`, 99% GPU) | `174.3` | `87.2` | `89.8` | `2.15 ms` | `8.02 ms` | `6 / 1` |
+| **FSR 4.0.2** Uncapped (`ForceSync`, 99% GPU) | `139.2` | `69.6` | `99.5` | `2.53 ms` | `6.41 ms` | `0 / 0` |
+| **FSR 4.0.2 Paced 72 (`Async=ON`, ~88% GPU)** | **`144.1`** | **`72.0`** | **`113.8`** | **`0.51 ms`** | **`3.21 ms`** | **`0 / 0`** |
+| **FSR 3.1.6** Uncapped (`Async=ON`, 99% GPU) | `189.2` | `94.6` | `92.0` | `3.83 ms` | `18.06 ms` | `17 / 2` |
+| **FSR 3.1.6 Paced 72 (`Async=ON`, ~85% GPU)** | **`144.0`** | **`72.0`** | **`132.4`** | **`0.06 ms`** | **`0.09 ms`** | **`0 / 0`** |
+
+- **Key Takeaway:** Under 99% GPU saturation, FSR 4.0.2 exhibited `2.25×` lower P95 jitter spikes than FSR 3.1.6 (`8.02 ms` vs. `18.06 ms`), and keeping ~10% GPU headroom (`Async=ON` + VRR/Base cap) eliminated stutters (`0 / 0`) while boosting 1% Low by `+26.7%`.
+
+---
+
+## 6. Multi-Resolution & HDR Stability (`RX 7800 XT`, 600-Frame Suite)
+
+| Resolution / Mode | Stability (`DeviceRemoved`) |
+| :--- | :---: |
+| `1920×1080` SDR | `0x00000000` (Pass) |
+| `2560×1440` SDR & HDR (`R16G16B16A16_FLOAT`) | `0x00000000` (Pass) |
+| `2560×1440` Async Compute | `0x00000000` (Pass) |
+| `3840×2160` 4K HDR10 | `0x00000000` (Pass) |
 
 ---
 
 ## 7. Input Latency (Hardware Measurement Template — Anti-Lag 2 ON vs. OFF)
 
-> Real click-to-photon hardware input latency measurements (`2× / 3× / 4×` with Anti-Lag 2 toggled) have **not** yet been formally captured. Rows below are intentionally left blank (`TODO`) until measured with hardware instrumentation (e.g., PresentMon PCL / AMD FLM / LDAT).
+> Real click-to-photon hardware input latency measurements (`2×–6×` with Anti-Lag 2 toggled) have **not** yet been formally captured. Rows below are intentionally left blank (`TODO`) until measured with hardware instrumentation (e.g., PresentMon PCL / AMD FLM / LDAT).
 
 | Mode | Anti-Lag 2 | Measurement Method | Tool | Result (ms) |
 | :--- | :---: | :--- | :--- | :---: |
-| `FG OFF` (Baseline) | OFF | `TODO` | `TODO` | `TODO` |
-| `FG OFF` (Baseline) | ON | `TODO` | `TODO` | `TODO` |
-| `2×` | OFF | `TODO` | `TODO` | `TODO` |
-| `2×` | ON | `TODO` | `TODO` | `TODO` |
-| `3×` | OFF | `TODO` | `TODO` | `TODO` |
-| `3×` | ON | `TODO` | `TODO` | `TODO` |
-| `4×` | OFF | `TODO` | `TODO` | `TODO` |
-| `4×` | ON | `TODO` | `TODO` | `TODO` |
+| `FG OFF` (Baseline) | OFF / ON | `TODO` | `TODO` | `TODO` |
+| `2×` | OFF / ON | `TODO` | `TODO` | `TODO` |
+| `3×` | OFF / ON | `TODO` | `TODO` | `TODO` |
+| `4×` | OFF / ON | `TODO` | `TODO` | `TODO` |
+| `5×` | OFF / ON | `TODO` | `TODO` | `TODO` |
+| `6×` | OFF / ON | `TODO` | `TODO` | `TODO` |
