@@ -1,64 +1,128 @@
 # NoExcuse
 
-**NoExcuse (`noexcuse-fg`) — ML Frame Generation (2×–6×) for RDNA 4, 3, and 2**
+**FSR 4 ML Frame Generation (`Auto` & `2×–6×`) for AMD RDNA 4, RDNA 3, and RDNA 2 — No OptiScaler Required**
 
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-fg?label=Release&color=c266fa)](https://github.com/versodv/noexcuse-fg/releases/latest)
 [![CI Build & Audit](https://github.com/versodv/noexcuse-fg/actions/workflows/ci.yml/badge.svg)](https://github.com/versodv/noexcuse-fg/actions/workflows/ci.yml)
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20DX12-0078D6)](README.md)
 
-**NoExcuse** (`noexcuse-fg`) is a source-available DirectX 12 wrapper and Multi-Frame Generation engine (`Auto`, `2×`–`6×`) for AMD FidelityFX FSR 4.0.2 MLFG, built without requiring OptiScaler. It targets single-player PC gamers using AMD RDNA 4, RDNA 3/3.5, and RDNA 2 GPUs on Windows 10 or Windows 11. To use it, you need the release archive (`amd_fidelityfx_framegeneration_dx12.dll`, `~4.9 MB`) and your own user-supplied official AMD FSR 4.0.2 DLL.
+**NoExcuse** (`noexcuse-fg`) brings AMD FSR 4.0.2 Machine-Learning Frame Generation and smooth **`Auto` / `2×–6×` Multi-Frame Generation** to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean in-game `[Home]` menu and one-click installer.
 
 > [!NOTE]
-> **`NoExcuse v1.5.6` Stable Released:**
-> - **AMD Anti-Lag 2 (`amdxc64.dll` Delag) 6× Uncapped Stall Fix (`0x0C + 0x04` keepalive):** Eliminates recurring `100 ms / 200 ms` freezes in `6×` uncapped gameplay (`450–690 FPS`, `VRR=OFF`, **zero FPS cap required**) — verified live across *The Witcher 3* (`0` stalls, `446.4 FPS @ 6×`, `0.24 ms` jitter), *Cyberpunk 2077* (`0` in-game stalls, `267.4 FPS @ 6×`), and *Pragmata* (`0` stalls, `502.6 FPS @ 6×`, `0.13 ms` jitter).
-> - **New `Auto` Mode (formerly `DFG`):** Replaces the old 10% base-preservation gap with a **zero-gap fixed-multiplier tier model** (`<96%` Step-UP / `≥103%` Step-DOWN with `+7%` hysteresis) for locked, jitter-free dynamic scaling (`0.19 ms` jitter in *Pragmata*), renamed to **`Auto`** across all 5 overlay themes & INI (`FrameGenMode=AUTO`; `DFG` stays backward-compatible).
-> - **RDNA 2 `FAST` (`RDNA2Int8=3`) Stability, Live Hot-Swap & Shader Pack Fixes:** Fixes `FAST` crashes and FPS drops (`patch_rdna2_fast_swm` Stage-2 + `gen_rdna2_conv`, async PSO prep, `1080p @ 50%` safe fallback, `15/15` cross-engine stress pass).
-> - **Cross-Engine Pacing & Zero-Hitch Upgrades:** Fixes *Cyberpunk 2077* `3×–6×` sawtooth (`fifo=1/2` lock) & `AUTO-HUDLESS-GUARD` mid-gameplay re-probe, *Ghost of Tsushima* `5×/6×` Anti-Lag 2 pacer stalls, RE Engine early-dispatch `pushFgPair` queueing (*Pragmata*), background `pass190` PSO prewarm (zero mode-switch hitches), and newer `%LOCALAPPDATA%` shader pack priority.
-> - **Upgrade Note:** Includes all `v1.5.5.7` features (Zero-Touch Monolithic Multi-Proxy preserving Adrenalin FSR 4 Upscaler, split `pass190_multi` + `u7` `rw_ghostMask`, 5-theme TrueType DX12 overlay, Tear-Free Mailbox). Re-run `install_game.bat` to update (`v1.5.6` triggers a one-time ~20 s shader pack refresh on RDNA 2/3 to include the fixed RDNA 2 shaders; RDNA 4 skips compilation). Download from [Releases](https://github.com/versodv/noexcuse-fg/releases).
+> **What's New in [`v1.5.6`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.6):**
+> - **Smooth `6×` With Anti-Lag 2 (No FPS Cap Needed):** Fixed recurring freezes in uncapped `6×` gameplay with AMD Anti-Lag 2 enabled (verified with zero stalls at `446 FPS` in *The Witcher 3*, `502 FPS` in *Pragmata*, and `267 FPS` in *Cyberpunk 2077*).
+> - **New `Auto` Mode (formerly `DFG`):** Automatically picks and locks the best `2×–6×` multiplier for your monitor or target FPS with zero-jitter pacing — renamed to **`Auto`** across all 5 overlay themes.
+> - **RDNA 2 `FAST` Stability & Cross-Engine Fixes:** Fixed RDNA 2 `FAST` crashes/slowdowns, smoother mode switching with zero hitches, and improved frame pacing in *Cyberpunk 2077*, *Ghost of Tsushima*, and *Pragmata*.
+> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.6` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.6) *(triggers a one-time ~20 s shader refresh on RDNA 2/3; RDNA 4 needs no shader build)*.
 
 > [!CAUTION]
-> **Single-Player Only — Anti-Cheat Warning:** This project uses DLL proxying, DirectX 12 PSO/SwapChain hooking, and runtime in-memory patching. Do not use it in online or multiplayer games protected by anti-cheat software (Easy Anti-Cheat, BattlEye, Ricochet, Vanguard, VAC, etc.), as it may trigger detection and result in a permanent account ban.
-
-> [!IMPORTANT]
-> **Source-Only & Zero AMD Binaries:** Neither this repository nor its binary releases contain any AMD DLLs, neural weights, or derived DXIL shaders. On RDNA 3/3.5 and RDNA 2, local shader packs (`rdna3_island.bin`, `rdna2_shaders.bin`, `rdna2_int8_shaders.bin`, `rdna2_int8_static_shaders.bin`) are compiled on your PC by `setup_shaders.bat` from your own official AMD FSR 4.0.2 DLL.
+> **Single-Player Games Only:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
 
 ---
 
-## Highlights
-
-| Feature | Summary |
-| :--- | :--- |
-| RDNA 4 Native Backend | Detects hardware FP8 WMMA GPUs and runs native AMD MLFG with our `Auto / 2×–6×` MFG layer using no shader packs (tested on RX 9070 XT — works, no logs yet). |
-| RDNA 3 / 3.5 Backend | Converts FP8 island weights to FP16 on a shadow buffer and replaces hot passes with hardware FP16 WMMA kernels. |
-| RDNA 2 Backend & Live Profiles | Compiles DXIL MLFG passes into 4 zero-restart hot-swappable profiles: `NATIVE` (FP16 SW-WMMA), `QUALITY` (Dynamic INT8), `BALANCED` (Hybrid INT8), and `FAST` (`75%` / `50%` Scaled Neural + 100% full-res `pass190`). |
-| Multi-Frame Generation (`Auto / 2×–6×`) | Automatically locks the optimal fixed multiplier (`Auto` tier model, zero-gap `+7%` hysteresis) or runs fixed `2×` through `6×` multipliers with lazy VRAM ring allocation and background `pass190` PSO prewarm. |
-| Uniform `1/N` Early-G0 Pacer | Patches all 5 FSR 4.0.2 SwapChain pacer copies with 12 DXGI backbuffers and Early-G0 deadline pacing to keep frame delivery even (`0.11–0.28 ms` jitter across `2×–6×`). |
-| Auto / Off / Manual VRR Cap | Cycles live between monitor refresh auto-tracking (`AUTO`), uncapped output (`OFF`), and a manual `30–600 Hz` ceiling (`MAN`). |
-| AMD Anti-Lag 2 Interop | Uses `0x0C + 0x04` sub-frame keepalive on extra interpolated presents so Anti-Lag 2 keeps exact 1:1 stock cadence with zero `100 ms` Delag fence stalls even at uncapped `450–690 FPS` `6×`. |
-| In-Game DX12 Overlay (`Home`) | Interactive top-right profile button (live zero-restart `NATIVE / QUALITY / BALANCED / FAST [75% ↔ 50%]` on RDNA 2; `NATIVE` on RDNA 3/4), multiplier pills, frame timings, HDR transfer handling, GPU timestamps, and `COLLECT LOG [ENTER]`. |
-| DX12 Game Hook & OS Support | Intercepts standard and monolithic FidelityFX DX12 layouts, unlocks Windows 10, verifies `_orig.dll`, and includes a `>4K` safety guard. |
-
-### Live In-Game Showcase (RX 7800 XT @ 1440p — Crimson Desert)
+## Live In-Game Preview
 
 <p align="center">
   <img src="docs/images/crimson_desert_mfg_preview.webp" alt="Crimson Desert live 2x to 6x Multi-Frame Generation preview on RX 7800 XT 1440p" width="800">
 </p>
 
-*Live `2× → 4× → 5× → 6×` Multi-Frame Generation switching in Crimson Desert (`2560×1440`, RX 7800 XT, `RDNA3 FP16 NATIVE`) with the interactive `[Home]` DX12 overlay.*
+*Switching live from `2× → 4× → 5× → 6×` in **Crimson Desert** (`1440p`, RX 7800 XT) using the built-in `[Home]` overlay.*
 
 <p align="center">
   <img src="docs/images/crimson_desert_2x_4x_5x_6x_grid.jpg" alt="Crimson Desert 2x, 4x, 5x, and 6x live HUD comparison grid on RX 7800 XT 1440p" width="880">
 </p>
 
-*Side-by-side live `[Home]` overlay captures on RX 7800 XT (`2560×1440`, FSR Quality, Anti-Lag 2 active): **`2×` (`133.2 FPS`, `1.54 ms` MLFG)** · **`4×` (`223.5 FPS`, `1.97 ms` MLFG)** · **`5×` (`281.5 FPS`, `2.23 ms` MLFG)** · **`6×` (`287.4 FPS`, `2.63 ms` MLFG)**.*
-
-> [!NOTE]
-> The animated preview and screenshots above were recorded live via **AMD Radeon ReLive (`1440p @ 120 FPS AV1`)**; real in-game FPS and frame pacing without screen recording overhead are higher, and the embedded WebP preview is compressed to `20 FPS` for GitHub README size limits.
+*Side-by-side live captures on RX 7800 XT (`1440p`, FSR Quality, Anti-Lag 2 ON): **`2×` (`133.2 FPS`)** · **`4×` (`223.5 FPS`)** · **`5×` (`281.5 FPS`)** · **`6×` (`287.4 FPS`)**. Recorded via AMD Radeon ReLive (real gameplay FPS without recording overhead is higher).*
 
 ---
 
-## Architecture Overview
+## Quick Install (3 Steps — No Technical Setup)
+
+> Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
+
+1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.6-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
+2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
+   - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer automatically locates your official AMD FSR 4.0.2 DLL (or guides you to download the official AMD FidelityFX SDK) and prepares your local shader cache once.
+   - **Game setup:** Pick your game from the detected list (Steam, Epic, GOG, Xbox, or any folder). Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
+   - **Adrenalin FSR 4 Upscaler Preserved:** Single-DLL FSR 3.1 games use Zero-Touch mode so AMD Adrenalin's native FSR 4 Upscaler upgrade keeps working alongside NoExcuse Frame Generation.
+3. **Play:** Launch your game, turn on **FSR Frame Generation** in the game's graphics settings, and press **`Home`** to control everything live!
+
+---
+
+## Key Features
+
+- **Supports RDNA 4, RDNA 3 / 3.5 & RDNA 2:** Works across RX 9000, RX 7000, ROG Ally / handheld RDNA 3/3.5 APUs, and RX 6000 GPUs on Windows 10 & Windows 11.
+- **`Auto` & Fixed `2×–6×` Multi-Frame Generation:** Let **`Auto`** dynamically pick the right multiplier to fill your monitor's refresh rate, or lock **`2×`, `3×`, `4×`, `5×`, or `6×`** manually.
+- **In-Game `[Home]` Menu (5 Modern Themes):** Switch multipliers, VRR cap (`AUTO / OFF / MANUAL`), tear-free mode, UI themes (`Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`), and RDNA 2 speed profiles **live without restarting the game**.
+- **Anti-Lag 2, VRR & HDR Ready:** Works smoothly with AMD Anti-Lag 2 (even uncapped at `6×`), FreeSync / VRR displays, HDR10 / scRGB, and games with or without a HUDLess buffer.
+- **Built-In FPS Counter & Benchmark Tool:** Press **`PageUp`** for a clean 1-line FPS + FG frame-time HUD, or **`F7`** to record a full multi-mode benchmark report.
+
+### RDNA 2 Live Speed Profiles (RX 6000)
+
+On RDNA 2, press `Home` → `↑` to switch between 4 profiles **live in-game with zero restart** *(RDNA 3 and RDNA 4 run in `NATIVE` mode automatically)*:
+
+| Profile | Best For | RX 6800 (`1440p` Cyberpunk 2077) |
+| :--- | :--- | :--- |
+| **`FAST 75%`** *(Default ≤1440p)* | Best everyday balance — huge speedup while keeping crisp full-res final output | `3.30 ms` (`2×`: `207 FPS` · `4×`: `311 FPS`) |
+| **`FAST 50%`** *(Default 4K / Live Toggle)* | Maximum FPS for 4K, `240–360 Hz` `4×–6×`, or RX 6600–6700 XT | `2.81 ms` (`2×`: `245 FPS` · `6×`: `398 FPS`) |
+| **`BALANCED`** | High speed at full `100%` internal neural resolution | `4.36 ms` (`2×`: `169 FPS`) |
+| **`QUALITY`** | Near-native image fidelity at `100%` resolution | `5.76 ms` (`2×`: `150 FPS`) |
+| **`NATIVE`** | Exact FP16 reference quality | `7.14 ms` (`2×`: `143 FPS`) |
+
+---
+
+## Tested Games & Hardware
+
+Only games and GPUs backed by real test logs are listed as **Tested**:
+
+| Game | Tested GPUs | Working Modes | Verified Highlights (`1440p` @ 240 Hz) |
+| :--- | :--- | :---: | :--- |
+| **Cyberpunk 2077** | RX 7800 XT, RX 6800, RX 6700 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `0` in-game stalls, `267 FPS @ 6×` (`0.25 ms` jitter) on RX 7800 XT; `398 FPS @ 6×` (`FAST 50%`) on RX 6800 |
+| **The Witcher 3: Wild Hunt** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `VRR=OFF`, `0` stalls across `34,629` presents, `446 FPS @ 6×` (`0.24 ms` jitter) |
+| **Pragmata** | RX 7800 XT | `Auto / 2×–6×` | `0` stalls across `40,195` presents, **`502 FPS @ 6×`** (`0.13 ms` jitter), `Auto 235 FPS` (`0.19 ms`) |
+| **Ghost of Tsushima** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `HUDLess=YES`, `5×/6×` pacing verified in `v1.5.6` |
+| **Crimson Desert** | RX 7800 XT | `Auto / 2×–6×` | FSR Quality, Anti-Lag 2 ON, smooth `2×–6×` |
+| **Resident Evil Requiem** | RX 7800 XT (RDNA 3 & RDNA 2 mode) | `Auto / 2×–6×` | HDR10 PQ, `381 FPS @ 6×` (`0.10 ms` jitter) on RDNA 3; `278 FPS @ 5×` in RDNA 2 `FAST 75%` |
+
+- **RDNA 4 (`RX 9070 XT`):** Confirmed working by community testing; formal telemetry logs welcome via [RDNA 4 Test Report](.github/ISSUE_TEMPLATE/rdna4_test_report.yml).
+- **Other RX 7000 / RX 6000 / Handheld APUs:** Supported — community reports welcome!
+
+---
+
+## In-Game Controls
+
+| Key | Action |
+| :--- | :--- |
+| **`Home`** *(configurable via `MenuKey`)* | Open / close the in-game overlay menu |
+| **`↑` / `↓` / `←` / `→` & `Enter`** | Navigate menu, switch `Auto / 2×–6×`, cycle `VRR CAP`, or live-switch RDNA 2 profiles |
+| **`F12` / `F9` / `F10` / `F11`** | Instant hotkeys: `F12` = **Auto**, `F9` = **2×**, `F10` = **3×**, `F11` = **4×** (`Shift+F10` = **5×**, `Shift+F11` = **6×**) |
+| **`PageUp`** *(or `F8`)* | Toggle compact 1-line FPS & FG latency counter |
+| **`F7`** | Start / stop benchmark recording (saves CSV + summary report) |
+| **`Home` → `COLLECT LOG`** | Create a single support log file (`mlfg_log_*.txt`) when reporting an issue |
+
+---
+
+## Safety, Privacy & Transparency
+
+- **Zero AMD Binaries Distributed:** Neither this repository nor any release ZIP contains AMD DLLs, neural weights, or derived shaders. Local shader packs are built on your own PC from your own official AMD FSR 4.0.2 DLL.
+- **100% Local — Zero Network Calls:** Logs, benchmark reports, and `COLLECT LOG` snapshots never leave your PC. You can also disable telemetry (`Telemetry=0`) or logging (`DisableLog=1`) in `rdna3_mlfg.ini`.
+- **Verifiable Builds & VirusTotal:** Every release is compiled publicly on GitHub Actions from this source code with per-release `SHA256SUMS.txt` and VirusTotal links on the [Releases](https://github.com/versodv/noexcuse-fg/releases) page.
+
+---
+
+## For Developers & Technical Deep-Dive
+
+Want to inspect the architecture, detailed benchmarks, or compile from source?
+
+- **Architecture & Hook Internals:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Detailed Benchmarks & Latency Reports:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+- **Full Technical Release Notes:** [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)
+
+<details>
+<summary><b>Architecture Diagram, Building From Source & Repository Layout</b></summary>
+
+### Architecture Overview
 
 ```mermaid
 flowchart TB
@@ -75,115 +139,7 @@ flowchart TB
     MFG --> UI["src/mfg_overlay.h\nDX12 Compute [Home] UI"]
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for memory layouts, pass/kernel counts, DXIL-to-HLSL lowering, SwapChain hook paths, `bcrypt.dll` verification, and Anti-Lag 2 protocol details.  
-See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for RX 7800 XT 1440p measurements comparing FSR 4.0.2 MLFG vs FSR 3.1.6 and the hardware input-latency template.
-
----
-
-## Quick Installation (No Compiler Required)
-
-1. Download the latest release archive (`noexcuse-fg-v1.5.6-release.zip`) from [Releases](https://github.com/versodv/noexcuse-fg/releases) and extract it to a folder such as `C:\NoExcuse\`.
-2. Double-click `install_game.bat` (or drag your game folder onto it):
-   - **Step 1 (Automatic once per PC):** Checks your GPU and `%LOCALAPPDATA%\RDNA3-MLFG\` cache. On **RDNA 4 (RX 9000)**, shader compilation is skipped automatically. On **RDNA 3/3.5 & RDNA 2**, existing `v1.5.6` shader packs are reused automatically (`v1.5.5.x` and earlier trigger an automatic one-time ~20 s pack refresh to `v1.5.6`); on a fresh PC, it scans Steam, Epic Games, GOG, XboxGames, and Downloads/Desktop (`.dll` & AMD SDK `.zip`) for your official AMD FSR 4.0.2 (`~28.3 MB`) DLL, or shows a guided prompt to select a local `.dll` / AMD SDK `.zip` or open AMD's official FidelityFX SDK page in your browser, then builds the local shader packs automatically. *(You can also run `setup_shaders.bat` manually at any time.)*
-   - **Step 2:** Select your game folder. The installer backs up original DLLs to `.dll.old` (or installs Zero-Touch Multi-Proxy for monolithic `amd_fidelityfx_dx12.dll` games) and installs the proxy DLL plus `rdna3_mlfg.ini`. Run `install_game.ps1 -Uninstall` to restore.
-3. Launch the game, enable FSR Frame Generation in settings, and press `Home` to choose `Auto`, `2×`–`6×`, cycle `VRR CAP` (`AUTO / OFF / MAN`), or press `↑` on RDNA 2 to switch **`NATIVE` / `QUALITY` / `BALANCED` / `FAST` (`75% ↔ 50%`) live with zero restart**!
-
-> Türkçe kurulum rehberi için: [docs/INSTALL_TR.md](docs/INSTALL_TR.md)
-
-### RDNA 2 Precision / Speed Profiles (`v1.5.5` — Zero-Restart Live Hot-Swap)
-
-RDNA 4 *(tested on RX 9070 XT — works, no logs yet)* and RDNA 3/3.5 run in **`NATIVE`** hardware mode *(optional power-user `NeuralScale=75/50` `.ini` override is available for RDNA 3/3.5 APUs)*. On **RDNA 2 (RX 6000)**, you can switch across all four profiles — and sub-toggle `FAST` between **`75%`** and **`50%`** (`[Enter]` or dedicated `RES` row in the menu) — **live in-game without restarting** (or via `RDNA2Int8=0/1/2/3` + `NeuralScale=0/75/50` in `rdna3_mlfg.ini`):
-
-| Profile (`RDNA2Int8`) | Backend | 4-Scene OutRGB PSNR vs. RDNA 3 (`v1.5.5.2`, 1440p) | RX 6800 1440p (`v1.5.4–v1.5.5` baseline) — `2×` MLFG | RX 6800 1440p (`v1.5.4–v1.5.5` baseline) — `4×` / `6×` / `DFG` |
-| :--- | :--- | :---: | :---: | :---: |
-| **`NATIVE`** (`0`) | FP16 SW-WMMA (`100%` res · stock AMD I/O) | `49.32 dB` SDR · `49.74 dB` Night · `48.77 dB` HDR | `7.14 ms` (`71.7 → 143.3 FPS`) | `4×`: `7.30 ms` · `6×`: `7.55 ms` · `DFG`: `211.2 FPS` (`107.9` 1% Low, `0.34 ms` jitter) |
-| **`QUALITY`** (`1`) | Dynamic INT8 (`47/78` DP4A · `100%` res · stock AMD I/O) | `41.23 dB` SDR · `39.85 dB` Night · `39.60 dB` HDR · `19.80 dB` FastM | **`5.76 ms` (`-19.7%`, `1.24×`)** (`150.3 FPS`) | `DFG`: **`219.2 FPS`** (`137.6` 1% Low · `0.30 ms` jitter · `5.80 ms` MLFG) |
-| **`BALANCED`** (`2`) | Hybrid INT8 (`100%` res · stock AMD I/O) | **`35.28 dB` SDR · `35.57 dB` Night · `36.12 dB` HDR** · `16.79 dB` FastM | **`4.36 ms` (`-38.9%`, `1.64×`)** (`84.5 → 169.1 FPS`) | `4×`: **`4.98 ms`** · `6×`: **`5.26 ms`** · `DFG`: `218.3 FPS` (`127.7` 1% Low) |
-| **`FAST 75%`** (`3`, **Default** ≤1440p) | Hybrid INT8 (`75%` Neural + **100% full-res `pass190`**) | `26.05 dB` SDR · `27.32 dB` Night · `19.98 dB` HDR | **`3.30 ms` (`-53.8%`, `2.16×`)** (`103.7 → 207.4 FPS`, `0.22 ms` jitter) | `4×`: **`3.90 ms`** (`311.2 FPS`, `0.17 ms`) · `6×`: **`4.43 ms`** (`340.7 FPS`) · `DFG`: **`224.5 FPS`** (**`172.5` 1% Low `+59.9%`**, **`0.16 ms`** jitter) |
-| **`FAST 50%`** (`3`, Default 4K / Live Toggle) | Hybrid INT8 (`50%` Neural + **100% full-res `pass190`**) | `26.96 dB` SDR · `24.83 dB` Night · `19.00 dB` HDR | **`2.81 ms` (`-60.6%`, `2.54×`)** (`122.4 → 244.7 FPS`, `0.20 ms` jitter) | `4×`: **`3.35 ms`** · `6×`: **`4.15 ms`** (**`398.1 FPS`**, `241.5` 1% Low, `188.8` 0.1% Low) |
-
-**Which RDNA 2 profile should I pick?** Because switching is **live with zero restart** (`~5.3–7.0 ms` one-time warm PSO compile on first visit, `0.0 ms` thereafter; `0 MB` extra startup RAM), you can compare every tier right inside your game:
-- **`FAST 75%`** — Best all-around 1440p/1080p sweet spot: `-53.8%` MLFG cost (`3.30 ms`), highest `DFG` `1% Low` (`172.5 FPS`) and lowest `0.16 ms` jitter, while `pass190` + game depth/motion vectors remain 100% full resolution.
-- **`FAST 50%`** — Maximum GPU headroom (`2.81 ms`, `-60.6%`, `2.54×` faster than `NATIVE`) for 4K displays, `4×–6×` high-Hz monitors (`240–360 Hz`), or RX 6600–6700 XT cards.
-- **`QUALITY` / `BALANCED`** — Full `100%` neural grid with bit-exact stock AMD I/O (`pass0/152/190`) for maximum HDR/SDR pixel fidelity (`35.3–41.2 dB`).
-- **`NATIVE`** — Exact FP16 SW-WMMA reference (`49.3 dB` SDR / `48.8 dB` HDR vs RDNA 3 hardware).
-
-> [!NOTE]
-> Physical RX 6800 timing figures above are `v1.5.4–v1.5.5` baseline measurements captured in *Cyberpunk 2077* (`2560×1440 @ 240 Hz`, FSR 4 Balanced `59%`, `RT=OFF`, `Async=ON`, `Anti-Lag 2=0x0C`). In `v1.5.5.2`, `QUALITY` expands from `19` to `47` DP4A INT8 passes (`Res192/96/48` PreQ + `FN48-up` Dynamic PreQ) and `BALANCED` gains `+5.24 dB` SDR / `+2.37 dB` Night / `+2.28 dB` HDR via calibrated static scales and dynamic `pass50`/`pass88` (with `'R2S2'` shader pack refresh).
-> **Live Zero-Restart Fixed-Scene Verification (`v1.5.5` on RX 6800, FSR 4 Quality `67%`, `2×`, `VRR=OFF`, `94–99% GPU`):** Switching live on the exact same stationary camera frame progressed **`NATIVE` `125.8 FPS` (`7.73 ms`) → `QUALITY` `133.5 FPS` (`6.00 ms`) → `BALANCED` `138.0 FPS` (`5.06–5.78 ms`) → `FAST 75%` `145.1 FPS` (`4.28 ms`) → `FAST 50%` `154.0 FPS` (`3.06–3.19 ms`, `+22.4%` net FPS, `-60.4%` MLFG GPU)** across **110+ live hot-swaps (`97,463` presents, `0` errors, `0 MB` VRAM drift)** with `3×` averaging `229.1 FPS` (`0.20 ms` jitter) and `4×` averaging `249.8 FPS` (`0.16 ms` jitter).
-
-*Quality metrics above report PSNR on 4 synthetic `2560×1440` OOD scenes (`ood_psnr.exe`) and 3 ground-truth `2560×1440` scenes (`bench_scale_vs_fsr31.exe`) on RX 7800 XT. SSIM/FLIP, temporal stability, and per-tile PSNR are not yet measured.*
-
----
-
-## Tested Hardware
-
-Only configurations backed by evidence in this repository and its benchmark/verification logs are marked `Tested`.
-
-| GPU Generation | Card | Game / Suite | Version | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077, The Witcher 3, Pragmata, Ghost of Tsushima, Crimson Desert, Resident Evil Requiem (1440p, `Auto / 2×–6×` & `ForceRDNA2=1`) & DX12 Verification Suite | v1.0.0–v1.5.6 | Tested |
-| RDNA 3 / 3.5 | Other RX 7000 GPUs & 780M / 890M / 8060S APUs | — | — | Untested (`TODO` — reports welcome) |
-| RDNA 2 | AMD Radeon RX 6800 | Cyberpunk 2077 (1440p, `NATIVE / QUALITY / BALANCED / FAST 75% / FAST 50%`, `2×–6×` & `DFG AUTO` @ 240 Hz) | v1.5.2–v1.5.5 | Tested (`FAST 75%` `3.30 ms` · `FAST 50%` `2.81 ms` verified on real hardware) |
-| RDNA 2 | AMD Radeon RX 6700 XT | Cyberpunk 2077 | v1.5.3 | Tested |
-| RDNA 4 | RX 9060 / 9070 / 9070 XT | Native FP8 + MFG-Only hook path | v1.4.8–v1.5.5.3 | Tested on RX 9070 XT (works, no logs yet — [submit RDNA 4 log](.github/ISSUE_TEMPLATE/rdna4_test_report.yml)) |
-
-- **VRR-Capped Jitter (`RX 7800 XT`):** `0.03 ms` measured sub-frame jitter in `4×` (`57.9 Base → 231.6 Out FPS` @ 240 Hz).
-- **Uncapped 6× Throughput (`RX 7800 XT`, `VRR: OFF`, `v1.5.6`):** `502.6 FPS` (`0.13 ms` jitter, `0` stalls) in *Pragmata*, `446.4 FPS` (`0.24 ms` jitter, `0` stalls, Anti-Lag 2 active) in *The Witcher 3*, and `267.4 FPS` (`0.25 ms` jitter, `0` in-game stalls, Anti-Lag 2 active) in *Cyberpunk 2077*.
-- **DX12 Verification Harness (`tests/test_mfg_swapchain.cpp` & `tests/test_cross_engine_stress.cpp`):** Passes `ResizeBuffers` (`hr=0x00000000`, `devRem=0x00000000`), SwapChain presentation (`bufCount=3→12`) across `Auto / 2×–6×` on both RDNA 3 and RDNA 2 `FAST` hot-swap paths, `15/15` cross-engine stress tests, and static `objdump -p` zero-MinGW-DLL audit.
-
-### Compatible Games
-
-| Game | API / FSR Layout | Tested GPU | Working Modes | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| Cyberpunk 2077 | DX12 (`WRAP_DX12`) | RX 7800 XT, RX 6800, RX 6700 XT | Auto / 2×–6× | Primary test title at 1440p; `Home` overlay, Anti-Lag 2 (`0x0C+0x04`), `AUTO-HUDLESS-GUARD`, live scale hot-swap (`0.0 ms`), `267.4 FPS @ 6×` (`0.25 ms` jitter) |
-| The Witcher 3: Wild Hunt | DX12 (`Modular FG` / Zero-Touch) | RX 7800 XT | Auto / 2×–6× | 1440p Fullscreen, `Async=ON`, `HUDLess=YES`, `Anti-Lag 2=ACTIVE`, `VRR=OFF`: `0` stalls across `34,629` presents, `446.4 FPS @ 6×` (`0.24 ms` jitter) |
-| Pragmata | DX12 (`Modular FG`, RE Engine) | RX 7800 XT | Auto / 2×–6× | 1440p, `Async=OFF`, `HUDLess=YES`: `0` stalls across `40,195` presents, `502.6 FPS @ 6×` (`0.13 ms` jitter, `94%` GPU), `Auto 234.8 FPS` (`0.19 ms`) |
-| Ghost of Tsushima | DX12 (`Modular FG`) | RX 7800 XT | Auto / 2×–6× | 1440p, `Async=OFF`, `HUDLess=YES`, `Anti-Lag 2=ACTIVE`; `5×/6×` pacer stall fixed in `v1.5.6` |
-| Crimson Desert | DX12 (`Modular FG`) | RX 7800 XT | Auto / 2×–6× | 1440p FSR Quality (`Async=OFF`, `HUDLess=YES`, `Anti-Lag 2`), `fifo=2` verified across `2×–6×` |
-| Resident Evil Requiem | DX12 (`Modular FG`, auto-upgraded to FSR 4.0.2) | RX 7800 XT (RDNA 3 & `ForceRDNA2=1`) | Auto / 2×–6× | RE Engine, 1440p HDR10 PQ, FSR Quality `67%`, `HUDLess=YES`, `Async=OFF`; up to `381.2 FPS` @ `6×` (`0.10 ms` jitter) on RDNA 3 and `229.2 FPS` @ `4×` / `278.2 FPS` @ `5×` in RDNA 2 `FAST 75%` final boss fight |
-| *Game Name (Template)* | DX12 (`Modular` / `Monolithic`) | `TODO` | `TODO` | Add via PR or [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) |
-
-### Known Issues
-
-- **RDNA 4 Formal Telemetry Pending:** Confirmed working on RX 9070 XT, but formal `COLLECT LOG` / benchmark reports from physical RX 9000 hardware are still pending.
-- **Resolutions Above 4K (`>3840×2160`):** RDNA 3/3.5 and RDNA 2 shadow islands cover up to 4K; when `AllowAbove4K=0` (default), higher resolutions fall back cleanly for safety.
-- **Anti-Lag 2 Input Latency Numbers:** Hardware click-to-photon measurements (`Anti-Lag 2 ON vs. OFF`) are `TODO` in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#7-input-latency-hardware-measurement-template--anti-lag-2-on-vs-off).
-- *Report Template:* Use **Home -> COLLECT LOG [ENTER]** in-game and attach the generated `mlfg_log_*.txt` via `.github/ISSUE_TEMPLATE/`.
-
----
-
-## In-Game Controls
-
-| Key | Action |
-| :--- | :--- |
-| `Home` *(configurable via `MenuKey`)* | Show or hide the overlay menu (`MenuKey=Home` in `rdna3_mlfg.ini` supports `Insert`, `End`, `F1`–`F12`, `Numpad0`–`9`, `Tilde`, or VK code) |
-| `↑` / `↓` | Select menu row (`MODE`, `VRR CAP`, `AUTO TARGET`, RDNA 2 `RES`, or bottom-right `COLLECT LOG`) |
-| `←` / `→` | Switch mode (`Auto / 2×–6×`), switch RDNA 2 `RES` (`100% / 75% / 50%`) live, or adjust manual Hz / target FPS (`Shift` for coarse step) |
-| `Enter` / Left-Click | Cycle `VRR CAP`, toggle `AUTO TARGET`, cycle RDNA 2 `RES`, or run `COLLECT LOG [ENTER]` (disabled if `Telemetry=0`); `Space` stays unbound so it passes straight to the game |
-| `1–6` / `0–9` / `Backspace` | Pick `Auto / 2×–6×` on `MODE`, or type exact manual Hz (`30–600`) / Auto target FPS (`40–600`) |
-| `F12` / `F9–F11` / `Shift+F10–F11` | Global mode shortcuts (`F12`=Auto, `F9`=2×, `F10`=3×, `F11`=4×, `Shift+F10`=5×, `Shift+F11`=6×) |
-| `PageUp` / `F8` | Toggle persistent compact 1-line FPS HUD (`Multiplier | Base->Out FPS | MLFG ms`; configurable via `FpsCounterKey` & `FpsCounter=1`) |
-| `F7` | Start/stop benchmark capture (`FG=OFF`, `2×–6×`, `Auto`); writes `rdna_mlfg_bench_<YYYYMMDD_HHMMSS>.csv` & `_report.txt` next to the game `.exe` and in `%LOCALAPPDATA%\RDNA3-MLFG\` (plus `rdna_mlfg_benchmark_report.txt` on exit) |
-
-> When reporting an issue, attach the file generated via **Home -> COLLECT LOG** (*Sorun bildirirken Home -> COLLECT LOG ile oluşan dosyayı ekleyin*).
-
-### Overlay Mode Colors
-
-| Mode | Accent Color | Hex |
-| :--- | :--- | :--- |
-| `Auto` | Purple / Violet | `#C266FA` |
-| `2×` | Cyan / Sky Blue | `#33B8FA` |
-| `3×` | Emerald Green | `#2EE694` |
-| `4×` | Amber / Orange | `#FAAD2E` |
-| `5×` | Coral Red | `#FA5C3D` |
-| `6×` | Magenta / Pink | `#FA389E` |
-
-> Color is only a visual helper hint; the active mode and profile (`NATIVE (RDNA4 FP8)` / `NATIVE (RDNA3 FP16)` / `NATIVE (SW-WMMA)` / `QUALITY (INT8 DYN)` / `BALANCED (INT8 HYB)` / `FAST 75%` / `FAST 50%`) are always shown in text *(Renk yardımcı ipucudur, asıl bilgi yazıdır)*.
-
----
-
-## Building From Source (Developers)
+### Building From Source
 
 Requires Windows 10/11 (x64), MinGW-w64 / w64devkit (`g++` C++17, `windres`), and `dxc.exe` from the Windows SDK or [DirectXShaderCompiler releases](https://github.com/microsoft/DirectXShaderCompiler/releases).
 
@@ -201,35 +157,25 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 `
 
 Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>` (default `8`).
 
----
-
-## Repository Layout
+### Repository Layout
 
 ```text
-├── src/                      # Wrapper DLL, MFG SwapChain engine, overlay, and telemetry
-│   ├── wrapper.cpp           # FFX API proxy, FP8->FP16 converter, D3D12 PSO/buffer hooks
-│   ├── mfg_swapchain.h       # Auto / 2x-6x engine, 5/5 pacer hook, Anti-Lag 2 0x0C+0x04 keepalive
-│   ├── mfg_overlay.h         # DX12 CS 6.6 overlay renderer & hotkey controller
-│   ├── mfg_telemetry.h       # GPU timestamps, VRAM polling, CSV/report & COLLECT LOG writer
-│   ├── exports.def           # Official FFX API exports
-│   └── version.rc            # DLL version metadata (zero embedded shader packs)
+├── src/                      # Wrapper DLL, MFG SwapChain engine, overlay, telemetry & zero-touch proxy
 ├── tools/                    # Source shader transpilers, HLSL generators & packers
-├── tests/                    # 720p DX12 SwapChain (2x-6x) & overlay verification harness
+├── tests/                    # 720p DX12 SwapChain (2x-6x) & 15-case cross-engine stress harness
 ├── third_party/ffx_sdk/      # Official MIT-licensed AMD FidelityFX SDK API headers
 ├── config/                   # Documented sample rdna3_mlfg.ini
 ├── scripts/                  # build.ps1, setup_shaders.bat/.ps1, install_game.bat/.ps1
-└── docs/                     # Architecture, RX 7800 XT benchmarks, TR install guide, images/
+└── docs/                     # Architecture, RX 7800 XT benchmarks, TR install guide, release notes
 ```
 
----
+### Known Limitations
 
-## Privacy, Telemetry & VirusTotal Verification
+- **RDNA 4 Formal Telemetry Pending:** Confirmed working on RX 9070 XT; formal `COLLECT LOG` reports welcome.
+- **Above 4K (`>3840×2160`):** RDNA 3/2 shadow islands target up to 4K; when `AllowAbove4K=0` (default), higher resolutions fall back cleanly.
+- **Hardware Input-Latency Measurements:** Click-to-photon Anti-Lag 2 numbers (`ON` vs `OFF`) are `TODO` in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#7-input-latency-hardware-measurement-template--anti-lag-2-on-vs-off).
 
-- **Local metrics collected:** FPS (`Base` / `Out`), frametime, jitter, D3DKMT GPU usage %, optional `ID3D12QueryHeap` MLFG GPU ms, VRAM usage/budget, GPU name and vendor/device ID, backend path, driver/OS/CPU/RAM info, display/render/HDR resolution, and read-only game config summaries.
-- **Zero network calls:** Logs (`rdna_mlfg.log`), benchmark reports (`rdna_mlfg_benchmark_report.txt`), `[F7]` CSVs, and `COLLECT LOG` snapshots (`mlfg_log_*.txt` with `%USERPROFILE%` masked) stay strictly on local storage.
-- **Opt-out in `rdna3_mlfg.ini`:** Set `Telemetry=0` to disable metric collection, reports, CSV export, and `COLLECT LOG`; set `GpuTimestamps=0` to disable `ID3D12QueryHeap` / `ResolveQueryData` calls; set `DisableLog=1` to disable `rdna_mlfg.log`.
-- **Binary Checksums & VirusTotal:** Releases are compiled on GitHub Actions from public source, audited with `objdump -p`, and published with per-release `SHA256SUMS.txt` and automatic VirusTotal scan links in [Releases](https://github.com/versodv/noexcuse-fg/releases) ([`v1.5.6`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.6) · [`v1.5.5.7`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.5.7) · [`v1.5.5.6`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.5.6) · [`v1.5.5`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.5)). Compare local hashes via `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll`.
-  - *Note:* Unsigned Windows proxy DLLs and setup executables bundled in archives can trigger isolated generic heuristic flags; compiling from source via `scripts/build.ps1` produces a verifiable local binary.
+</details>
 
 ---
 
