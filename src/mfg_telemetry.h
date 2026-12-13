@@ -65,16 +65,16 @@ static inline const char* bucketName(int b) {
         case BUCKET_4X:     return "MLFG 4X";
         case BUCKET_5X:     return "MLFG 5X";
         case BUCKET_6X:     return "MLFG 6X";
-        case BUCKET_DFG:    return "DFG AUTO";
+        case BUCKET_DFG:    return "AUTO MFG";
         default:            return "UNKNOWN";
     }
 }
 
 static inline const char* bucketScaleName(int b, int scaleIdx, char (&tmp)[24]) {
     if (b == BUCKET_FG_OFF) return "FG=OFF";
-    const char* tag = (b == BUCKET_DFG) ? "DFG"
+    const char* tag = (b == BUCKET_DFG) ? "AUTO"
                     : (b == BUCKET_2X ? "2X" : (b == BUCKET_3X ? "3X" : (b == BUCKET_4X ? "4X" : (b == BUCKET_5X ? "5X" : (b == BUCKET_6X ? "6X" : "UNK")))));
-    snprintf(tmp, sizeof(tmp), "%-3s %3d%%", tag, scalePctVal(scaleIdx));
+    snprintf(tmp, sizeof(tmp), "%-4s %3d%%", tag, scalePctVal(scaleIdx));
     return tmp;
 }
 
@@ -195,7 +195,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.5.7";
+    std::string versionStr = "1.5.6";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -476,7 +476,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.5.7", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.5.6", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);

@@ -1,11 +1,16 @@
 // Copyright (c) 2026 versodv. All Rights Reserved.
 // Licensed under the Source-Available (All Rights Reserved) license in LICENSE.
+#include <cctype>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <vector>
 #include <string>
+
+static bool isSafeIdentChar(unsigned char c) {
+    return std::isalnum(c) != 0 || c == '_';
+}
 
 int main(int argc, char** argv) {
     if (argc < 3) {
@@ -18,6 +23,8 @@ int main(int argc, char** argv) {
     std::ifstream f(dllPath, std::ios::binary);
     if (!f) { fprintf(stderr, "Failed to open %s\n", dllPath.c_str()); return 1; }
     std::vector<uint8_t> dll((std::istreambuf_iterator<char>(f)), {});
+    if (dll.empty()) { fprintf(stderr, "Input file is empty: %s\n", dllPath.c_str()); return 1; }
+
     int cnt = 0;
     for (size_t i = 0; i + 32 < dll.size(); i += 4) {
         if (dll[i]=='D' && dll[i+1]=='X' && dll[i+2]=='B' && dll[i+3]=='C') {
@@ -28,18 +35,28 @@ int main(int argc, char** argv) {
                 std::string name;
                 for (size_t k = 0; k + 12 < sz; ++k) {
                     if (memcmp(base + k, "mlfi_4k_", 8) == 0) {
-                        size_t e = k; while (e < sz && base[e] >= 32 && base[e] < 127) ++e;
-                        name.assign(base + k, e - k);
+                        size_t e = k;
+                        while (e < sz && isSafeIdentChar((unsigned char)base[e])) ++e;
+                        if (e > k + 8) name.assign(base + k, e - k);
                         break;
                     }
                 }
                 if (!name.empty()) {
                     std::string out = outDir + name + ".dxbc";
                     std::ofstream o(out, std::ios::binary);
+                    if (!o) {
+                        fprintf(stderr, "Failed to open output file %s (does output directory exist?)\n", out.c_str());
+                        return 1;
+                    }
                     o.write((const char*)&dll[i], sz);
+                    if (!o.good()) {
+                        fprintf(stderr, "Failed to write %s\n", out.c_str());
+                        return 1;
+                    }
                     cnt++;
                 }
-                i += sz - 4;
+                size_t alignedSz = ((size_t)sz + 3u) & ~size_t(3u);
+                if (alignedSz >= 4u) i += alignedSz - 4u;
             }
         }
     }

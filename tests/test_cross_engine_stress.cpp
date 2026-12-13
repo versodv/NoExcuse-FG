@@ -768,7 +768,7 @@ static int case_black_loading_autohudless() {
 // =========================================================================
 static int case_scrgb_transposed_and_nan() {
     writeIni("[Settings]\nFrameGenMode=3\nAutoVrrCap=2\nForceRDNA2=1\nRDNA2Int8=3\nNeuralScale=75\n");
-    const uint32_t W = 1280, H = 720;
+    const uint32_t W = 1920, H = 1080;
     GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
     g_cbTransfer = 2; g_cbMinLum = 0.0f; g_cbMaxLum = 1000.0f;
     ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
@@ -800,6 +800,7 @@ static int case_scrgb_transposed_and_nan() {
     }
     bbData[(200 * W + 200) * 4 + 0] = hNan;
 
+    bool presentFailed = false;
     for (int f = 1; f <= 12; f++) {
         ID3D12Resource* curBB = nullptr;
         ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
@@ -811,7 +812,7 @@ static int case_scrgb_transposed_and_nan() {
         g_api.config(&g_fgCtx, &cfg.header);
         dispatchPrep(env, f, W, H, d, mv, W, H, f == 1);
         HRESULT hrP = ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING);
-        if (FAILED(hrP)) { printf("  [FAIL] Present failed frame %d hr=0x%08lX\n", f, (unsigned long)hrP); break; }
+        if (FAILED(hrP)) { printf("  [FAIL] Present failed frame %d hr=0x%08lX\n", f, (unsigned long)hrP); presentFailed = true; break; }
         Sleep(10);
     }
 
@@ -819,7 +820,8 @@ static int case_scrgb_transposed_and_nan() {
     env.waitQueue(env.cq);
     size_t nanCnt = 0, infCnt = 0;
     float whiteR = 0, whiteG = 0, whiteB = 0;
-    if (!g_captureNextNonResetOut0) {
+    const bool captured = !g_captureNextNonResetOut0;
+    if (captured) {
         auto rb = env.readbackTex(g_capturedOut0, D3D12_RESOURCE_STATE_COPY_SOURCE, 8);
         const uint16_t* hp = (const uint16_t*)rb.data();
         for (size_t i = 0; i < (size_t)W * H * 4; i++) {
@@ -827,15 +829,16 @@ static int case_scrgb_transposed_and_nan() {
             if (std::isnan(v)) nanCnt++;
             else if (std::isinf(v)) infCnt++;
         }
-        size_t oW = ((size_t)360 * W + 320) * 4;
+        size_t oW = ((size_t)(H / 2) * W + (W / 4)) * 4;
         whiteR = f16ToF32(hp[oW+0]); whiteG = f16ToF32(hp[oW+1]); whiteB = f16ToF32(hp[oW+2]);
     }
-    printf("[CASE7 scrgb_transposed_and_nan] captured=%d devRem=0x%08lX | G0 nan=%zu inf=%zu | white(320,360)=(%.3f,%.3f,%.3f)\n",
-           !g_captureNextNonResetOut0 ? 1 : 0, (unsigned long)env.dev->GetDeviceRemovedReason(), nanCnt, infCnt, whiteR, whiteG, whiteB);
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    printf("[CASE7 scrgb_transposed_and_nan] captured=%d devRem=0x%08lX | G0 nan=%zu inf=%zu | white=(%.3f,%.3f,%.3f)\n",
+           captured ? 1 : 0, (unsigned long)devRem, nanCnt, infCnt, whiteR, whiteG, whiteB);
     g_capturedOut0->Release(); g_capturedOut0 = nullptr;
     g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
     d->Release(); mv->Release(); env.cleanup();
-    return (nanCnt > 0 || infCnt > 0) ? 15 : 0;
+    return (presentFailed || !captured || FAILED(devRem) || nanCnt > 0 || infCnt > 0) ? 15 : 0;
 }
 
 // =========================================================================
@@ -971,13 +974,14 @@ static int case_async_pnext_multictx() {
         Sleep(8);
     }
     int cbDelta = g_fgCbCount.load() - cbBefore;
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
     printf("[CASE10 async_pnext_multictx] rcChain=%u rcCtxB=%u ctxA_cbDelta=%d devRem=0x%08lX\n",
-           rcChain, rcB, cbDelta, (unsigned long)env.dev->GetDeviceRemovedReason());
+           rcChain, rcB, cbDelta, (unsigned long)devRem);
 
     if (fgCtxB) g_api.destroy(&fgCtxB, nullptr);
     g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
     d->Release(); mv->Release(); env.cleanup();
-    return FAILED(env.dev ? S_OK : E_FAIL) ? 18 : 0;
+    return (FAILED(devRem) || cbDelta <= 0) ? 18 : 0;
 }
 
 // =========================================================================
@@ -1046,6 +1050,190 @@ static int case_overlay_10bit_and_tele_nan() {
     return (baseNanPoisoned || outNanPoisoned || washedOutPq) ? 19 : 0;
 }
 
+// =========================================================================
+// CASE 12: RDNA 2 FAST Live Hot-Swap + Camera-Cut Reset + Async (2560x1440)
+// =========================================================================
+static int case_rdna2_fast_hotswap_reset_1440p() {
+    SetEnvironmentVariableA("MLFG_TEST_HOTSWAP", "1");
+    writeIni("[Settings]\nFrameGenMode=3\nAutoVrrCap=2\nForceRDNA2=1\nRDNA2Int8=3\nNeuralScale=75\n");
+    const uint32_t W = 2560, H = 1440;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    g_capturedOut0 = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+
+    std::vector<uint8_t> bb(W * H * 4);
+    bool presentFailed = false;
+    for (int f = 1; f <= 72; f++) {
+        uint8_t v = (uint8_t)(80 + ((f * 7) & 127));
+        for (size_t i = 0; i < (size_t)W * H; i++) { bb[i*4+0] = v; bb[i*4+1] = 160; bb[i*4+2] = 210; bb[i*4+3] = 255; }
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        if (f == 66) { g_cbForceReset = false; g_captureNextNonResetOut0 = true; }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = true;
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        // Trigger camera-cut reset frames AFTER hot-swap steps (f==42, f==60) to verify zero weight-layout mismatch!
+        bool isRst = (f == 1 || f == 42 || f == 60);
+        dispatchPrep(env, f, W, H, d, mv, W, H, isRst);
+        HRESULT hrP = ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+        if (FAILED(hrP)) { presentFailed = true; break; }
+        Sleep(8);
+    }
+    env.waitQueue(env.cq);
+    bool nonBlack = false;
+    if (!g_captureNextNonResetOut0) {
+        auto rb = env.readbackTex(g_capturedOut0, D3D12_RESOURCE_STATE_COPY_SOURCE, 4);
+        size_t o = ((size_t)(H / 2) * W + (W / 2)) * 4;
+        nonBlack = (rb[o+0] > 10 || rb[o+1] > 10 || rb[o+2] > 10);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    printf("[CASE12 rdna2_fast_hotswap_reset_1440p] captured=%d nonBlack=%d devRem=0x%08lX\n",
+           !g_captureNextNonResetOut0 ? 1 : 0, nonBlack ? 1 : 0, (unsigned long)devRem);
+    g_capturedOut0->Release(); g_capturedOut0 = nullptr;
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+    return (presentFailed || FAILED(devRem) || !nonBlack) ? 20 : 0;
+}
+
+// =========================================================================
+// CASE 13: RDNA 2 1920x1080 @ 50% Safe Fallback to 75%
+// =========================================================================
+static int case_rdna2_1080p_50pct_fallback() {
+    writeIni("[Settings]\nFrameGenMode=2\nAutoVrrCap=2\nForceRDNA2=1\nRDNA2Int8=3\nNeuralScale=50\n");
+    const uint32_t W = 1920, H = 1080;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    g_capturedOut0 = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    std::vector<uint8_t> bb(W * H * 4, 180);
+    bool presentFailed = false;
+    for (int f = 1; f <= 16; f++) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        if (f == 12) { g_cbForceReset = false; g_captureNextNonResetOut0 = true; }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(8);
+    }
+    env.waitQueue(env.cq);
+    bool nonBlack = false;
+    if (!g_captureNextNonResetOut0) {
+        auto rb = env.readbackTex(g_capturedOut0, D3D12_RESOURCE_STATE_COPY_SOURCE, 4);
+        size_t o = ((size_t)(H / 2) * W + (W / 2)) * 4;
+        nonBlack = (rb[o+0] > 40 && rb[o+1] > 40 && rb[o+2] > 40);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    printf("[CASE13 rdna2_1080p_50pct_fallback] captured=%d nonBlack=%d devRem=0x%08lX\n",
+           !g_captureNextNonResetOut0 ? 1 : 0, nonBlack ? 1 : 0, (unsigned long)devRem);
+    g_capturedOut0->Release(); g_capturedOut0 = nullptr;
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+    return (presentFailed || FAILED(devRem) || !nonBlack) ? 21 : 0;
+}
+
+// =========================================================================
+// CASE 14: Cyberpunk 2077 Async=ON Broken Black HUDLess + 6X (No Black Flash)
+// =========================================================================
+static int case_cp2077_async_broken_hudless_6x() {
+    writeIni("[Settings]\nFrameGenMode=6\nAutoVrrCap=2\nDisableHudless=0\n");
+    const uint32_t W = 1920, H = 1080;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* blackHud = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g_capturedOut0 = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    std::vector<uint8_t> zeros(W * H * 4, 0);
+    env.uploadRgba8(blackHud, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, zeros);
+    std::vector<uint16_t> mvMove(W * H * 2, f32ToF16(12.0f));
+    env.uploadBytes(mv, W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvMove.data());
+    std::vector<uint8_t> bb(W * H * 4);
+    bool presentFailed = false;
+    for (int f = 1; f <= 24; f++) {
+        for (size_t i = 0; i < (size_t)W * H; i++) { bb[i*4+0] = 200; bb[i*4+1] = 170; bb[i*4+2] = 120; bb[i*4+3] = 255; }
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        if (f == 20) { g_cbForceReset = false; g_captureNextNonResetOut0 = true; }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = true;
+        cfg.HUDLessColor = mkRes(blackHud, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(10);
+    }
+    env.waitQueue(env.cq);
+    bool nonBlack = false;
+    if (!g_captureNextNonResetOut0) {
+        auto rb = env.readbackTex(g_capturedOut0, D3D12_RESOURCE_STATE_COPY_SOURCE, 4);
+        size_t o = ((size_t)(H / 2) * W + (W / 2)) * 4;
+        nonBlack = (rb[o+0] > 40 || rb[o+1] > 40 || rb[o+2] > 40);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    printf("[CASE14 cp2077_async_broken_hudless_6x] captured=%d nonBlack=%d devRem=0x%08lX\n",
+           !g_captureNextNonResetOut0 ? 1 : 0, nonBlack ? 1 : 0, (unsigned long)devRem);
+    g_capturedOut0->Release(); g_capturedOut0 = nullptr;
+    blackHud->Release();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+    return (presentFailed || FAILED(devRem) || !nonBlack) ? 22 : 0;
+}
+
+// =========================================================================
+// CASE 15: Ghost of Tsushima Async=OFF HUDLess=YES AutoVrrCap=OFF 6X Pacing
+// =========================================================================
+static int case_got_hudless_6x_pacing() {
+    writeIni("[Settings]\nFrameGenMode=6\nAutoVrrCap=2\n");
+    const uint32_t W = 1920, H = 1080;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* validHud = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    std::vector<uint8_t> hudPx(W * H * 4, 140);
+    env.uploadRgba8(validHud, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hudPx);
+    std::vector<uint8_t> bb(W * H * 4, 150);
+    bool presentFailed = false;
+    for (int f = 1; f <= 30; f++) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = mkRes(validHud, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(12);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    printf("[CASE15 got_hudless_6x_pacing] fgCallbacks=%d devRem=0x%08lX\n", g_fgCbCount.load(), (unsigned long)devRem);
+    validHud->Release();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0) ? 23 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -1085,6 +1273,10 @@ int main(int argc, char** argv) {
         if (strcmp(c, "odd_ultrawide_above4k") == 0)   return case_odd_ultrawide_above4k();
         if (strcmp(c, "async_pnext_multictx") == 0)    return case_async_pnext_multictx();
         if (strcmp(c, "overlay_10bit_and_tele_nan") == 0) return case_overlay_10bit_and_tele_nan();
+        if (strcmp(c, "rdna2_fast_hotswap_reset_1440p") == 0) return case_rdna2_fast_hotswap_reset_1440p();
+        if (strcmp(c, "rdna2_1080p_50pct_fallback") == 0)     return case_rdna2_1080p_50pct_fallback();
+        if (strcmp(c, "cp2077_async_broken_hudless_6x") == 0) return case_cp2077_async_broken_hudless_6x();
+        if (strcmp(c, "got_hudless_6x_pacing") == 0)          return case_got_hudless_6x_pacing();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -1102,14 +1294,18 @@ int main(int argc, char** argv) {
         "drs_every_frame",
         "odd_ultrawide_above4k",
         "async_pnext_multictx",
-        "overlay_10bit_and_tele_nan"
+        "overlay_10bit_and_tele_nan",
+        "rdna2_fast_hotswap_reset_1440p",
+        "rdna2_1080p_50pct_fallback",
+        "cp2077_async_broken_hudless_6x",
+        "got_hudless_6x_pacing"
     };
-    printf("=== NoExcuse v1.5.5.5-preview.1 Cross-Engine Stress Suite (11 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse v1.5.6 Cross-Engine Stress Suite (15 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);
         if (rc == 0) passed++; else reproOrFail++;
     }
     printf("\n=== SUMMARY: %d passed cleanly | %d triggered bugs/crashes/repros ===\n", passed, reproOrFail);
-    return 0;
+    return (reproOrFail > 0) ? 1 : 0;
 }

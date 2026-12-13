@@ -593,21 +593,23 @@ if (!$Dxc) {
         Write-Host "[!] Automatic DXC download failed (offline or firewall/ISP blocked GitHub)." -ForegroundColor Red
         Write-Host "    Select a manually downloaded dxc_*.zip or dxc.exe, or download from:" -ForegroundColor Yellow
         Write-Host "    $dxcUrl" -ForegroundColor Cyan
-        try {
-            Add-Type -AssemblyName System.Windows.Forms
-            $ofd = New-Object System.Windows.Forms.OpenFileDialog
-            $ofd.Title = "Select Microsoft DXC archive (dxc_2025_02_20.zip) or dxc.exe"
-            $ofd.Filter = "DXC Archive or Executable (*.zip;dxc.exe)|*.zip;dxc.exe|All Files (*.*)|*.*"
-            $ofd.InitialDirectory = Join-Path $env:USERPROFILE "Downloads"
-            if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-                $picked = $ofd.FileName
-                if ($picked.EndsWith(".zip", [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $Dxc = Expand-DxcZipToCache $picked $dxcDir
-                } elseif (Test-Path $picked) {
-                    $Dxc = $picked
+        if (!$NoGui -and [Environment]::UserInteractive) {
+            try {
+                Add-Type -AssemblyName System.Windows.Forms
+                $ofd = New-Object System.Windows.Forms.OpenFileDialog
+                $ofd.Title = "Select Microsoft DXC archive (dxc_2025_02_20.zip) or dxc.exe"
+                $ofd.Filter = "DXC Archive or Executable (*.zip;dxc.exe)|*.zip;dxc.exe|All Files (*.*)|*.*"
+                $ofd.InitialDirectory = Join-Path $env:USERPROFILE "Downloads"
+                if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                    $picked = $ofd.FileName
+                    if ($picked.EndsWith(".zip", [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $Dxc = Expand-DxcZipToCache $picked $dxcDir
+                    } elseif (Test-Path $picked) {
+                        $Dxc = $picked
+                    }
                 }
-            }
-        } catch {}
+            } catch {}
+        }
     }
     if (!$Dxc -or !(Test-Path $Dxc)) {
         throw "Failed to locate or download dxc.exe. Download $dxcUrl and place it in Downloads or $LocalCache\dxc\bin\x64\dxc.exe."
@@ -797,7 +799,7 @@ try {
         if ([IO.Path]::GetFullPath($r2Int8Out) -ne [IO.Path]::GetFullPath($r2Int8Cache))    { Copy-Item $r2Int8Out $r2Int8Cache -Force }
         if ([IO.Path]::GetFullPath($r2Int8SOut) -ne [IO.Path]::GetFullPath($r2Int8SCache))  { Copy-Item $r2Int8SOut $r2Int8SCache -Force }
         if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache))     { Copy-Item $OrigDllAbs $coreCache -Force }
-        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.5.2" -NoNewline
+        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.6" -NoNewline
     }
     Write-Host "SUCCESS! Local shader packs & global FSR 4.0.2 core ready:" -ForegroundColor Green
     Write-Host "  - $r3Out" -ForegroundColor Green

@@ -146,6 +146,7 @@ uint getChar(uint row, uint col) {
 }
 
 bool sampleGlyph(uint ch, uint gx, uint gy) {
+    if (ch >= 97u && ch <= 122u) ch -= 32u; // fold lowercase a-z -> A-Z for 5x7 uppercase font
     if (ch < 32u || ch >= 128u || gx >= 5u || gy >= 7u) return false;
     uint2 g = kFont5x7[ch - 32u];
     if (gy < 6u) {
@@ -254,27 +255,27 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // MFG pills: "MFG : [DFG] [2X] [3X] [4X] [5X] [6X]"
+    // MFG pills: "MFG : [AUTO] [2X] [3X] [4X] [5X] [6X]"
     if (compactMode == 0u && y >= 35u && y < 57u) {
         bool inModeBtn = false;
         uint mx0 = 0u, mx1 = 0u;
-        if      (x >=  82u && x < 148u) { mx0 =  82u; mx1 = 148u; inModeBtn = true; }
-        else if (x >= 154u && x < 208u) { mx0 = 154u; mx1 = 208u; inModeBtn = true; }
-        else if (x >= 214u && x < 268u) { mx0 = 214u; mx1 = 268u; inModeBtn = true; }
-        else if (x >= 274u && x < 328u) { mx0 = 274u; mx1 = 328u; inModeBtn = true; }
-        else if (x >= 334u && x < 388u) { mx0 = 334u; mx1 = 388u; inModeBtn = true; }
-        else if (x >= 394u && x < 448u) { mx0 = 394u; mx1 = 448u; inModeBtn = true; }
+        if      (x >=  82u && x < 160u) { mx0 =  82u; mx1 = 160u; inModeBtn = true; }
+        else if (x >= 166u && x < 220u) { mx0 = 166u; mx1 = 220u; inModeBtn = true; }
+        else if (x >= 226u && x < 280u) { mx0 = 226u; mx1 = 280u; inModeBtn = true; }
+        else if (x >= 286u && x < 340u) { mx0 = 286u; mx1 = 340u; inModeBtn = true; }
+        else if (x >= 346u && x < 400u) { mx0 = 346u; mx1 = 400u; inModeBtn = true; }
+        else if (x >= 406u && x < 460u) { mx0 = 406u; mx1 = 460u; inModeBtn = true; }
         if (inModeBtn) {
             bool onModeBdr = (x == mx0 || x + 1u == mx1 || y == 35u || y == 56u);
             cardCol = onModeBdr ? float3(0.28f, 0.40f, 0.54f) : float3(0.07f, 0.12f, 0.18f);
             cardAlpha = 0.92f;
         }
         uint pillX0 = (selectedMode == 0u) ? 82u
-                    : ((selectedMode == 2u) ? 154u
-                    : ((selectedMode == 3u) ? 214u
-                    : ((selectedMode == 4u) ? 274u
-                    : ((selectedMode == 5u) ? 334u : 394u))));
-        uint pillW  = (selectedMode == 0u) ? 66u : 54u;
+                    : ((selectedMode == 2u) ? 166u
+                    : ((selectedMode == 3u) ? 226u
+                    : ((selectedMode == 4u) ? 286u
+                    : ((selectedMode == 5u) ? 346u : 406u))));
+        uint pillW  = (selectedMode == 0u) ? 78u : 54u;
         uint pillX1 = pillX0 + pillW;
         if (x >= pillX0 && x < pillX1) {
             bool pb = (x == pillX0 || x + 1u == pillX1 || y == 35u || y == 56u);
@@ -406,28 +407,50 @@ void main(uint3 tid : SV_DispatchThreadID) {
 )HLSL";
 
     FILE* f = fopen(outHlsl.c_str(), "wb");
-    fwrite(hlsl.data(), 1, hlsl.size(), f);
-    fclose(f);
+    if (!f || fwrite(hlsl.data(), 1, hlsl.size(), f) != hlsl.size() || fclose(f) != 0) {
+        if (f) fclose(f);
+        fprintf(stderr, "Failed to write %s\n", outHlsl.c_str());
+        return 1;
+    }
 
     std::string cmd = "\"" + dxcPath + "\" -T cs_6_6 -E main -O3 -Fo \"" + outDxbc + "\" \"" + outHlsl + "\"";
     STARTUPINFOA si = {}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
     std::vector<char> buf(cmd.begin(), cmd.end()); buf.push_back('\0');
     if (!CreateProcessA(nullptr, buf.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
-        printf("CreateProcessA failed\n"); return 1;
+        fprintf(stderr, "CreateProcessA failed err=%lu\n", GetLastError());
+        return 1;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD ec = 1; GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    if (ec != 0) { printf("DXC failed rc=%lu\n", ec); return 1; }
+    if (ec != 0) { fprintf(stderr, "DXC failed rc=%lu\n", ec); return 1; }
 
     FILE* bf = fopen(outDxbc.c_str(), "rb");
-    fseek(bf, 0, SEEK_END); long sz = ftell(bf); fseek(bf, 0, SEEK_SET);
+    if (!bf || fseek(bf, 0, SEEK_END) != 0) {
+        if (bf) fclose(bf);
+        fprintf(stderr, "Failed to open %s\n", outDxbc.c_str());
+        return 1;
+    }
+    long sz = ftell(bf);
+    if (sz <= 0 || fseek(bf, 0, SEEK_SET) != 0) {
+        fclose(bf);
+        fprintf(stderr, "Invalid compiled shader size in %s\n", outDxbc.c_str());
+        return 1;
+    }
     std::vector<uint8_t> bin((size_t)sz);
-    fread(bin.data(), 1, (size_t)sz, bf);
+    if (fread(bin.data(), 1, (size_t)sz, bf) != (size_t)sz) {
+        fclose(bf);
+        fprintf(stderr, "Failed to read %s\n", outDxbc.c_str());
+        return 1;
+    }
     fclose(bf);
 
     FILE* hdr = fopen(outHdr.c_str(), "wb");
+    if (!hdr) {
+        fprintf(stderr, "Failed to open %s\n", outHdr.c_str());
+        return 1;
+    }
     fprintf(hdr, "#pragma once\n#include <cstdint>\n\nstatic const uint8_t k_mfg_overlay_cs[%zu] = {\n", bin.size());
     for (size_t i = 0; i < bin.size(); i++) {
         if (i % 16 == 0) fprintf(hdr, "    ");
@@ -435,7 +458,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (i % 16 == 15 || i + 1 == bin.size()) fprintf(hdr, "\n");
     }
     fprintf(hdr, "};\n");
-    fclose(hdr);
+    if (ferror(hdr) || fclose(hdr) != 0) {
+        fprintf(stderr, "Failed while writing %s\n", outHdr.c_str());
+        return 1;
+    }
     printf("Compiled pixel-perfect mfg_overlay_cs -> %zu bytes\n", bin.size());
     return 0;
 }

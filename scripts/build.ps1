@@ -254,7 +254,7 @@ if ($RunTests) {
         Copy-Item $DistTools (Join-Path $TestRunDir "tools_bin") -Recurse -Force
 
         Write-Host "[TEST] Running player-side setup_shaders.ps1 on amd_fidelityfx_framegeneration_dx12.dll.old..." -ForegroundColor Cyan
-        & (Join-Path $TestRunDir "setup_shaders.ps1") -DxcPath $Dxc -Jobs $Jobs -NoCacheCopy
+        & (Join-Path $TestRunDir "setup_shaders.ps1") -DxcPath $Dxc -Jobs $Jobs -OutDir $TestRunDir -NoGui -ForceBuildPacks -NoCacheCopy
         if ($LASTEXITCODE -ne 0) { throw "setup_shaders.ps1 failed!" }
 
         Push-Location $TestRunDir

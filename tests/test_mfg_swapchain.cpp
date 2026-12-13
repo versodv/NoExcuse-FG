@@ -85,7 +85,7 @@ typedef ffxReturnCode_t (*PFN_ffxDestroyContext)(ffxContext*, const void*);
 typedef ffxReturnCode_t (*PFN_ffxConfigure)(ffxContext*, const ffxConfigureDescHeader*);
 typedef ffxReturnCode_t (*PFN_ffxDispatch)(ffxContext*, const ffxDispatchDescHeader*);
 
-static const int W = 1280, H = 720;
+static int W = 1280, H = 720;
 static PFN_ffxDispatch g_pDispatch = nullptr;
 static ffxContext g_fgCtx = nullptr;
 static std::atomic<int> g_fgCbCalls{0};
@@ -131,8 +131,16 @@ static FfxApiResource mkRes(ID3D12Resource* r, uint32_t fmt, uint32_t usage, uin
 
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    // Test 3x mode via env var!
-    // env MLFG_MULTIPLIER
+    // Adapt resolution & frame count automatically for hot-swap / pacing-stats test matrices
+    const char* envHs = getenv("MLFG_TEST_HOTSWAP");
+    const char* envPs = getenv("MLFG_PACING_STATS");
+    const bool hsOn = (envHs && envHs[0] == '1');
+    const bool psOn = (envPs && envPs[0] == '1');
+    if (hsOn) { W = 2560; H = 1440; }
+    if (const char* ew = getenv("MLFG_TEST_W")) { int v = atoi(ew); if (v >= 640 && v <= 3840) W = v; }
+    if (const char* eh = getenv("MLFG_TEST_H")) { int v = atoi(eh); if (v >= 360 && v <= 2160) H = v; }
+    int NFRAMES = (hsOn || psOn) ? 136 : 24;
+    if (const char* ef = getenv("MLFG_TEST_FRAMES")) { int v = atoi(ef); if (v >= 8 && v <= 400) NFRAMES = v; }
 
     WNDCLASSA wc = {};
     wc.lpfnWndProc = DefWindowProcA;
@@ -289,8 +297,15 @@ int main() {
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&tStart);
 
-    // Run 24 real frames with MFG active on the real SwapChain
-    const int NFRAMES = 24;
+    ID3D12DescriptorHeap* rtvHeap = nullptr;
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 1;
+        dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap));
+    }
+
+    // Run real frames with animated moving color bars so [PIX-DIFF] verifies non-black, non-frozen interpolation!
     for (int f = 1; f <= NFRAMES; f++) {
         MSG msg; while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
 
@@ -305,6 +320,27 @@ int main() {
         pConfig(&g_fgCtx, &cfg.header);
 
         ca->Reset(); cl->Reset(ca, nullptr);
+        // Paint moving bright vertical stripes + center sweeping bar onto current backbuffer
+        ID3D12Resource* curBB = nullptr;
+        if (rtvHeap && SUCCEEDED(ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB))) && curBB) {
+            D3D12_RESOURCE_BARRIER bToRt = {};
+            bToRt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bToRt.Transition = {curBB, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
+            cl->ResourceBarrier(1, &bToRt);
+            D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+            dev->CreateRenderTargetView(curBB, nullptr, rtvH);
+            const float bg[4] = {0.10f + 0.06f * ((f % 8) / 7.0f), 0.22f, 0.36f + 0.08f * (((f + 3) % 8) / 7.0f), 1.0f};
+            cl->ClearRenderTargetView(rtvH, bg, 0, nullptr);
+            int bx = (W / 2 - 200) + ((f * 28) % 360);
+            D3D12_RECT rect = {bx, H / 4, bx + 120, (H * 3) / 4};
+            const float fgCol[4] = {0.92f, 0.55f, 0.15f, 1.0f};
+            cl->ClearRenderTargetView(rtvH, fgCol, 1, &rect);
+            D3D12_RESOURCE_BARRIER bToPres = {};
+            bToPres.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bToPres.Transition = {curBB, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT};
+            cl->ResourceBarrier(1, &bToPres);
+            curBB->Release();
+        }
         FfxDispatchPrepV2 prep = {};
         prep.header.type = 0x0002000CULL;
         prep.frameID = (uint64_t)f;
@@ -347,11 +383,13 @@ int main() {
     HRESULT hrRes = ffxSC->ResizeBuffers(3, 1600, 900, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
     printf("[RESIZE] ResizeBuffers(1600x900) hr=0x%08lX | devRem=0x%08lX\n", hrRes, dev->GetDeviceRemovedReason());
 
+    if (rtvHeap) rtvHeap->Release();
     pDestroy(&g_fgCtx, nullptr);
     ffxSC->Release();
     pDestroy(&scCtx, nullptr);
     DestroyWindow(hwnd);
-    printf("ALL_TESTS_PASSED\n");
-    return (SUCCEEDED(hrRes) && SUCCEEDED(dev->GetDeviceRemovedReason())) ? 0 : 1;
+    bool ok = SUCCEEDED(hrRes) && SUCCEEDED(dev->GetDeviceRemovedReason()) && g_fgCbCalls.load() > 0;
+    printf("%s (fgCallbacks=%d)\n", ok ? "ALL_TESTS_PASSED" : "TEST_FAILED", g_fgCbCalls.load());
+    return ok ? 0 : 1;
 }
 

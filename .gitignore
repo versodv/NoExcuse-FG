@@ -19,6 +19,7 @@ MEMORY.md
 *.bmp
 *.log
 *.csv
+*.rar
 
 # Generated C++ shader headers
 src/island_shaders_4k.h

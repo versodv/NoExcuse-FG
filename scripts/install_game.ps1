@@ -1044,8 +1044,8 @@ function Test-DirWritable([string]$Dir) {
 # =====================================================================
 # ADIM 1/2: Global FSR 4.0.2 & Shader Onbellegi (Gerekiyorsa ilk asamada!)
 # =====================================================================
-$ShaderPackVer = "v1.5.5.2"
-$CompatShaderPackVers = @("v1.5.5.2")
+$ShaderPackVer = "v1.5.6"
+$CompatShaderPackVers = @("v1.5.6")
 if (!$Uninstall) {
     if ($PreGameDir) { $PreTargetDir = Find-TargetDir $PreGameDir }
 

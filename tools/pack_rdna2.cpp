@@ -21,7 +21,7 @@ struct PackEntry {
     uint32_t size;
 };
 struct PackHeader {
-    uint32_t magic;      // 'R2SH'
+    uint32_t magic;      // 'R2SH' / 'R2I8' / 'R2S2'
     uint32_t count;
     uint32_t rawSize;
     uint32_t compSize;
@@ -40,6 +40,10 @@ int main(int argc, char** argv) {
     for (int i = 4; i < argc; ++i) {
         if (strcmp(argv[i], "--int8") == 0) int8Mode = 1;
         else if (strcmp(argv[i], "--int8-static") == 0) int8Mode = 2;
+        else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            return 1;
+        }
     }
     if (!r2Dir.empty() && r2Dir.back() != '\\' && r2Dir.back() != '/') r2Dir.push_back('/');
     if (!islDir.empty() && islDir.back() != '\\' && islDir.back() != '/') islDir.push_back('/');
@@ -57,23 +61,25 @@ int main(int argc, char** argv) {
     std::vector<PackEntry> entries;
     std::vector<uint8_t> payload;
 
-    auto addFile = [&](int pn, const std::string& path) {
+    auto addFile = [&](int pn, const std::string& path) -> bool {
         std::ifstream f(path, std::ios::binary);
-        if (!f) { fprintf(stderr, "Missing %s\n", path.c_str()); exit(1); }
+        if (!f) { fprintf(stderr, "Missing %s\n", path.c_str()); return false; }
         std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), {});
+        if (d.empty()) { fprintf(stderr, "Empty shader file %s\n", path.c_str()); return false; }
         PackEntry e;
         e.passId = (uint32_t)pn;
         e.offset = (uint32_t)payload.size();
         e.size   = (uint32_t)d.size();
         entries.push_back(e);
         payload.insert(payload.end(), d.begin(), d.end());
+        return true;
     };
 
     for (int pn : kWmmaPasses) {
-        addFile(pn, r2Dir + "mlfi_4k_pass" + std::to_string(pn) + "_rdna2.dxbc");
+        if (!addFile(pn, r2Dir + "mlfi_4k_pass" + std::to_string(pn) + "_rdna2.dxbc")) return 1;
     }
     for (int pn : kOddIslandPasses) {
-        addFile(pn, islDir + "mlfi_4k_pass" + std::to_string(pn) + "_fp16.dxbc");
+        if (!addFile(pn, islDir + "mlfi_4k_pass" + std::to_string(pn) + "_fp16.dxbc")) return 1;
     }
 
     // Build raw blob: [entries array][payload bytes]
@@ -84,16 +90,28 @@ int main(int argc, char** argv) {
     memcpy(raw.data() + entBytes, payload.data(), payload.size());
 
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (!ntdll) {
+        fprintf(stderr, "Failed to resolve ntdll.dll\n");
+        return 1;
+    }
     auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
     auto pComp = (PFN_RtlCompressBuffer)GetProcAddress(ntdll, "RtlCompressBuffer");
+    if (!pWork || !pComp) {
+        fprintf(stderr, "Failed to resolve RtlCompressBuffer exports from ntdll.dll\n");
+        return 1;
+    }
 
     ULONG wsComp = 0, wsFrag = 0;
-    pWork(FMT_XPRESS_HUFF, &wsComp, &wsFrag);
+    LONG wsSt = pWork(FMT_XPRESS_HUFF, &wsComp, &wsFrag);
+    if (wsSt != 0) {
+        fprintf(stderr, "RtlGetCompressionWorkSpaceSize failed: 0x%08lX\n", wsSt);
+        return 1;
+    }
     std::vector<uint8_t> ws(wsComp);
     std::vector<uint8_t> comp(raw.size() + 65536);
     ULONG finalComp = 0;
     LONG st = pComp(FMT_XPRESS_HUFF, raw.data(), (ULONG)raw.size(), comp.data(), (ULONG)comp.size(), 4096, &finalComp, ws.data());
-    if (st != 0) {
+    if (st != 0 || finalComp == 0) {
         fprintf(stderr, "RtlCompressBuffer failed: 0x%08lX\n", st);
         return 1;
     }
@@ -106,8 +124,16 @@ int main(int argc, char** argv) {
     hdr.compSize = (uint32_t)comp.size();
 
     std::ofstream of(outPath, std::ios::binary);
+    if (!of) {
+        fprintf(stderr, "Failed to open output pack %s\n", outPath.c_str());
+        return 1;
+    }
     of.write((const char*)&hdr, sizeof(hdr));
     of.write((const char*)comp.data(), comp.size());
+    if (!of.good()) {
+        fprintf(stderr, "Failed to write output pack %s\n", outPath.c_str());
+        return 1;
+    }
     const char* tag = (int8Mode == 2) ? " INT8-STATIC" : ((int8Mode == 1) ? " INT8-DYN" : "");
     printf("Packed %u RDNA2%s shaders: raw=%u B -> compressed=%u B (%.2fx ratio!)\n",
         hdr.count, tag, hdr.rawSize, hdr.compSize, double(hdr.rawSize) / double(hdr.compSize));

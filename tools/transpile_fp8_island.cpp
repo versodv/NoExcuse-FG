@@ -267,23 +267,37 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
         }
     }
 
-    // Compute dominators using bitsets (N <= 75 -> two uint64_t!)
+    if (N <= 0) {
+        fprintf(stderr, "ERROR: pass%d has 0 basic blocks in %s\n", pn, inPath);
+        return false;
+    }
+
+    // Compute dominators using dynamic bitsets (arbitrary N, zero 1ULL<<64 UB)
     struct BSet {
-        uint64_t lo = 0, hi = 0;
-        void setAll(int n) { lo = (n >= 64) ? ~0ULL : ((1ULL << n) - 1); hi = (n > 64) ? ((1ULL << (n - 64)) - 1) : 0; }
-        void set(int b) { if (b < 64) lo |= (1ULL << b); else hi |= (1ULL << (b - 64)); }
-        bool test(int b) const { return (b < 64) ? ((lo >> b) & 1) : ((hi >> (b - 64)) & 1); }
-        bool operator!=(const BSet& o) const { return lo != o.lo || hi != o.hi; }
-        BSet operator&(const BSet& o) const { return {lo & o.lo, hi & o.hi}; }
+        std::vector<uint64_t> w;
+        BSet() = default;
+        explicit BSet(int n) : w((size_t)((n + 63) / 64), 0ULL) {}
+        void setAll(int n) {
+            w.assign((size_t)((n + 63) / 64), ~0ULL);
+            if (n % 64) w.back() = (1ULL << (n % 64)) - 1ULL;
+        }
+        void set(int b) { w[(size_t)(b >> 6)] |= (1ULL << (b & 63)); }
+        bool test(int b) const { return ((w[(size_t)(b >> 6)] >> (b & 63)) & 1ULL) != 0ULL; }
+        bool operator!=(const BSet& o) const { return w != o.w; }
+        BSet operator&(const BSet& o) const {
+            BSet r; r.w.resize(w.size());
+            for (size_t i = 0; i < w.size(); i++) r.w[i] = w[i] & o.w[i];
+            return r;
+        }
     };
-    std::vector<BSet> dom(N);
+    std::vector<BSet> dom(N, BSet(N));
     dom[0].set(0);
     for (int i = 1; i < N; i++) dom[i].setAll(N);
     bool changed = true;
     while (changed) {
         changed = false;
         for (int i = 1; i < N; i++) {
-            BSet cur; cur.setAll(N);
+            BSet cur(N); cur.setAll(N);
             for (int p : preds[i]) cur = cur & dom[p];
             cur.set(i);
             if (cur != dom[i]) { dom[i] = cur; changed = true; }
@@ -293,15 +307,19 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
     // Compute post-dominators (exit node = ret block)
     int retIdx = -1;
     for (int i = 0; i < N; i++) if (blocks[i].isRet) retIdx = i;
-    std::vector<BSet> pdom(N);
+    if (retIdx < 0) {
+        fprintf(stderr, "ERROR: pass%d has no ret block in %s\n", pn, inPath);
+        return false;
+    }
+    std::vector<BSet> pdom(N, BSet(N));
     for (int i = 0; i < N; i++) pdom[i].setAll(N);
-    pdom[retIdx] = {}; pdom[retIdx].set(retIdx);
+    pdom[retIdx] = BSet(N); pdom[retIdx].set(retIdx);
     changed = true;
     while (changed) {
         changed = false;
         for (int i = 0; i < N; i++) {
             if (i == retIdx) continue;
-            BSet cur; cur.setAll(N);
+            BSet cur(N); cur.setAll(N);
             for (int s : succIdx[i]) cur = cur & pdom[s];
             cur.set(i);
             if (cur != pdom[i]) { pdom[i] = cur; changed = true; }
@@ -403,6 +421,7 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
         os << ind << "}\n";
     };
 
+    bool emitErr = false;
     auto emitBlockBody = [&](int bIdx, const std::string& ind) {
         const auto& blk = blocks[bIdx];
         for (const auto& ins : blk.insts) {
@@ -464,9 +483,27 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
                 else if (ins.rest.find("@dx.op.threadId.i32") != std::string::npos) os << ind << dst << " = _tid." << "xyz"[atoi(stripType(args[1]).c_str())] << ";\n";
                 else if (ins.rest.find("@dx.op.threadIdInGroup") != std::string::npos) os << ind << dst << " = _gtid." << "xyz"[atoi(stripType(args[1]).c_str())] << ";\n";
                 else if (ins.rest.find("@dx.op.cbufferLoadLegacy") != std::string::npos) os << ind << "c" << ins.lhs.substr(1) << " = tensorSizes[" << valExpr(stripType(args[2]), varTypes) << "];\n";
-                else if (ins.rest.find("@dx.op.binary.i32") != std::string::npos) os << ind << dst << " = min(" << valExpr(stripType(args[1]), varTypes) << ", " << valExpr(stripType(args[2]), varTypes) << ");\n";
-                else if (ins.rest.find("@dx.op.binary.f32") != std::string::npos) os << ind << dst << " = max(" << valExpr(stripType(args[1]), varTypes) << ", " << valExpr(stripType(args[2]), varTypes) << ");\n";
-                else if (ins.rest.find("@dx.op.tertiary.i32") != std::string::npos) os << ind << dst << " = " << valExpr(stripType(args[1]), varTypes) << " * " << valExpr(stripType(args[2]), varTypes) << " + " << valExpr(stripType(args[3]), varTypes) << ";\n";
+                else if (ins.rest.find("@dx.op.binary.i32") != std::string::npos) {
+                    int dop = atoi(stripType(args[0]).c_str());
+                    std::string a = valExpr(stripType(args[1]), varTypes), b = valExpr(stripType(args[2]), varTypes);
+                    if (dop == 40)      os << ind << dst << " = min(" << a << ", " << b << ");\n";
+                    else if (dop == 39) os << ind << dst << " = max(" << a << ", " << b << ");\n";
+                    else if (dop == 38) os << ind << dst << " = uint(min(int(" << a << "), int(" << b << ")));\n";
+                    else if (dop == 37) os << ind << dst << " = uint(max(int(" << a << "), int(" << b << ")));\n";
+                    else { fprintf(stderr, "ERROR: pass%d unsupported @dx.op.binary.i32 opcode=%d\n", pn, dop); emitErr = true; }
+                } else if (ins.rest.find("@dx.op.binary.f32") != std::string::npos) {
+                    int dop = atoi(stripType(args[0]).c_str());
+                    std::string a = valExpr(stripType(args[1]), varTypes), b = valExpr(stripType(args[2]), varTypes);
+                    if (dop == 35)      os << ind << dst << " = max(" << a << ", " << b << ");\n";
+                    else if (dop == 36) os << ind << dst << " = min(" << a << ", " << b << ");\n";
+                    else { fprintf(stderr, "ERROR: pass%d unsupported @dx.op.binary.f32 opcode=%d\n", pn, dop); emitErr = true; }
+                } else if (ins.rest.find("@dx.op.tertiary.i32") != std::string::npos) {
+                    int dop = atoi(stripType(args[0]).c_str());
+                    std::string a = valExpr(stripType(args[1]), varTypes), b = valExpr(stripType(args[2]), varTypes), c = valExpr(stripType(args[3]), varTypes);
+                    if (dop == 49)      os << ind << dst << " = " << a << " * " << b << " + " << c << ";\n"; // UMad
+                    else if (dop == 48) os << ind << dst << " = uint(int(" << a << ") * int(" << b << ") + int(" << c << "));\n"; // IMad
+                    else { fprintf(stderr, "ERROR: pass%d unsupported @dx.op.tertiary.i32 opcode=%d\n", pn, dop); emitErr = true; }
+                }
                 else if (ins.rest.find("@dx.op.rawBufferLoad") != std::string::npos) os << ind << "r" << ins.lhs.substr(1) << " = " << (ins.rawRes=="t0"?"InitializerBuffer":"ScratchBuffer") << ".Load(" << valExpr(ins.rawAddr, varTypes) << ");\n";
                 else if (ins.rest.find("@dx.op.rawBufferStore") != std::string::npos) {
                     std::string addrE = valExpr(stripType(args[2]), varTypes);
@@ -566,10 +603,18 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
     emitRegion(0, -1, -1, "    ");
     os << "}\n";
 
+    if (emitErr) return false;
     FILE* fo = fopen(outPath, "wb");
+    if (!fo) {
+        fprintf(stderr, "ERROR: Failed to open output %s\n", outPath);
+        return false;
+    }
     std::string outStr = os.str();
-    fwrite(outStr.data(), 1, outStr.size(), fo);
-    fclose(fo);
+    bool writeOk = (fwrite(outStr.data(), 1, outStr.size(), fo) == outStr.size()) && (fclose(fo) == 0);
+    if (!writeOk) {
+        fprintf(stderr, "ERROR: Failed to write output %s\n", outPath);
+        return false;
+    }
     printf("pass%d: N=%d loops=%zu -> %zu B structured HLSL\n", pn, N, loops.size(), outStr.size());
     return true;
 }

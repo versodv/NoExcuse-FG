@@ -721,8 +721,16 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
         }
     }
 
+    if (N <= 0) {
+        fprintf(stderr, "ERROR: pass%d has 0 basic blocks in %s\n", pn, inPath);
+        return false;
+    }
     int retIdx = -1;
     for (int i = 0; i < N; i++) if (blocks[i].isRet) retIdx = i;
+    if (retIdx < 0) {
+        fprintf(stderr, "ERROR: pass%d has no ret block in %s\n", pn, inPath);
+        return false;
+    }
     std::vector<BSet> pdom(N, BSet(N));
     for (int i = 0; i < N; i++) pdom[i].setAll(N);
     pdom[retIdx] = BSet(N); pdom[retIdx].set(retIdx);
@@ -824,6 +832,7 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
         os << ind << "}\n";
     };
 
+    bool emitErr = false;
     auto emitBlockBody = [&](int bIdx, const std::string& ind) {
         const auto& blk = blocks[bIdx];
         for (const auto& ins : blk.insts) {
@@ -925,17 +934,42 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
                 else if (ins.rest.find("@dx.op.threadId.i32") != std::string::npos) os << ind << dst << " = _tid." << "xyz"[atoi(stripType(args[1]).c_str())] << ";\n";
                 else if (ins.rest.find("@dx.op.threadIdInGroup") != std::string::npos) os << ind << dst << " = _gtid." << "xyz"[atoi(stripType(args[1]).c_str())] << ";\n";
                 else if (ins.rest.find("@dx.op.cbufferLoadLegacy") != std::string::npos) os << ind << "c" << ins.lhs.substr(1) << " = tensorSizes[" << valExpr(stripType(args[2]), varTypes) << "];\n";
-                else if (ins.rest.find("@dx.op.binary.i32") != std::string::npos) os << ind << dst << " = min(" << valExpr(stripType(args[1]), varTypes) << ", " << valExpr(stripType(args[2]), varTypes) << ");\n";
-                else if (ins.rest.find("@dx.op.binary.f32") != std::string::npos || ins.rest.find("@dx.op.binary.f16") != std::string::npos)
-                    os << ind << dst << " = max(" << valExpr(stripType(args[1]), varTypes) << ", " << valExpr(stripType(args[2]), varTypes) << ");\n";
-                else if (ins.rest.find("@dx.op.unary.f32") != std::string::npos)
-                    os << ind << dst << " = exp2(" << valExpr(stripType(args[1]), varTypes) << ");\n";
-                else if (ins.rest.find("@dx.op.legacyF32ToF16") != std::string::npos)
+                else if (ins.rest.find("@dx.op.binary.i32") != std::string::npos) {
+                    int dop = atoi(stripType(args[0]).c_str());
+                    std::string a = valExpr(stripType(args[1]), varTypes), b = valExpr(stripType(args[2]), varTypes);
+                    if (dop == 40)      os << ind << dst << " = min(" << a << ", " << b << ");\n";
+                    else if (dop == 39) os << ind << dst << " = max(" << a << ", " << b << ");\n";
+                    else if (dop == 38) os << ind << dst << " = uint(min(int(" << a << "), int(" << b << ")));\n";
+                    else if (dop == 37) os << ind << dst << " = uint(max(int(" << a << "), int(" << b << ")));\n";
+                    else { fprintf(stderr, "ERROR: pass%d unsupported @dx.op.binary.i32 opcode=%d\n", pn, dop); emitErr = true; }
+                } else if (ins.rest.find("@dx.op.binary.f32") != std::string::npos || ins.rest.find("@dx.op.binary.f16") != std::string::npos) {
+                    int dop = atoi(stripType(args[0]).c_str());
+                    std::string a = valExpr(stripType(args[1]), varTypes), b = valExpr(stripType(args[2]), varTypes);
+                    if (dop == 35)      os << ind << dst << " = max(" << a << ", " << b << ");\n";
+                    else if (dop == 36) os << ind << dst << " = min(" << a << ", " << b << ");\n";
+                    else { fprintf(stderr, "ERROR: pass%d unsupported @dx.op.binary.f32/f16 opcode=%d\n", pn, dop); emitErr = true; }
+                } else if (ins.rest.find("@dx.op.unary.f32") != std::string::npos) {
+                    int dop = atoi(stripType(args[0]).c_str());
+                    std::string a = valExpr(stripType(args[1]), varTypes);
+                    if (dop == 21)      os << ind << dst << " = exp2(" << a << ");\n";
+                    else if (dop == 6)  os << ind << dst << " = abs(" << a << ");\n";
+                    else if (dop == 7)  os << ind << dst << " = saturate(" << a << ");\n";
+                    else if (dop == 22) os << ind << dst << " = frac(" << a << ");\n";
+                    else if (dop == 23) os << ind << dst << " = log2(" << a << ");\n";
+                    else if (dop == 24) os << ind << dst << " = sqrt(" << a << ");\n";
+                    else if (dop == 25) os << ind << dst << " = rsqrt(" << a << ");\n";
+                    else { fprintf(stderr, "ERROR: pass%d unsupported @dx.op.unary.f32 opcode=%d\n", pn, dop); emitErr = true; }
+                } else if (ins.rest.find("@dx.op.legacyF32ToF16") != std::string::npos)
                     os << ind << dst << " = f32tof16(" << valExpr(stripType(args[1]), varTypes) << ");\n";
                 else if (ins.rest.find("@dx.op.barrier") != std::string::npos)
                     os << ind << "GroupMemoryBarrierWithGroupSync();\n";
-                else if (ins.rest.find("@dx.op.tertiary.i32") != std::string::npos)
-                    os << ind << dst << " = " << valExpr(stripType(args[1]), varTypes) << " * " << valExpr(stripType(args[2]), varTypes) << " + " << valExpr(stripType(args[3]), varTypes) << ";\n";
+                else if (ins.rest.find("@dx.op.tertiary.i32") != std::string::npos) {
+                    int dop = atoi(stripType(args[0]).c_str());
+                    std::string a = valExpr(stripType(args[1]), varTypes), b = valExpr(stripType(args[2]), varTypes), c = valExpr(stripType(args[3]), varTypes);
+                    if (dop == 49)      os << ind << dst << " = " << a << " * " << b << " + " << c << ";\n"; // UMad
+                    else if (dop == 48) os << ind << dst << " = uint(int(" << a << ") * int(" << b << ") + int(" << c << "));\n"; // IMad
+                    else { fprintf(stderr, "ERROR: pass%d unsupported @dx.op.tertiary.i32 opcode=%d\n", pn, dop); emitErr = true; }
+                }
                 else if (ins.rest.find("@dx.op.rawBufferLoad") != std::string::npos)
                     os << ind << "r" << ins.lhs.substr(1) << " = " << (ins.rawRes=="t0"?"InitializerBuffer":"ScratchBuffer") << ".Load(" << valExpr(ins.rawAddr, varTypes) << ");\n";
                 else if (ins.rest.find("@dx.op.rawBufferStore") != std::string::npos) {
@@ -1017,11 +1051,18 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
     emitRegion(0, -1, -1, "    ");
     os << "}\n";
 
+    if (emitErr) return false;
     FILE* fo = fopen(outPath, "wb");
-    if (!fo) return false;
+    if (!fo) {
+        fprintf(stderr, "ERROR: Failed to open output %s\n", outPath);
+        return false;
+    }
     std::string outStr = os.str();
-    fwrite(outStr.data(), 1, outStr.size(), fo);
-    fclose(fo);
+    bool writeOk = (fwrite(outStr.data(), 1, outStr.size(), fo) == outStr.size()) && (fclose(fo) == 0);
+    if (!writeOk) {
+        fprintf(stderr, "ERROR: Failed to write output %s\n", outPath);
+        return false;
+    }
     return true;
 }
 

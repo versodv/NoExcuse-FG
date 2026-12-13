@@ -1,8 +1,8 @@
 # NoExcuse (`noexcuse-fg`) — RDNA 4, 3 ve 2 için ML Frame Generation, 2×–6×
 
-**NoExcuse** (`noexcuse-fg`), **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — doğal FP8 WMMA, sadece MFG katmanı; *RX 9070 XT'de çalıştığı doğrulandı, resmi log bekleniyor*), **AMD RDNA 3 / 3.5** (`RX 7000`, ROG Ally `780M / 890M / 8060S` — donanımsal FP16 WMMA) ve **AMD RDNA 2** (`RX 6000` — saf SM 6.6 Software-WMMA & INT8 DP4A, `fifo=2` Hibrit Pacer + G0 Telafisi) kartlarında **FSR 4.0.2 MLFG + Multi-Frame Generation (`DFG / 2× / 3× / 4× / 5× / 6×`)** çalıştırır. *(Canlı oyun testleri `RX 7800 XT`, `RX 6800` ve `RX 6700 XT` üzerinde **Cyberpunk 2077**, **Crimson Desert** ve **Resident Evil Requiem** oyunlarında loglu olarak doğrulanmıştır.)*
+**NoExcuse** (`noexcuse-fg`), **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — doğal FP8 WMMA, sadece MFG katmanı; *RX 9070 XT'de çalıştığı doğrulandı, resmi log bekleniyor*), **AMD RDNA 3 / 3.5** (`RX 7000`, ROG Ally `780M / 890M / 8060S` — donanımsal FP16 WMMA) ve **AMD RDNA 2** (`RX 6000` — saf SM 6.6 Software-WMMA & INT8 DP4A, `fifo=2` Hibrit Pacer + G0 Telafisi) kartlarında **FSR 4.0.2 MLFG + Multi-Frame Generation (`Auto / 2× / 3× / 4× / 5× / 6×`)** çalıştırır. *(Canlı oyun testleri `RX 7800 XT`, `RX 6800` ve `RX 6700 XT` üzerinde **Cyberpunk 2077**, **The Witcher 3**, **Pragmata**, **Ghost of Tsushima**, **Crimson Desert** ve **Resident Evil Requiem** oyunlarında loglu olarak doğrulanmıştır.)*
 
-**Sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı** prensibiyle tasarlanmıştır: hazır yayınlanan `amd_fidelityfx_framegeneration_dx12.dll` (`~2.2 MB`) içinde **hiçbir AMD DLL'i, model ağırlığı veya türetilmiş shader yoktur**. RDNA 4'te hiçbir yerel shader paketine bile gerek yoktur; RDNA 3/3.5 ve RDNA 2 için gereken yerel shader paketleri (`rdna3_island.bin` ve `rdna2_shaders.bin`) tek tıkla çalışan `setup_shaders.bat` ile kullanıcının kendi bilgisayarında kendi yasal AMD FSR 4.0.2 DLL'inden üretilir.
+**Sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı** prensibiyle tasarlanmıştır: hazır yayınlanan `amd_fidelityfx_framegeneration_dx12.dll` (`~4.9 MB`) içinde **hiçbir AMD DLL'i, model ağırlığı veya türetilmiş shader yoktur**. RDNA 4'te hiçbir yerel shader paketine bile gerek yoktur; RDNA 3/3.5 ve RDNA 2 için gereken yerel shader paketleri (`rdna3_island.bin` ve `rdna2_shaders.bin`) tek tıkla çalışan `setup_shaders.bat` ile kullanıcının kendi bilgisayarında kendi yasal AMD FSR 4.0.2 DLL'inden üretilir.
 
 > [!CAUTION]
 > **Sadece Tek Oyunculu (Single-Player) Oyunlar İçindir — Anti-Cheat Uyarısı**: Bu proje DLL değişimi, DirectX 12 PSO/SwapChain hook'ları ve çalışma zamanı bellek yaması (runtime patch) kullanır. **EAC, BattlEye, Ricochet, Vanguard, VAC gibi Anti-Cheat koruyuculu çevrimiçi / çok oyunculu oyunlarda kesinlikle kullanmayın!** Hesabınız yasaklanabilir (ban).
@@ -11,17 +11,17 @@
 
 ## 1. Oyuncular İçin Hızlı Kurulum (Derleyici / `g++` Gerekmez!)
 
-1. **`noexcuse-fg-v1.5.5.7-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\NoExcuse\`).
+1. **`noexcuse-fg-v1.5.6-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\NoExcuse\`).
 2. Doğrudan **`install_game.bat`** dosyasına çift tıklayın (veya oyun klasörünü üzerine sürükleyip bırakın):
    - **Adım 1/2 (Bilgisayarda tek seferlik otomatik kurulum):** GPU neslinizi ve `%LOCALAPPDATA%\RDNA3-MLFG\` önbelleğini kontrol eder.
      - **RDNA 4 (`RX 9000`):** Yerel shader derlemesini otomatik atlar; yalnızca eski FSR `3.1.x / 4.0.1` oyunları için gerekiyorsa `fsr402_core.dll`'i önbelleğe alır.
-     - **RDNA 3 / 3.5 & RDNA 2:** `v1.5.5.2` shader paketleri mevcutsa **yeniden derleme gerekmeden** otomatik kullanılır (`v1.5.5.1` ve daha eski kurulumlarda `install_game.bat` paketleri tek seferlik ~20 sn içinde otomatik yeniler)! İlk kurulumda Steam, Epic Games, GOG, XboxGames ve İndirilenler / Masaüstü (`.dll` + AMD SDK `.zip`) klasörlerinde resmi AMD FSR **4.0.2** (`~28.3 MB`) DLL'i otomatik arar. Bulamazsa net bir uyarı penceresi açarak bilgisayardan `.dll` / AMD SDK `.zip` seçmenizi veya tarayıcıda resmi **AMD FidelityFX SDK** sayfasını açmanızı sağlar; ardından yerel shader paketlerini otomatik derler. *(İsterseniz `setup_shaders.bat`'ı manuel de çalıştırabilirsiniz.)*
-   - **Adım 2/2 (Oyun kurulumu):** Global önbellek hazır olduğunda oyun klasörünü seçtirir, orijinal DLL'i `.dll.old` olarak yedekler ve doğru isimle proxy DLL'imizi kurar:
+     - **RDNA 3 / 3.5 & RDNA 2:** `v1.5.6` shader paketleri mevcutsa **yeniden derleme gerekmeden** otomatik kullanılır (`v1.5.5.x` ve daha eski kurulumlarda `install_game.bat` güncel RDNA 2 shader paketleri için paketleri tek seferlik ~20 sn içinde otomatik yeniler)! İlk kurulumda Steam, Epic Games, GOG, XboxGames ve İndirilenler / Masaüstü (`.dll` + AMD SDK `.zip`) klasörlerinde resmi AMD FSR **4.0.2** (`~28.3 MB`) DLL'i otomatik arar. Bulamazsa net bir uyarı penceresi açarak bilgisayardan `.dll` / AMD SDK `.zip` seçmenizi veya tarayıcıda resmi **AMD FidelityFX SDK** sayfasını açmanızı sağlar; ardından yerel shader paketlerini otomatik derler. *(İsterseniz `setup_shaders.bat`'ı manuel de çalıştırabilirsiniz.)*
+   - **Adım 2/2 (Oyun kurulumu):** Global önbellek hazır olduğunda oyun klasörünü seçtirir, orijinal DLL'i `.dll.old` olarak yedekler (tek DLL'li oyunlarda Adrenalin FSR 4 Upscaler'ı korumak için Zero-Touch Multi-Proxy kurar) ve doğru isimle proxy DLL'imizi kurar:
      - **Modüler FSR FG (`amd_fidelityfx_framegeneration_dx12.dll`)** — Sürümü `4.0.2`, `4.0.1` veya `3.1.x` olsa bile otomatik olarak önbellekteki FSR `4.0.2` MLFG'ye yükseltir.
-     - **Tek DLL'li (Monolithic) FSR (`amd_fidelityfx_dx12.dll`)** — Upscaler isteklerini oyunun orijinal `amd_fidelityfx_dx12.dll.old` dosyasına yönlendirirken Frame Generation + SwapChain isteklerini FSR `4.0.2` MLFG + MFG motorumuza geçirir.
+     - **Tek DLL'li (Monolithic) FSR (`amd_fidelityfx_dx12.dll`)** — Orijinal `amd_fidelityfx_dx12.dll` dosyasını hiç değiştirmeden Zero-Touch proxy (`version.dll` → `dxgi.dll` → `d3d12.dll`) ile Upscaler'ı doğrudan AMD Adrenalin'e bırakır, Frame Generation + SwapChain çağrılarını FSR `4.0.2` MLFG + MFG motorumuza geçirir.
      - **FFX Loader (`amd_fidelityfx_loader_dx12.dll`)** — Yanına doğru FG proxy DLL'ini kurar.
    - Kaldırmak için: `powershell -ExecutionPolicy Bypass -File .\install_game.ps1 -GameDir "<oyun_klasörü>" -Uninstall`
-3. Oyunu açın, ayarlardan **FSR Frame Generation**'ı aktif edin ve oyun içinde **`Home`** tuşuna basarak `DFG / 2×–6×`, `VRR CAP` (`AUTO / OFF / MAN`) veya RDNA 2 kartlarda sağ üstteki **`NATIVE / QUALITY / BALANCED / FAST [75% ↔ 50%]`** profil butonunu **oyunu kapatmadan anında (canlı)** değiştirin!
+3. Oyunu açın, ayarlardan **FSR Frame Generation**'ı aktif edin ve oyun içinde **`Home`** tuşuna basarak `Auto / 2×–6×`, `VRR CAP` (`AUTO / OFF / MAN`) veya RDNA 2 kartlarda sağ üstteki **`NATIVE / QUALITY / BALANCED / FAST [75% ↔ 50%]`** profil butonunu **oyunu kapatmadan anında (canlı)** değiştirin!
 
 ### RDNA 2 Profil Seçenekleri (`v1.5.5` — Oyunu Kapatmadan Canlı Geçiş!)
 RDNA 3 ve RDNA 4 kartlarda varsayılan **`NATIVE`** donanım modu kullanılır *(RDNA 3/3.5 APU kullanıcıları isterse `rdna3_mlfg.ini` içinden `NeuralScale=75/50` deneyebilir)*. **RDNA 2 (RX 6000)** kartlarda `[Home]` menüsünün sağ üstündeki butondan (`↑` ile çıkıp `←/→` ile profil seçin, `FAST` üzerindeyken `Enter/Space` ile `75% ↔ 50%` arasında anında geçin veya fare sol tık ile tümünü döndürün) ya da `rdna3_mlfg.ini` içindeki `RDNA2Int8=0/1/2/3` & `NeuralScale=0/75/50` ayarlarıyla **oyunu yeniden başlatmadan** 4 profil arasında geçebilirsiniz:
@@ -45,12 +45,12 @@ RDNA 3 ve RDNA 4 kartlarda varsayılan **`NATIVE`** donanım modu kullanılır *
 
 | Tuş | İşlev |
 | :--- | :--- |
-| **`Home`** *(INI'den `MenuKey` ile değişebilir)* | Dynamic MFG menüsünü aç / kapat (`DFG / 2X–6X`, VRR Cap, DFG Target, RDNA 2 `RES`) |
-| **`↑` / `↓`** | Menü satırı seç (`MODE` / `VRR CAP` / `DFG TARGET` / RDNA 2 `RES` / sağ alt `COLLECT LOG`) |
-| **`←` / `→`** | Mod değiştir (`DFG / 2X–6X`), RDNA 2 `RES` (`100% / 75% / 50%`) **canlı** değiştir veya manuel Hz / hedef FPS ayarla (`Shift` ile hızlı/ince adım) |
-| **`Enter` / Sol Tık** | **`VRR CAP`** (`AUTO → OFF → MANUEL`), **`DFG TARGET`** (`AUTO ↔ MANUEL`), RDNA 2 `RES` veya **`COLLECT LOG [ENTER]`** seç (`Space` oyuna bırakılmıştır) |
-| **`1–6` / `0–9` / `Backspace`** | `MODE` satırında `1–6` ile anında `DFG / 2×–6×` seç veya manuel Hz (`30–600`) / DFG hedef FPS (`40–600`) yaz |
-| **`F12` / `F9–F11` / `Shift+F10–F11`** | Doğrudan hızlı geçiş: **`F12`**=`DFG`, **`F9`**=`2×`, **`F10`**=`3×`, **`F11`**=`4×`, **`Shift+F10`**=`5×`, **`Shift+F11`**=`6×` (`rdna3_mlfg.ini`'ye kaydedilir) |
+| **`Home`** *(INI'den `MenuKey` ile değişebilir)* | Dynamic MFG menüsünü aç / kapat (`Auto / 2X–6X`, VRR Cap, Auto Target, RDNA 2 `RES`) |
+| **`↑` / `↓`** | Menü satırı seç (`MODE` / `VRR CAP` / `AUTO TARGET` / RDNA 2 `RES` / sağ alt `COLLECT LOG`) |
+| **`←` / `→`** | Mod değiştir (`Auto / 2X–6X`), RDNA 2 `RES` (`100% / 75% / 50%`) **canlı** değiştir veya manuel Hz / hedef FPS ayarla (`Shift` ile hızlı/ince adım) |
+| **`Enter` / Sol Tık** | **`VRR CAP`** (`AUTO → OFF → MANUEL`), **`AUTO TARGET`** (`AUTO ↔ MANUEL`), RDNA 2 `RES` veya **`COLLECT LOG [ENTER]`** seç (`Space` oyuna bırakılmıştır) |
+| **`1–6` / `0–9` / `Backspace`** | `MODE` satırında `1–6` ile anında `Auto / 2×–6×` seç veya manuel Hz (`30–600`) / Auto hedef FPS (`40–600`) yaz |
+| **`F12` / `F9–F11` / `Shift+F10–F11`** | Doğrudan hızlı geçiş: **`F12`**=`Auto`, **`F9`**=`2×`, **`F10`**=`3×`, **`F11`**=`4×`, **`Shift+F10`**=`5×`, **`Shift+F11`**=`6×` (`rdna3_mlfg.ini`'ye kaydedilir) |
 | **`PageUp` / `F8`** | Ekranda sürekli kalan tek satırlık FPS + `MLFG MS` sayacını aç / kapat (`Çarpan | Base->Out FPS | MLFG ms`; `FpsCounterKey` / `FpsCounter=1`) |
 | **`F7`** | Canlı çoklu-mod benchmark kaydını başlat / durdur (`rdna_mlfg_bench_<tarih>.csv` ve `_report.txt` dosyalarını hem oyun `.exe` klasörüne hem de `%LOCALAPPDATA%\RDNA3-MLFG\` altına kaydeder) |
 
@@ -58,7 +58,7 @@ RDNA 3 ve RDNA 4 kartlarda varsayılan **`NATIVE`** donanım modu kullanılır *
 
 | Mod | Renk | Hex Kodu |
 | :--- | :--- | :--- |
-| **`DFG`** | Mor / Eflatun | `#C266FA` |
+| **`Auto`** | Mor / Eflatun | `#C266FA` |
 | **`2×`** | Açık Mavi / Camgöbeği | `#33B8FA` |
 | **`3×`** | Zümrüt Yeşili | `#2EE694` |
 | **`4×`** | Turuncu / Amber | `#FAAD2E` |
@@ -74,7 +74,7 @@ RDNA 3 ve RDNA 4 kartlarda varsayılan **`NATIVE`** donanım modu kullanılır *
 - **Neler ölçülür:** Yalnızca yerel FPS, base/output frametime, jitter, GPU adı ve Vendor/Device ID, GPU kullanım %, VRAM kullanımı/bütçesi, DX12 `ID3D12QueryHeap` MLFG GPU süresi (ms), sürücü/Windows/CPU/RAM bilgisi ve çözünürlük/ekran/oyun grafik ayarı özeti.
 - **Tamamen yerel:** Loglar (`rdna_mlfg.log`), otomatik özet raporlar (`rdna_mlfg_benchmark_report.txt`), `[F7]` CSV kayıtları ve `COLLECT LOG` dosyaları yalnızca yerel diskte kalır; hiçbir veri ağ üzerinden dışarı gönderilmez.
 - **Kapatma seçenekleri (`rdna3_mlfg.ini`):** `Telemetry=0` ile tüm metrik toplama, oturum raporu, `[F7]` CSV kaydı ve `COLLECT LOG`; `GpuTimestamps=0` ile `ID3D12QueryHeap` / `ResolveQueryData` donanım zaman damgaları tamamen devre dışı bırakılabilir.
-- **SHA-256 ve VirusTotal:** Release dosyalarını PowerShell'de `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll` komutuyla doğrulayabilir; her sürümün güncel SHA-256 özetlerine ve VirusTotal rapor linklerine [Releases sayfasından](https://github.com/versodv/noexcuse-fg/releases) ([`v1.5.5.3`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.5.3) · [`v1.5.5.2`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.5.2) · [`v1.5.5.1`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.5.1) · [`v1.5.5` Kararlı](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.5)) ulaşabilirsiniz.
+- **SHA-256 ve VirusTotal:** Release dosyalarını PowerShell'de `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll` komutuyla doğrulayabilir; her sürümün güncel SHA-256 özetlerine ve VirusTotal rapor linklerine [Releases sayfasından](https://github.com/versodv/noexcuse-fg/releases) ([`v1.5.6`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.6) · [`v1.5.5.7`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.5.7) · [`v1.5.5.6`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.5.6) · [`v1.5.5` Kararlı](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.5)) ulaşabilirsiniz.
   - *Not:* İmzalanmamış Windows proxy DLL'leri ve kurulum araçları arşivlerde zaman zaman tekil sezgisel (heuristic) yanlış pozitif uyarısı verebilir; emin olmak için doğrudan `scripts/build.ps1` ile kaynak koddan derleyebilirsiniz.
 
 ---
@@ -92,7 +92,7 @@ Dağıtılabilir ince DLL'i ve `tools_bin\` araçlarını derlemek için **hiçb
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-Canlı `720p` DX12 SwapChain (`DFG / 2×–6×`) testlerini de çalıştırmak için kendi resmi AMD FSR 4.0.2 DLL yolunuzu ekleyebilirsiniz:
+Canlı `720p` DX12 SwapChain (`Auto / 2×–6×`) testlerini de çalıştırmak için kendi resmi AMD FSR 4.0.2 DLL yolunuzu ekleyebilirsiniz:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 `

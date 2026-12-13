@@ -1,24 +1,31 @@
-# NoExcuse __TAG__ (`noexcuse-fg`) — Zero-Touch Monolithic Adrenalin FSR 4 Preservation, Split `pass190` + `u7 ghostMask` & RDNA 3/2 Speedups
+# NoExcuse __TAG__ (`noexcuse-fg`) — Anti-Lag 2 6× Uncapped Stall Fix, Zero-Jitter `Auto` Mode & RDNA 2/3 Stability
 
 > [!NOTE]
-> **Stable Release (`__TAG__`):** Introduces **Zero-Touch Multi-Proxy Mode (`version.dll` → `dxgi.dll` → `d3d12.dll`)** for single-DLL Monolithic FSR 3.1 + FG games (`amd_fidelityfx_dx12.dll`) so **AMD Adrenalin's official FSR 3.1 → FSR 4 Upscaler upgrade continues working natively** alongside NoExcuse `FSR 4.0.2 MLFG + MFG (2×–6× / DFG)`:
-> - **Zero-Touch Monolithic Multi-Proxy (`src/zero_touch_proxy.h`, Single Universal DLL):**
->   - **100% Untouched `amd_fidelityfx_dx12.dll` (Disk & Memory):** Never renames, replaces, or patches a single `.text` byte of the game's original AMD-signed `amd_fidelityfx_dx12.dll`, preserving AMD Adrenalin Authenticode signature verification and native `amdxcffx64.dll` FSR 4 Upscaler upgrade.
->   - **Zero Circular Imports (`version.dll` / `dxgi.dll` / `d3d12.dll`):** Eliminates static `d3d12.dll` and `dxgi.dll` link dependencies from the wrapper DLL (now importing only 5 core Win32 DLLs: `ADVAPI32`, `GDI32`, `KERNEL32`, `msvcrt`, `USER32`) and adds 54 ABI-exact x86-64 tail-call jump trampolines with automatic `*_orig.dll` mod chain-loading.
->   - **Dynamic + Static IAT + Delay-Load + Denuvo/SteamStub Safe:** Intercepts `GetProcAddress`, static IAT, and delay-load IAT on the game `.exe` and game-directory plugin DLLs, and re-scans unpacked IATs via `LdrRegisterDllNotification` when `amd_fidelityfx_dx12.dll` loads.
->   - **Lazy FG Core Initialization (`0 MB` Overhead on Upscaler-Only Games):** Pure Upscaler calls (`0x0001xxxx`) forward straight to the untouched `amd_fidelityfx_dx12.dll` without loading `fsr402_core.dll` or shader packs until an actual FG (`0x0002xxxx`) or SwapChain (`0x0003xxxx`) call arrives.
->   - **Smart PE-Aware Installer & Auto-Migration (`install_game.ps1`):** Scans the game `.exe` PE import table to choose the first conflict-free proxy (`version.dll` → `dxgi.dll` → `d3d12.dll`, or `*_orig.dll` chain-load if all 3 are occupied, or legacy `.old` fallback), automatically migrates existing legacy monolithic `.old` installs back to genuine `amd_fidelityfx_dx12.dll`, and keeps Modular games (`amd_fidelityfx_framegeneration_dx12.dll`) on direct zero-hook replacement.
->   - **Clean `presentCallback` (`HUD-FIX`) Isolation:** `psoNoHudPost` (`3×–6×`) and `psoT50Custom` (`2×`) now skip automatically on `presentCallback=YES` titles (e.g. *Mafia: The Old Country* / UE5) where HUD is composited after `pass190` via `HUD-FIX` (`0.000 ms` overhead & zero interference on clean 3D frames, while remaining 100% active on baked-HUD games like *Cyberpunk 2077*).
->   - **1440p / 4K Dialogue Text & `50%` / `75%` Scaled-Neural Clarity Fixes (`RDNA 2` & `RDNA 3`):**
->     - **4-Tap Box-Filtered `pass0_scaled` & `pass152_scaled`:** Replaces single-tap `mip 0` sampling with 4-tap area box filtering so thin `1–3 px` subtitles and dialogue letters no longer alias away in `FAST 75%` and `FAST 50%`.
->     - **Resolution-Scaled Dialogue & UI Protection (`720p → 4K`):** Scales sway search (`±4 / ±8 / ±12 px` at 1440p), edge probes, and box-lock thresholds by `resScale = clamp(H / 720, 1..3)`, adds missing `3×–6×` translucent dialogue box suppression (`max3dMismatch > 0.085`) + `2×` inter-letter gap de-smear + high-contrast periodic-letter pinning (`WipeTxt` fixed across `50%/75%/100%`, swaying 1440p dialogue letters `69.2% → 91.0%` at `2× 50%` and `76.9% → 94.9%` at `4× 50%`, 2px yellow divider restored across all modes, `1440p No-HUDLess 2× = 1.496 ms`).
->   - **Hardened `AUTO-HUDLESS-GUARD` & Self-Heal:** Eliminates repeated 15–20s mid-gameplay re-probe flashes on broken all-zero HUDLess titles (re-probing only on genuine scene resets after 2 confirmed black trips) while keeping zero false positives on dark night / HDR10 frames.
->   - **Universal Automatic Game Discovery (`install_game.ps1`):** Upgraded installer detection for **Epic Games** (EGL v2 `installations.jsonl` + EGL v1 `Manifests\*.item` + `LauncherInstalled.dat`), **Xbox / MS Store** (`.GamingRoot` + `MicrosoftGame.config`), **GOG** (registry + Galaxy), **Steam**, **Ubisoft / EA / Rockstar**, and **Downloads / DODI / FitGirl / Portable / Cracked** installs (`Uninstall` registry, `GameConfigStore`, `UserGpuPreferences`, Start Menu / Desktop `.lnk`), with Turkish-locale `CultureInvariant` regex and `[FitGirl Repack]` literal-path fixes.
->   - **Verified on Physical RX 7800 XT & RX 6800:** `test_mfg_swapchain` (`ALL_TESTS_PASSED`), `test_cross_engine_stress` (`11/11 PASS`), `720p` & `1440p` Cyberpunk HUD/dialogue suites (`RDNA 3 100%` + `RDNA 2 NATIVE/BALANCED/FAST75/FAST50`), and Zero-Touch `version.dll` / `dxgi.dll` / `d3d12.dll` matrix (`15/15 PASS`).
-> - **Includes All `v1.5.5.6` Performance & Quality Upgrades:**
->   - **Split `pass190_multi` (`3,332` DXIL lines, 100% RDNA 3 wave occupancy) + Dedicated `pass190_nohud_post` (`0.000 ms` on `HUDLess=YES`)** with **`u7` per-wave `rw_ghostMask` fast-skip** (`Cyberpunk 2077` `3×` `100% Native` `2.77 → 2.28 ms` avg, `GPU 90–92%`, `194.2 FPS`; `Pragmata` `6×` `444.5 → 468.3 FPS`, `+39.4` 1% Low, `max MLFG 1.986 ms`).
->   - **Native `No-HUDLess` 1×1 px HUD, Crosshair & Swaying Dialogue Protection** (zero OptiScaler across `2×–6×` / `DFG`), **Pre-Staged RT Sub-Frame Blit Pacing**, **RDNA 3 (`54`-pass) & RDNA 2 (`Split-K`) speedups**, **live zero-restart `MODE: [100%] [75%] [50%]`**, **zero-stutter 5-theme TrueType DX12 overlay**, and **Tear-Free Mailbox (`TearFree=1`)**.
-> - **Upgrading from `v1.5.5.2`–`v1.5.5.6`:** **Zero shader rebuild required on RDNA 3/4** (just re-run `install_game.bat` — legacy monolithic `.old` games auto-migrate to Zero-Touch!).
+> **Stable Release (`__TAG__`):** Eliminates the **AMD Anti-Lag 2 (`amdxc64.dll` Delag) `100 ms / 200 ms` 6× uncapped stall**, upgrades dynamic scaling to the **zero-gap fixed-multiplier `Auto` mode** (formerly `DFG`), and fixes **RDNA 2 `FAST` (`RDNA2Int8=3`)** crashes/FPS drops alongside cross-engine pacing improvements:
+> - **AMD Anti-Lag 2 (`amdxc64.dll` Delag) 6× Uncapped Stall Fix (`0x0C + 0x04` Keepalive, Zero FPS Cap):**
+>   - Root-caused repeated `108 ms / 210 ms` freezes in `6×` uncapped gameplay (`450–690 FPS`, `VRR=OFF`) to `amdxc64.dll`'s 6-frame `Delag::WaitForSlotFence` ring wrapping in 1.2 base frames when extra sub-frames emitted 5× `0x0C` markers.
+>   - `markAmdAntiLag2ExtraSubFrame()` now issues `0x0C` (refreshes `g_al2FgActiveCountdown=4`) immediately followed by `0x04` (clears `g_bIsInterpolated=0`), keeping exact stock 2× cadence (1 Delag tick per base frame on `G0`) with **zero FPS cap and zero VRR requirement**.
+> - **New `Auto` Mode (formerly `DFG`) — Zero-Gap Fixed-Multiplier Tier Model:**
+>   - Removed the old 10% base-preservation gap in `Auto` mode only; cleanly switches between locked fixed multipliers (`<96%` Step-UP / `≥103%` Step-DOWN with `+7%` hysteresis) for rock-solid pacing (`0.19 ms` jitter in *Pragmata*). Fixed `2×–6×` modes are untouched.
+>   - Renamed `DFG` → **`Auto`** across all 5 overlay themes (`fluent`, `tactical`, `minimal`, `compact`, `classic`), benchmark tables (`AUTO MFG`), and INI (`FrameGenMode=AUTO`; `DFG` remains fully backward-compatible).
+> - **RDNA 2 `FAST` (`RDNA2Int8=3`) Stability, Hot-Swap & Shader Pack Fixes:**
+>   - Upgraded `patch_rdna2_fast_swm` (Stage-2 even FP8-island passes `158..184` + `SwmLoadA_Scr`) and `gen_rdna2_conv`, fixed live hot-swap async PSO compilation & weight-arena barrier ordering, and hardened `1920×1080 @ 50%` (`slot50.valid == false`) fallback. Verified `0` crashes / `0` stalls / `devRem=0x00000000` on `test_mfg_swapchain` (`ForceRDNA2=1`, `RDNA2Int8=3`, `HOTSWAP=1`) and **`15/15 PASS`** on `test_cross_engine_stress`.
+> - **Cross-Engine Pacing, Zero-Hitch Mode Switching & Shader Cache Fixes:**
+>   - **Cyberpunk 2077 `3×–6×` Sawtooth & `AUTO-HUDLESS-GUARD` Fix:** Eliminated `phaseSkipNextGen` stale pair desync (`fifo=1/2` locked across `2×–6×`) and stopped mid-gameplay timed self-heal re-probes on broken all-zero HUDLess.
+>   - **Ghost of Tsushima `5×/6×` Pacer Fix:** Resolved `origProxyMs` stalls and `ratchetUnwinds` spikes under `Async=OFF` + `Anti-Lag 2=ACTIVE`.
+>   - **Zero-Hitch Mode Switching & Early-Dispatch Queueing:** Added background `pass190` PSO prewarming, lock-free `ensureMultiResources`, cached `diagInspCsBlob`, outlier-guarded soft pacer resets, `pushFgPair` queue cap `>= 6` for early-`ffxDispatch` engines (RE Engine / *Pragmata*), and newer `%LOCALAPPDATA%\RDNA3-MLFG\` shader pack priority.
+> - **Includes All `v1.5.5.7` & `v1.5.5.6` Upgrades:** Zero-Touch Monolithic Multi-Proxy (`version.dll` → `dxgi.dll` → `d3d12.dll` preserving AMD Adrenalin FSR 4 Upscaler), split `pass190_multi` + `pass190_nohud_post` (`u7` `rw_ghostMask`), 4-tap box-filtered `pass0_scaled`/`pass152_scaled`, resolution-scaled dialogue/UI protection, Universal Auto-Discovery in `install_game.bat`, 5-theme TrueType DX12 overlay, and Tear-Free Mailbox (`TearFree=1`).
+> - **Upgrading from `v1.5.5.x`:** Re-run `install_game.bat` (`v1.5.6` triggers a one-time ~20 s shader pack refresh on RDNA 2/3 so the updated RDNA 2 shaders are built into `%LOCALAPPDATA%\RDNA3-MLFG\`; RDNA 4 skips shader compilation).
+
+## Live 3-Game Verification on RX 7800 XT (`__TAG__`, `2560×1440 @ 240 Hz`)
+
+| Game | Settings (`Async` / `HUDLess` / `Anti-Lag 2`) | Presents | `MFG-STALL` | `2×` Out FPS | `4×` Out FPS | `6×` Out FPS (Uncapped) | Avg Jitter (`2×–6×`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **The Witcher 3** | `Async=ON` · `HUDLess=YES` · `AL2=ACTIVE` · `VRR=OFF` | `34,629` | **`0`** *(was 12)* | `184.6 FPS` (`94%` GPU) | `334.9 FPS` (`234.8` 1%L) | **`446.4 FPS`** (`223.4` 1%L) | **`0.24–0.26 ms`** |
+| **Cyberpunk 2077** | `Async=ON` · `HUDLess=NO` · `AL2=ACTIVE` · `Borderless` | `42,696` | **`0`** *(in-game)* | `102.5 FPS` | `152.2 FPS` (`3×`) | **`267.4 FPS`** (`49.1 s` run) | **`0.24–0.28 ms`** |
+| **Pragmata** | `Async=OFF` · `HUDLess=YES` · `AL2=OFF` | `40,195` | **`0`** | `193.7 FPS` (`98%` GPU) | `361.5 FPS` (`0.11 ms`) | **`502.6 FPS`** (`347.1` 1%L, `94%` GPU) | **`0.11–0.19 ms`** |
+
+*Additional `__TAG__` verification: *Pragmata* `Auto` mode locked cleanly (`2× → 3×`, `234.8 FPS`, `0.19 ms` jitter); *Cyberpunk 2077* completed 5× `0.0 ms` live Neural Scale hot-swaps and single-lock `AUTO-HUDLESS-GUARD`; DX12 harness passed RDNA 3 `6×` (`rc=0`, `0` stalls), RDNA 2 `FAST` + HotSwap (`rc=0`, `0` stalls), and `test_cross_engine_stress` (`15/15 PASS`).*
 
 > [!CAUTION]
 > **Single-Player Only — Anti-Cheat Warning:** Do NOT use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
@@ -82,9 +89,12 @@
 ### Verified Compatible Games
 | Game | Engine | API / FSR Layout | Tested GPU | Working Modes |
 | :--- | :--- | :--- | :--- | :---: |
-| **Cyberpunk 2077** | REDengine 4 | DX12 (`WRAP_DX12`) | RX 7800 XT, RX 6800, RX 6700 XT | `DFG / 2×–6×` |
-| **Crimson Desert** | BlackSpace Engine | DX12 (`Modular FG`) | RX 7800 XT | `DFG / 2×–6×` |
-| **Resident Evil Requiem** (`re9.exe`) | RE Engine | DX12 (`Modular FG`, auto-upgraded to FSR 4.0.2) | RX 7800 XT (RDNA 3 & `ForceRDNA2=1`) | `DFG / 2×–6×` |
+| **Cyberpunk 2077** | REDengine 4 | DX12 (`WRAP_DX12`) | RX 7800 XT, RX 6800, RX 6700 XT | `Auto / 2×–6×` |
+| **The Witcher 3: Wild Hunt** | REDengine 3 | DX12 (`Modular FG` / Zero-Touch) | RX 7800 XT | `Auto / 2×–6×` |
+| **Pragmata** | RE Engine | DX12 (`Modular FG`) | RX 7800 XT | `Auto / 2×–6×` |
+| **Ghost of Tsushima** | Sucker Punch Engine | DX12 (`Modular FG`) | RX 7800 XT | `Auto / 2×–6×` |
+| **Crimson Desert** | BlackSpace Engine | DX12 (`Modular FG`) | RX 7800 XT | `Auto / 2×–6×` |
+| **Resident Evil Requiem** (`re9.exe`) | RE Engine | DX12 (`Modular FG`, auto-upgraded to FSR 4.0.2) | RX 7800 XT (RDNA 3 & `ForceRDNA2=1`) | `Auto / 2×–6×` |
 
 ### *Resident Evil Requiem* (`2560×1440 @ 240 Hz`, HDR10 PQ, FSR Quality `67%`, `HUDLess=YES`, `Async=OFF`)
 - **RDNA 3 `NATIVE` (`82,888` real presents, `17,036` MFG bursts, `0` errors):**
@@ -126,9 +136,9 @@
 ## Quick Installation
 1. Extract `__ZIPNAME__` to any folder (e.g. `C:\NoExcuse\`).
 2. Double-click **`install_game.bat`** (or drag & drop your game folder onto it):
-   - **Step 1 (Automatic once per PC):** Existing `v1.5.5.2` shader packs are reused automatically (`v1.5.5.1` and earlier trigger an automatic one-time ~20 s refresh). On fresh PCs, skips shader compilation on **RDNA 4**, and auto-scans Steam, Epic Games, GOG, XboxGames, and Downloads/Desktop (`.dll` & AMD SDK `.zip`) on **RDNA 3/3.5 & RDNA 2**.
+   - **Step 1 (Automatic once per PC):** Existing `v1.5.6` shader packs are reused automatically (`v1.5.5.x` and earlier trigger an automatic one-time ~20 s refresh). On fresh PCs, skips shader compilation on **RDNA 4**, and auto-scans Steam, Epic Games, GOG, XboxGames, and Downloads/Desktop (`.dll` & AMD SDK `.zip`) on **RDNA 3/3.5 & RDNA 2**.
    - **Step 2:** Select your game folder to install the proxy DLL and `rdna3_mlfg.ini`.
-3. Launch the game, enable FSR Frame Generation, and press **`Home`** *(configurable via `MenuKey` in `rdna3_mlfg.ini`)* to configure `DFG / 2×–6×`, `VRR CAP`, or switch RDNA 2 resolution profiles live — and press **`PageUp`** anytime to toggle the persistent 1-line FPS + `MLFG MS` counter!
+3. Launch the game, enable FSR Frame Generation, and press **`Home`** *(configurable via `MenuKey` in `rdna3_mlfg.ini`)* to configure `Auto / 2×–6×`, `VRR CAP`, or switch RDNA 2 resolution profiles live — and press **`PageUp`** anytime to toggle the persistent 1-line FPS + `MLFG MS` counter!
 
 ## Checksums (SHA-256) & VirusTotal
 ```text

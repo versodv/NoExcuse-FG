@@ -577,6 +577,8 @@ public:
     int      m_benchFeedState = 0; // 1=started, 2=saved
     uint64_t m_archInfoUntilTick = 0;
     uint64_t m_restartToastUntilTick = 0;
+    uint32_t m_lastSeenPackMissSeq = 0;
+    uint64_t m_packMissingUntilTick = 0;
     uint32_t m_lastHeaderPillX0 = 400u;
     uint32_t m_lastHeaderPillX1 = 506u;
     uint32_t m_lastDispW        = 2560u;
@@ -599,6 +601,15 @@ public:
         m_benchFeedState = started ? 1 : 2;
         m_benchFeedUntilTick = GetTickCount64() + (started ? 2400ULL : 3500ULL);
         m_toastUntilTick = std::max(m_toastUntilTick, m_benchFeedUntilTick);
+    }
+
+    void notifyPackMissing(uint32_t seq) {
+        if (seq != 0u && seq != m_lastSeenPackMissSeq) {
+            m_lastSeenPackMissSeq = seq;
+            m_restartToastUntilTick = 0;
+            m_packMissingUntilTick = GetTickCount64() + 5500ULL;
+            m_toastUntilTick = std::max(m_toastUntilTick, m_packMissingUntilTick);
+        }
     }
 
     ~OverlayRenderer() { releaseGpu(); }
@@ -864,18 +875,18 @@ public:
                         const int themeY0 = canLiveScale ? 140 : 114;
                         if (ly >= 34 && ly < 58) {
                             int mClick = -1;
-                            if      (lx >=  82 && lx < 148) mClick = MODE_DFG;
-                            else if (lx >= 154 && lx < 208) mClick = 2;
-                            else if (lx >= 214 && lx < 268) mClick = 3;
-                            else if (lx >= 274 && lx < 328) mClick = 4;
-                            else if (lx >= 334 && lx < 388) mClick = 5;
-                            else if (lx >= 394 && lx < 448) mClick = 6;
+                            if      (lx >=  82 && lx < 160) mClick = MODE_DFG;
+                            else if (lx >= 166 && lx < 220) mClick = 2;
+                            else if (lx >= 226 && lx < 280) mClick = 3;
+                            else if (lx >= 286 && lx < 340) mClick = 4;
+                            else if (lx >= 346 && lx < 400) mClick = 5;
+                            else if (lx >= 406 && lx < 460) mClick = 6;
                             if (mClick >= 0) {
                                 commitTyping(changed);
                                 m_selectedRow = 0;
                                 if (cfg.selectedMode != mClick) { cfg.selectedMode = mClick; changed = true; }
                             }
-                        } else if (ly >= 62 && ly < 86) {
+                        } else if (ly >= 62 && ly < 86 && lx >= 12 && lx < (int)OVERLAY_MAX_W - 12) {
                             commitTyping(changed);
                             m_selectedRow = 1;
                             if (cfg.vrrMode == VRR_AUTO)      cfg.vrrMode = VRR_OFF;
@@ -883,7 +894,7 @@ public:
                             else                              cfg.vrrMode = VRR_AUTO;
                             if (cfg.vrrMode == VRR_MANUAL && cfg.vrrManualHz < 30 && detectedMonHz >= 30) cfg.vrrManualHz = detectedMonHz;
                             changed = true;
-                        } else if (ly >= 88 && ly < 112) {
+                        } else if (ly >= 88 && ly < 112 && lx >= 12 && lx < (int)OVERLAY_MAX_W - 12) {
                             commitTyping(changed);
                             m_selectedRow = 2;
                             cfg.dfgAuto = !cfg.dfgAuto;
@@ -1120,29 +1131,33 @@ public:
         const int autoFastPct  = (m_lastDispW >= 3200u) ? 50 : 75;
         const int effScalePct  = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : autoFastPct;
         const bool pendingRestart   = false; // Live zero-restart neural scale & profile hot-swap on RDNA 3 & RDNA 2!
-        const bool showLogToast      = (nowTick < m_logFeedUntilTick) && (m_logFeedResult == 1 || m_logFeedResult == 2 || m_logFeedResult == 3);
-        const bool showBenchToast    = !showLogToast && (nowTick < m_benchFeedUntilTick) && (m_benchFeedState == 1 || m_benchFeedState == 2);
-        const bool showLiveProfToast = !showLogToast && !showBenchToast && canLiveScale && (nowTick < m_restartToastUntilTick);
+        const bool showLogToast         = (nowTick < m_logFeedUntilTick) && (m_logFeedResult == 1 || m_logFeedResult == 2 || m_logFeedResult == 3);
+        const bool showBenchToast       = !showLogToast && (nowTick < m_benchFeedUntilTick) && (m_benchFeedState == 1 || m_benchFeedState == 2);
+        const bool showPackMissingToast = !showLogToast && !showBenchToast && (nowTick < m_packMissingUntilTick);
+        const bool showLiveProfToast    = !showLogToast && !showBenchToast && !showPackMissingToast && canLiveScale && (nowTick < m_restartToastUntilTick);
         const bool compact = !m_menuOpen;
         const int  themeIdx = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
         const int  themeRowIdx = canLiveScale ? 4 : 3;
         UINT pw = compact
-            ? ((showLogToast || showBenchToast || showLiveProfToast) ? 448u
+            ? ((showLogToast || showBenchToast || showPackMissingToast || showLiveProfToast) ? 448u
               : (benchRec ? 416u
               : (fgActive ? ((cfg.selectedMode == MODE_DFG) ? 448u : 400u) : 368u)))
             : OVERLAY_MAX_W;
         UINT ph = compact ? 32u : (canLiveScale ? 332u : 306u);
 
+        const int dispInt8     = (activeRdna2Int8 >= 0) ? liveInt8 : selInt8;
+        const int dispScalePct = (activeNeuralScalePct == 50 || activeNeuralScalePct == 75 || activeNeuralScalePct == 100)
+                               ? activeNeuralScalePct : ((isRdna2 && dispInt8 != 3) ? 100 : (isRdna2 ? effScalePct : cfg.neuralScale));
         const uint32_t liveScaleOpt = isRdna2
-            ? ((selInt8 == 2) ? 0u : ((selInt8 == 3) ? ((effScalePct == 50) ? 2u : 1u) : 3u))
+            ? ((dispInt8 == 2) ? 0u : ((dispInt8 == 3) ? ((dispScalePct == 50) ? 2u : ((dispScalePct == 75) ? 1u : 0u)) : 3u))
             : (isRdna3
-                ? ((cfg.neuralScale == 50) ? 2u : ((cfg.neuralScale == 75) ? 1u : 0u))
+                ? ((dispScalePct == 50) ? 2u : ((dispScalePct == 75) ? 1u : 0u))
                 : 3u);
         const char* profShort = isRdna2
             ? ((liveScaleOpt == 0u) ? "100% BAL"
              : ((liveScaleOpt == 1u) ? "75% FAST"
              : ((liveScaleOpt == 2u) ? "50% FAST"
-             : ((selInt8 == 1) ? "INI:QLT" : "INI:NAT"))))
+             : ((dispInt8 == 1) ? "INI:QLT" : "INI:NAT"))))
             : (isRdna3
                 ? ((liveScaleOpt == 0u) ? "100% NAT"
                  : ((liveScaleOpt == 1u) ? "75% BAL" : "50% FAST"))
@@ -1209,6 +1224,7 @@ public:
             mp.showBenchToast = showBenchToast;
             mp.benchFeedState = m_benchFeedState;
             mp.showLiveProfToast = showLiveProfToast;
+            mp.showPackMissingToast = showPackMissingToast;
             mp.archBadge = modernBadge;
             mp.modeTag = modernModeTag;
             mp.menuKeyLabel = m_menuKeyLabel;
@@ -1233,6 +1249,7 @@ public:
             ph = std::min<UINT>(m_cachedModernH, OVERLAY_MAX_H);
         } else {
             m_hasModernHitMap = false;
+            m_uiValid = false;
         }
 
         OverlayCB cb = {};
@@ -1274,6 +1291,8 @@ public:
                 } else {
                     snprintf(line, sizeof(line), "BENCHMARK SAVED (CSV+REPORT)");
                 }
+            } else if (showPackMissingToast) {
+                snprintf(line, sizeof(line), "INT8 PACK MISSING - RUN SETUP_SHADERS.BAT");
             } else if (showLiveProfToast) {
                 snprintf(line, sizeof(line), "%s MODE: %s (LIVE)", isRdna3 ? "RDNA3" : "RDNA2", profShort);
             } else if (benchRec) {
@@ -1285,7 +1304,7 @@ public:
                 }
             } else if (fgActive) {
                 if (cfg.selectedMode == MODE_DFG) {
-                    snprintf(line, sizeof(line), "DFG %dX | %3.0f->%3.0f FPS | MLFG %s", activeMult, baseFps, outFps, msBuf);
+                    snprintf(line, sizeof(line), "AUTO %dX | %3.0f->%3.0f FPS | MLFG %s", activeMult, baseFps, outFps, msBuf);
                 } else {
                     snprintf(line, sizeof(line), "%dX | %3.0f->%3.0f FPS | MLFG %s", activeMult, baseFps, outFps, msBuf);
                 }
@@ -1320,7 +1339,7 @@ public:
                 (((uint32_t)themeIdx & 15u) << 8u);
             m_lastHeaderPillX0 = pillX0;
             m_lastHeaderPillX1 = pillX1;
-            writeRow(cb, 1, "MFG : [DFG] [2X] [3X] [4X] [5X] [6X]");
+            writeRow(cb, 1, "MFG : [AUTO] [2X] [3X] [4X] [5X] [6X]");
 
             if (cfg.vrrMode == VRR_AUTO) {
                 snprintf(line, sizeof(line), "VRR : [X] AUTO %3dHZ (%3d FPS)", effHz, vrrOutInt);
@@ -1336,14 +1355,14 @@ public:
             if (cfg.dfgAuto) {
                 if (cfg.vrrMode == VRR_OFF) {
                     int autoOutInt = (int)(((detectedMonHz >= 30 ? (double)detectedMonHz : (double)effHz) * 0.965) + 0.5);
-                    snprintf(line, sizeof(line), "DFG : [X] AUTO SCALE %3d FPS", autoOutInt);
+                    snprintf(line, sizeof(line), "AUTO: [X] MATCH HZ  %3d FPS", autoOutInt);
                 } else {
-                    snprintf(line, sizeof(line), "DFG : [X] AUTO FILL %3d FPS", vrrOutInt);
+                    snprintf(line, sizeof(line), "AUTO: [X] FILL VRR  %3d FPS", vrrOutInt);
                 }
             } else if (m_isTyping && m_selectedRow == 2) {
-                snprintf(line, sizeof(line), "DFG : [ ] TGT  [%d_] FPS", m_typingVal);
+                snprintf(line, sizeof(line), "AUTO: [ ] TGT  [%d_] FPS", m_typingVal);
             } else {
-                snprintf(line, sizeof(line), "DFG : [ ] TGT <%3d FPS>", cfg.dfgTargetFps);
+                snprintf(line, sizeof(line), "AUTO: [ ] TGT <%3d FPS>", cfg.dfgTargetFps);
             }
             writeRow(cb, 3, line);
 
@@ -1386,7 +1405,7 @@ public:
                 snprintf(line, sizeof(line), "STAT: FG OFF      |  %5.1f FPS", baseFps);
                 writeRow(cb, 5u + rOff, line);
                 if (cfg.selectedMode == MODE_DFG) {
-                    snprintf(line, sizeof(line), "NEXT: DFG AUTO    |  %3d FPS", cfg.dfgAuto ? vrrOutInt : cfg.dfgTargetFps);
+                    snprintf(line, sizeof(line), "NEXT: AUTO        |  %3d FPS", cfg.dfgAuto ? vrrOutInt : cfg.dfgTargetFps);
                 } else {
                     snprintf(line, sizeof(line), "NEXT: FIXED %dX    |  FRAME GEN", cfg.selectedMode);
                 }
@@ -1420,10 +1439,10 @@ public:
                 memset(bot, ' ', 80);
                 bot[80] = '\0';
                 char leftTxt[80];
-                snprintf(leftTxt, sizeof(leftTxt), "[F12]DFG [F9-11]2-4X [SH+F10/11]5/6X [%s]HIDE", m_menuKeyLabel);
+                snprintf(leftTxt, sizeof(leftTxt), "[F12]AUTO [F9-11]2-4X [SH+F10/11]5/6X [%s]HIDE", m_menuKeyLabel);
                 size_t llen = std::min<size_t>(strlen(leftTxt), 50u);
                 memcpy(bot, leftTxt, llen);
-                if (showLogToast || showBenchToast || collectLogState == 1) {
+                if (showLogToast || showBenchToast || showPackMissingToast || collectLogState == 1) {
                     char rightBuf[32];
                     if (showLogToast) {
                         if (m_logFeedResult == 2) {
@@ -1435,6 +1454,8 @@ public:
                         }
                     } else if (showBenchToast) {
                         snprintf(rightBuf, sizeof(rightBuf), (m_benchFeedState == 1) ? "BENCH REC STARTED" : "BENCHMARK SAVED!");
+                    } else if (showPackMissingToast) {
+                        snprintf(rightBuf, sizeof(rightBuf), "RUN SETUP_SHADERS.BAT!");
                     } else {
                         snprintf(rightBuf, sizeof(rightBuf), "SAVING LOG...");
                     }
@@ -1590,7 +1611,7 @@ private:
             ((uint64_t)(p.isRdna3 ? 8 : 0)) | ((uint64_t)(p.isRdna2 ? 16 : 0)) | ((uint64_t)(p.telemetryEnabled ? 32 : 0)) |
             ((uint64_t)(p.benchRec ? 64 : 0)) | ((uint64_t)(p.dfgAuto ? 128 : 0)) | ((uint64_t)(p.isTyping ? 256 : 0)) |
             ((uint64_t)(p.showLogToast ? 512 : 0)) | ((uint64_t)(p.showLiveProfToast ? 1024 : 0)) |
-            ((uint64_t)(p.showBenchToast ? 2048 : 0)));
+            ((uint64_t)(p.showBenchToast ? 2048 : 0)) | ((uint64_t)(p.showPackMissingToast ? 4096 : 0)));
         mix((uint64_t)p.benchFeedState);
         mix((uint64_t)p.selectedMode);
         mix((uint64_t)p.activeMult);

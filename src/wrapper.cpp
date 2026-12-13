@@ -585,7 +585,7 @@ static void ensureLoaded() {
             const bool hasEnvMult = (GetEnvironmentVariableA("MLFG_MULTIPLIER", envMultBuf, sizeof(envMultBuf)) > 0);
             char modeBuf[32] = {};
             if (!hasEnvMult && GetPrivateProfileStringA("Settings", "FrameGenMode", "", modeBuf, sizeof(modeBuf), iniPath.c_str()) > 0) {
-                if (_stricmp(modeBuf, "DFG") == 0 || _stricmp(modeBuf, "0") == 0) {
+                if (_stricmp(modeBuf, "DFG") == 0 || _stricmp(modeBuf, "AUTO") == 0 || _stricmp(modeBuf, "0") == 0) {
                     initOverlayCfg.selectedMode = mfg::MODE_DFG;
                 } else {
                     int m = atoi(modeBuf);
@@ -632,14 +632,14 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.5.7 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.6 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, modeLabel,
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.7", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.6", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
         logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d MenuKey=%s(0x%02X) FpsKey=%s(0x%02X) Theme=%s (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
@@ -817,27 +817,58 @@ static bool loadExternalShaderPack(
     std::vector<uint8_t>& outBuf, std::unordered_map<int, ShaderSlice>& outMap)
 {
     std::vector<std::string> candidates;
-    if (!g_dllDir.empty())   candidates.push_back(g_dllDir + fileName);
     if (!g_localDir.empty()) candidates.push_back(g_localDir + "\\" + fileName);
+    if (!g_dllDir.empty())   candidates.push_back(g_dllDir + fileName);
 
-    std::vector<uint8_t> fileBytes;
-    std::string foundPath;
-    for (const auto& p : candidates) {
+    struct ValidCandidate {
+        std::string          path;
+        std::vector<uint8_t> bytes;
+        uint64_t             writeTime = 0;
+        bool                 isLocal = false;
+    };
+    ValidCandidate best{};
+    std::string skippedOlderPath;
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        const auto& p = candidates[ci];
         FILE* f = fopen(p.c_str(), "rb");
         if (!f) continue;
         fseek(f, 0, SEEK_END);
         long sz = ftell(f);
         fseek(f, 0, SEEK_SET);
+        std::vector<uint8_t> tmp;
+        bool ok = false;
         if (sz >= (long)sizeof(ShaderPackHeader)) {
-            fileBytes.resize((size_t)sz);
-            if (fread(fileBytes.data(), 1, (size_t)sz, f) == (size_t)sz) {
-                foundPath = p;
-                fclose(f);
-                break;
+            tmp.resize((size_t)sz);
+            if (fread(tmp.data(), 1, (size_t)sz, f) == (size_t)sz) {
+                ShaderPackHeader th{};
+                memcpy(&th, tmp.data(), sizeof(th));
+                ok = (th.magic == expectedMagic && sizeof(th) + th.compSize <= tmp.size() && th.rawSize > 0);
             }
-            fileBytes.clear();
         }
         fclose(f);
+        if (!ok) continue;
+
+        uint64_t wt = 0;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExA(p.c_str(), GetFileExInfoStandard, &fad)) {
+            wt = (uint64_t(fad.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fad.ftLastWriteTime.dwLowDateTime);
+        }
+        const bool isLocal = (!g_localDir.empty() && ci == 0);
+        if (best.path.empty() || wt > best.writeTime) {
+            if (!best.path.empty()) skippedOlderPath = best.path;
+            best.path = p;
+            best.bytes = std::move(tmp);
+            best.writeTime = wt;
+            best.isLocal = isLocal;
+        } else {
+            skippedOlderPath = p;
+        }
+    }
+    std::vector<uint8_t> fileBytes = std::move(best.bytes);
+    std::string foundPath = std::move(best.path);
+    if (!skippedOlderPath.empty() && !foundPath.empty()) {
+        logMsg("[RDNA-MLFG] NOTE: Skipping older %s '%s' -> using newer '%s'\n",
+            label, skippedOlderPath.c_str(), foundPath.c_str());
     }
     if (foundPath.empty()) {
         logMsg("[RDNA-MLFG] ERROR: Local shader pack '%s' not found! Run setup_shaders.bat once on your PC to generate it from your official AMD FSR 4.0.2 DLL.\n", fileName);
@@ -852,11 +883,13 @@ static bool loadExternalShaderPack(
     }
 
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (!ntdll) { logMsg("[RDNA-MLFG] ERROR: ntdll.dll unavailable\n"); return false; }
     auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
     auto pDec  = (PFN_RtlDecompressBufferEx)GetProcAddress(ntdll, "RtlDecompressBufferEx");
     if (!pWork || !pDec) { logMsg("[RDNA-MLFG] ERROR: ntdll decompression unavailable\n"); return false; }
     ULONG wsComp = 0, wsFrag = 0;
-    pWork(FMT_XPRESS_HUFF_DECOMP, &wsComp, &wsFrag);
+    LONG wsSt = pWork(FMT_XPRESS_HUFF_DECOMP, &wsComp, &wsFrag);
+    if (wsSt != 0) { logMsg("[RDNA-MLFG] ERROR: RtlGetCompressionWorkSpaceSize failed st=0x%08lX\n", wsSt); return false; }
     std::vector<uint8_t> ws(wsFrag);
     outBuf.resize(hdr.rawSize);
     ULONG outSz = 0;
@@ -1081,8 +1114,10 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
         HRESULT hr = E_FAIL;
         if (pn == 190 && g_gpuPath == GpuPath::RDNA3_FP16) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC opt190 = *desc;
-            opt190.CS.pShaderBytecode = k_mfg_pass190_t50;
-            opt190.CS.BytecodeLength  = sizeof(k_mfg_pass190_t50);
+            opt190.CachedPSO.pCachedBlob = nullptr;
+            opt190.CachedPSO.CachedBlobSizeInBytes = 0;
+            opt190.CS.pShaderBytecode = k_mfg_pass190_t50_clean;
+            opt190.CS.BytecodeLength  = sizeof(k_mfg_pass190_t50_clean);
             hr = g_origCreateComputePSO(dev, &opt190, riid, pp);
         }
         if (FAILED(hr)) {
@@ -1437,6 +1472,48 @@ static ffxReturnCode_t callOrigCreateContextUpgrade(ffxContext* context, ffxApiH
     return rc;
 }
 
+struct CachedFgConfigure {
+    ffxContext ctx = nullptr;
+    alignas(16) uint8_t cfg[144] = {};
+    bool allowAsync = false;
+    bool valid = false;
+};
+static std::mutex g_fgCfgCacheMtx;
+static std::mutex g_origConfigureMtx;
+static CachedFgConfigure g_fgCfgCache;
+
+static void maybeActivelyDetachBrokenHudless(ffxContext* context, uint64_t curFrameId = 0) {
+    if (g_cfgDisableHudless != 0 || !context || !*context || !g_origConfigure) return;
+    if (!mfg::needsHudlessDetachReconfigure()) return;
+
+    alignas(16) uint8_t cfgCopy[144] = {};
+    bool asyncW = false;
+    {
+        std::lock_guard<std::mutex> lk(g_fgCfgCacheMtx);
+        if (!g_fgCfgCache.valid || g_fgCfgCache.ctx != *context) return;
+        memcpy(cfgCopy, g_fgCfgCache.cfg, sizeof(cfgCopy));
+        asyncW = g_fgCfgCache.allowAsync;
+    }
+    ((ffxApiHeader*)cfgCopy)->pNext = nullptr;
+    if (g_cfgForceSync && cfgCopy[57] != 0) { cfgCopy[57] = 0; asyncW = false; }
+    if (g_cfgDebugPacingLines) *(uint32_t*)(cfgCopy + 112) |= 0x10u;
+    memset(cfgCopy + 64, 0, 48); // Detach broken exact-zero HUDLessColor -> AMD uses presentColor!
+    if (curFrameId != 0ULL) *(uint64_t*)(cfgCopy + 136) = curFrameId;
+
+    ffxReturnCode_t rc = 1;
+    {
+        std::lock_guard<std::mutex> cfgLk(g_origConfigureMtx);
+        if (!mfg::needsHudlessDetachReconfigure()) return;
+        rc = g_origConfigure(context, (const ffxApiHeader*)cfgCopy);
+    }
+    if (rc == 0) {
+        mfg::onTeleFgConfigure(asyncW, false, true);
+        logMsg("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Actively detached broken HUDLess via ffxConfigure (rc=0) -> AMD now interpolating on presentColor!\n");
+    } else {
+        logMsg("[RDNA-MLFG] AUTO-HUDLESS-GUARD WARN: Active ffxConfigure HUDLess detach returned rc=%u\n", rc);
+    }
+}
+
 extern "C" {
 
 ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const void* memCb) {
@@ -1552,6 +1629,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             } else {
                 logMsg("[RDNA-MLFG] WARNING: RDNA2Int8=%d requested but '%s' not found; falling back to lossless FP16 'rdna2_shaders.bin'. Re-run setup_shaders.bat to build INT8 shaders.\n",
                     g_cfgRdna2Int8, g_cfgRdna2Int8 >= 2 ? "rdna2_int8_static_shaders.bin" : "rdna2_int8_shaders.bin");
+                mfg::notifyMissingRdna2Int8Pack(0);
             }
         }
         if (g_rdna2Int8Active == 0 && !loadR2ShaderPack()) {
@@ -1751,6 +1829,13 @@ ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
         }
     }
     ffxContext destroyingCtx = context ? *context : nullptr;
+    {
+        std::lock_guard<std::mutex> clk(g_fgCfgCacheMtx);
+        if (g_fgCfgCache.valid && g_fgCfgCache.ctx == destroyingCtx) {
+            g_fgCfgCache.valid = false;
+            g_fgCfgCache.ctx = nullptr;
+        }
+    }
     mfg::beginDestroyContext(destroyingCtx);
     ffxReturnCode_t rc = g_origDestroyContext(context, memCb);
     mfg::finishDestroyContext(destroyingCtx);
@@ -1812,6 +1897,18 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
         bool modFlags   = (g_cfgDebugPacingLines && ((origFlags & 0x10u) == 0));
         bool modHudless = (hudRes != nullptr) &&
                           (g_cfgDisableHudless == 1 || (g_cfgDisableHudless == 0 && mfg::shouldAutoDisableHudless()));
+        {
+            std::lock_guard<std::mutex> clk(g_fgCfgCacheMtx);
+            if (context && *context && fgEn && hudRes != nullptr) {
+                g_fgCfgCache.ctx = *context;
+                memcpy(g_fgCfgCache.cfg, raw, sizeof(g_fgCfgCache.cfg));
+                ((ffxApiHeader*)g_fgCfgCache.cfg)->pNext = nullptr;
+                g_fgCfgCache.allowAsync = asyncW && !modAsync;
+                g_fgCfgCache.valid = true;
+            } else if (context && *context && g_fgCfgCache.ctx == *context && !fgEn) {
+                g_fgCfgCache.valid = false;
+            }
+        }
         mfg::onConfigureFg(fgEn, pCb != nullptr);
         mfg::onTeleFgConfigure(asyncW && !modAsync, hudRes != nullptr && !modHudless, hudRes != nullptr);
         int cIdx = g_cfgLogCount.fetch_add(1, std::memory_order_relaxed);
@@ -1836,24 +1933,30 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
             if (modFlags) *(uint32_t*)(cfgCopy + 112) = (origFlags | 0x10u);
             if (modHudless) memset(cfgCopy + 64, 0, 48);
             if (fgCfgNode == desc) {
+                std::lock_guard<std::mutex> cfgLk(g_origConfigureMtx);
                 return g_origConfigure(context, (const ffxApiHeader*)cfgCopy);
             }
             // If fgCfgNode is chained after a prefix node, clone prefix safely using known header sizes
             alignas(16) uint8_t headCopy[128] = {};
             if (desc->pNext == fgCfgNode) {
                 size_t copySz = sizeof(ffxApiHeader);
-                if (desc->type == 0x00000002ULL)      copySz = 24; // ffxOverrideVersion
+                if (desc->type == 5ULL)               copySz = 24; // FFX_API_DESC_TYPE_OVERRIDE_VERSION
                 else if (desc->type == 0x00000007ULL) copySz = 32; // ffxConfigureDescGlobalDebug
                 else if (desc->type == 0x0002000BULL) copySz = 32; // FfxConfigureDescFrameGenerationKeyValue
                 memcpy(headCopy, desc, copySz);
                 ((ffxApiHeader*)headCopy)->pNext = (ffxApiHeader*)cfgCopy;
+                std::lock_guard<std::mutex> cfgLk(g_origConfigureMtx);
                 return g_origConfigure(context, (const ffxApiHeader*)headCopy);
             }
-            return g_origConfigure(context, (const ffxApiHeader*)cfgCopy);
+            {
+                std::lock_guard<std::mutex> cfgLk(g_origConfigureMtx);
+                return g_origConfigure(context, (const ffxApiHeader*)cfgCopy);
+            }
         }
     } else if (g_cfgLogCount.fetch_add(1, std::memory_order_relaxed) < 8) {
         logDescChain("ffxConfigure", desc);
     }
+    std::lock_guard<std::mutex> cfgLk(g_origConfigureMtx);
     return g_origConfigure(context, desc);
 }
 
@@ -1931,6 +2034,7 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
     // Lock-free hot path once InitializerBuffer FP16 tail is uploaded (zero mutex at 2x!)
     if (g_origDispatch && g_pendingTailUploads.load(std::memory_order_acquire) == 0) {
         if (desc && desc->type == 0x00020003ULL) {
+            maybeActivelyDetachBrokenHudless(context);
             if (g_cfgTargetBaseFps > 0) pacingWaitTargetFps();
             if (g_cfgEnablePacingStats) recordFgPacingSample();
             return mfg::dispatchFrameGenMfg(context, desc, (uint32_t(*)(void*, const void*))g_origDispatch);
@@ -2012,6 +2116,7 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
     }
 
     if (desc && desc->type == 0x00020003ULL) {
+        maybeActivelyDetachBrokenHudless(context);
         if (g_cfgTargetBaseFps > 0) pacingWaitTargetFps();
         if (g_cfgEnablePacingStats) recordFgPacingSample();
         return mfg::dispatchFrameGenMfg(context, desc, (uint32_t(*)(void*, const void*))g_origDispatch);

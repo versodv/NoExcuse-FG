@@ -48,6 +48,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), {});
+        if (d.empty()) {
+            fprintf(stderr, "Empty shader file %s\n", path.c_str());
+            return 1;
+        }
         PackEntry e;
         e.passId = (uint32_t)pn;
         e.offset = (uint32_t)payload.size();
@@ -63,16 +67,28 @@ int main(int argc, char** argv) {
     memcpy(raw.data() + entBytes, payload.data(), payload.size());
 
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (!ntdll) {
+        fprintf(stderr, "Failed to resolve ntdll.dll\n");
+        return 1;
+    }
     auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
     auto pComp = (PFN_RtlCompressBuffer)GetProcAddress(ntdll, "RtlCompressBuffer");
+    if (!pWork || !pComp) {
+        fprintf(stderr, "Failed to resolve RtlCompressBuffer exports from ntdll.dll\n");
+        return 1;
+    }
 
     ULONG wsComp = 0, wsFrag = 0;
-    pWork(FMT_XPRESS_HUFF, &wsComp, &wsFrag);
+    LONG wsSt = pWork(FMT_XPRESS_HUFF, &wsComp, &wsFrag);
+    if (wsSt != 0) {
+        fprintf(stderr, "RtlGetCompressionWorkSpaceSize failed: 0x%08lX\n", wsSt);
+        return 1;
+    }
     std::vector<uint8_t> ws(wsComp);
     std::vector<uint8_t> comp(raw.size() + 65536);
     ULONG finalComp = 0;
     LONG st = pComp(FMT_XPRESS_HUFF, raw.data(), (ULONG)raw.size(), comp.data(), (ULONG)comp.size(), 4096, &finalComp, ws.data());
-    if (st != 0) {
+    if (st != 0 || finalComp == 0) {
         fprintf(stderr, "RtlCompressBuffer failed: 0x%08lX\n", st);
         return 1;
     }
@@ -91,6 +107,10 @@ int main(int argc, char** argv) {
     }
     of.write((const char*)&hdr, sizeof(hdr));
     of.write((const char*)comp.data(), comp.size());
+    if (!of.good()) {
+        fprintf(stderr, "Failed while writing %s\n", outPath.c_str());
+        return 1;
+    }
     printf("Packed %u RDNA3 FP16 island shaders: raw=%u B -> compressed=%u B (%.2fx ratio!)\n",
         hdr.count, hdr.rawSize, hdr.compSize, double(hdr.rawSize) / double(hdr.compSize));
     return 0;

@@ -154,6 +154,7 @@ struct ModernRenderParams {
     bool  showBenchToast = false;
     int   benchFeedState = 0; // 1=started, 2=saved
     bool  showLiveProfToast = false;
+    bool  showPackMissingToast = false;
     const char* archBadge = "";
     const char* modeTag = "";
     const char* menuKeyLabel = "HOME";
@@ -576,7 +577,7 @@ public:
                 fillRoundedRect((float)ctrlX, (float)py0, (float)ctrlRight, (float)py1, 7.0f, trackBg, trackBg, 0.92f);
                 strokeRoundedRect((float)ctrlX, (float)py0, (float)ctrlRight, (float)py1, 7.0f, 1.0f, cardRim, cardRim, 0.55f);
 
-                static const char* kMfgLabels[6] = {"DFG", "2\x02", "3\x02", "4\x02", "5\x02", "6\x02"};
+                static const char* kMfgLabels[6] = {"Auto", "2\x02", "3\x02", "4\x02", "5\x02", "6\x02"};
                 static const int   kMfgVals[6]   = {0, 2, 3, 4, 5, 6};
                 const int innerPad = 2;
                 const float segW = (float)(trackW - innerPad * 2) / 6.0f;
@@ -626,7 +627,7 @@ public:
                 const int ry = curY;
                 drawRowFocus(2, ry);
                 hitMap.dfgRow = {ctrlX, ry, ctrlRight, ry + rowH};
-                drawText(fSmall, lblX, ry + 7, "DFG", (p.selectedRow == 2) ? txtMain : txtMuted, 1.0f);
+                drawText(fSmall, lblX, ry + 7, "Auto", (p.selectedRow == 2) ? txtMain : txtMuted, 1.0f);
 
                 drawToggleSwitch(ctrlX + 2, ry + 7, p.dfgAuto, acc, trackBg, pillRim);
 
@@ -634,9 +635,9 @@ public:
                 if (p.dfgAuto) {
                     if (p.vrrMode == 2) {
                         int autoOutInt = (int)(((p.dispMonHz >= 30 ? (double)p.dispMonHz : (double)p.effHz) * 0.965) + 0.5);
-                        snprintf(dTxt, sizeof(dTxt), "Auto Scale   \x03   %d FPS", autoOutInt);
+                        snprintf(dTxt, sizeof(dTxt), "Match Hz   \x03   %d FPS", autoOutInt);
                     } else {
-                        snprintf(dTxt, sizeof(dTxt), "Auto Fill VRR   \x03   %d FPS", p.vrrOutInt);
+                        snprintf(dTxt, sizeof(dTxt), "Fill VRR   \x03   %d FPS", p.vrrOutInt);
                     }
                 } else if (p.isTyping && p.selectedRow == 2) {
                     snprintf(dTxt, sizeof(dTxt), "Target  %d_ FPS", p.typingVal);
@@ -778,6 +779,9 @@ public:
                     snprintf(hint1, sizeof(hint1), "\x03 Benchmark SAVED  (CSV + summary report in game dir)");
                     hint1Col = UiColor::rgb(72, 232, 152);
                 }
+            } else if (p.showPackMissingToast) {
+                snprintf(hint1, sizeof(hint1), "\x03 INT8 shader pack missing \x03 Run setup_shaders.bat once");
+                hint1Col = UiColor::rgb(250, 180, 52);
             } else if (p.collectLogState == 1) {
                 snprintf(hint1, sizeof(hint1), "\x03 Collecting diagnostic log bundle...");
                 hint1Col = acc;
@@ -794,7 +798,7 @@ public:
             drawText(fMicro, (int)x0 + 14, curY, hint1, hint1Col, 1.0f);
 
             char hint2[112];
-            snprintf(hint2, sizeof(hint2), "F6: Collect Log  \x03  F7: Bench  \x03  F9-11: 2-4\x02  \x03  Sh+F10/11: 5-6\x02  \x03  F12: DFG");
+            snprintf(hint2, sizeof(hint2), "F6: Collect Log  \x03  F7: Bench  \x03  F9-11: 2-4\x02  \x03  Sh+F10/11: 5-6\x02  \x03  F12: Auto");
             drawText(fMicro, (int)x0 + 14, curY + 15, hint2, txtDim, 0.94f);
 
             // Snapshot static backdrop BEFORE drawing dynamic live telemetry numbers!
@@ -885,7 +889,7 @@ public:
             } else {
                 snprintf(v0, sizeof(v0), "%.1f", p.baseFps);
                 snprintf(s0, sizeof(s0), "FG OFF");
-                snprintf(v1, sizeof(v1), p.selectedMode == 0 ? "DFG" : "%d\x02", p.selectedMode == 0 ? 0 : p.selectedMode);
+                snprintf(v1, sizeof(v1), p.selectedMode == 0 ? "Auto" : "%d\x02", p.selectedMode == 0 ? 0 : p.selectedMode);
                 snprintf(s1, sizeof(s1), "Standby");
                 snprintf(v2, sizeof(v2), "%.0f%%", p.gpuUtilPct);
                 snprintf(s2, sizeof(s2), "GPU Load");
@@ -953,8 +957,16 @@ public:
                 drawText(fBody,  c00.x0 + 10, c00.y0 + 17, b1, txtMain, 1.0f);
 
                 drawText(fMicro, c10.x0 + 10, c10.y0 + 4, "NEXT MODE", txtDim, 1.0f);
-                if (p.selectedMode == 0) snprintf(b1, sizeof(b1), "DFG Auto (%d FPS)", p.dfgAuto ? p.vrrOutInt : p.dfgTargetFps);
-                else                     snprintf(b1, sizeof(b1), "Fixed %d\x02 Frame Gen", p.selectedMode);
+                if (p.selectedMode == 0) {
+                    if (p.dfgAuto) {
+                        if (p.vrrOutInt > 0) snprintf(b1, sizeof(b1), "Auto (%d FPS)", p.vrrOutInt);
+                        else                 snprintf(b1, sizeof(b1), "Auto (VRR OFF)");
+                    } else {
+                        snprintf(b1, sizeof(b1), "Auto Target (%d FPS)", p.dfgTargetFps);
+                    }
+                } else {
+                    snprintf(b1, sizeof(b1), "Fixed %d\x02 Frame Gen", p.selectedMode);
+                }
                 drawText(fBody,  c10.x0 + 10, c10.y0 + 17, b1, acc, 1.0f);
 
                 drawText(fMicro, c01.x0 + 10, c01.y0 + 4, "GPU / DISPLAY", txtDim, 1.0f);
@@ -1488,6 +1500,10 @@ private:
                 snprintf(mainTxt, sizeof(mainTxt), "Benchmark saved  (CSV + report)");
                 badgeFill = UiColor::rgb(20, 146, 86);
             }
+        } else if (p.showPackMissingToast) {
+            snprintf(badge, sizeof(badge), "RDNA2");
+            snprintf(mainTxt, sizeof(mainTxt), "INT8 pack missing  \x03  Run setup_shaders.bat");
+            badgeFill = UiColor::rgb(196, 118, 16);
         } else if (p.showLiveProfToast) {
             snprintf(badge, sizeof(badge), p.isRdna3 ? "RDNA3" : "RDNA2");
             snprintf(mainTxt, sizeof(mainTxt), "Mode: %s  (Live)", p.modeTag ? p.modeTag : "");
@@ -1501,7 +1517,7 @@ private:
             const float rMult = (p.baseFps > 1.0f && p.outFps > 1.0f) ? (p.outFps / p.baseFps) : 0.0f;
             const bool mWarn = (p.activeMult >= 2 && p.baseFps > 5.0f && rMult < ((float)p.activeMult * 0.80f));
             if (mWarn) badgeFill = UiColor::rgb(196, 48, 48);
-            if (p.selectedMode == 0) snprintf(badge, sizeof(badge), "DFG %d\x02", p.activeMult);
+            if (p.selectedMode == 0) snprintf(badge, sizeof(badge), "Auto %d\x02", p.activeMult);
             else                     snprintf(badge, sizeof(badge), "%d\x02", p.activeMult);
             if (rMult > 0.05f)
                 snprintf(mainTxt, sizeof(mainTxt), "%.0f \x01 %.0f (%.2f\x02)  \x03  %s  \x03  %s", p.baseFps, p.outFps, rMult, msBuf, hudStatusShort(p.hudStatus));
