@@ -5321,7 +5321,6 @@ int main(int argc, char** argv) {
         const char* entryName = is8k ? "mlfi_8k_pass190" : "mlfi_4k_pass190";
         const char* prefix    = is8k ? "8k_" : "";
         for (const auto& v : vars) {
-            if (is8k && strcmp(v.name, "t50") == 0) continue; // 8K t=0.50 uses AMD's stock mlfi_8k_pass190 directly
             ShaderJob j;
             j.label      = std::string("pass190_") + prefix + v.name;
             j.symbolName = std::string("k_mfg_pass190_") + prefix + v.name;

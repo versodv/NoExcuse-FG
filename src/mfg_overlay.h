@@ -939,6 +939,18 @@ public:
                                 cfg.overlayTheme = (curTh + 1) % OVERLAY_THEME_COUNT;
                                 changed = true;
                             }
+                        } else if (ly >= (canLiveScale ? 266 : 240) && ly < (canLiveScale ? 292 : 266)) {
+                            if (lx >= 12 && lx < 196) {
+                                commitTyping(changed);
+                                m_selectedRow = depthRowIdx;
+                                cfg.depthAware = !cfg.depthAware;
+                                changed = true;
+                            } else if (lx >= 200 && lx < 396) {
+                                commitTyping(changed);
+                                m_selectedRow = fgGuardRowIdx;
+                                cfg.fgGuard = !cfg.fgGuard;
+                                changed = true;
+                            }
                         } else if (canLiveScale && lx >= (int)m_lastHeaderPillX0 && lx < (int)m_lastHeaderPillX1 && ly >= 4 && ly < 28) {
                             commitTyping(changed);
                             m_selectedRow = 3;
@@ -1478,7 +1490,9 @@ public:
             } else if (m_selectedRow == themeRowIdx) {
                 writeRow(cb, 9u + rOff, "[L/R/1-6] THEME: 1:CLASSIC 2:FLUENT 3:TACTICAL 4:MINIMAL 5:COMPACT 6:VICE");
             } else {
-                writeRow(cb, 9u + rOff, "[UP/DN] ROW  [ENTER] SELECT/TOGGLE  [L/R] ADJUST");
+                snprintf(line, sizeof(line), "DEPTH:[%-3s]  GUARD:[%-3s]  [UP/DN] ROW [ENTER] TOGGLE",
+                    cfg.depthAware ? "ON" : "OFF", cfg.fgGuard ? "ON" : "OFF");
+                writeRow(cb, 9u + rOff, line);
             }
             snprintf(line, sizeof(line), "[1-6] MFG  [%s] FPS HUD  [F6] COLLECT LOG  [F7] BENCH  [SHIFT] STEP", m_fpsKeyLabel);
             writeRow(cb, 10u + rOff, line);

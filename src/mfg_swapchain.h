@@ -2948,7 +2948,7 @@ static const Pass190PsoSpec& getPass190PsoSpec(bool is8k, EngineState::Pass190Ps
         { k_mfg_pass190_8k_t25,      sizeof(k_mfg_pass190_8k_t25),      false, "t25"        },
         { k_mfg_pass190_8k_t33,      sizeof(k_mfg_pass190_8k_t33),      false, "t33"        },
         { k_mfg_pass190_8k_t40,      sizeof(k_mfg_pass190_8k_t40),      false, "t40"        },
-        { nullptr,                   0,                                 false, "t50"        },
+        { k_mfg_pass190_8k_t50,      sizeof(k_mfg_pass190_8k_t50),      false, "t50"        },
         { k_mfg_pass190_8k_t60,      sizeof(k_mfg_pass190_8k_t60),      false, "t60"        },
         { k_mfg_pass190_8k_t67,      sizeof(k_mfg_pass190_8k_t67),      false, "t67"        },
         { k_mfg_pass190_8k_t75,      sizeof(k_mfg_pass190_8k_t75),      false, "t75"        },
