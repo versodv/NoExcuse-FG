@@ -350,18 +350,29 @@ half4 detectNoHudlessPin(
     if (!opaqueCand) {
         float3 aH; float k; float semiA;
         if (detectSemiHudLinear(c0, c1, b0, b1, aH, k, semiA)) {
-            float3 m0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - TARGET_T * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-            float3 m1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - TARGET_T) * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-            float3 bgT;
-            if (percepDiff3(m0, m1) < 0.08f) {
-                bgT = lerp(m0, m1, TARGET_T);
-            } else {
-                float e0 = min(percepDiff3(m0, b0), percepDiff3(m0, b1));
-                float e1 = min(percepDiff3(m1, b0), percepDiff3(m1, b1));
-                bgT = (e0 <= e1) ? m0 : m1;
+            float2 f0s = sampleFlowScaled(rw_output_flow_0to05, uv, flowScale, flowMinU, flowMaxU);
+            float2 f1s = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
+            float2 vFs = f1s - f0s;
+            bool movedWithFlow = false;
+            if (length(vFs * imgDim) >= 2.0f) {
+                float3 ff0 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + vFs, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                float3 ff1 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - vFs, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                movedWithFlow = (min(percepDiff3(c0, ff0), percepDiff3(c1, ff1)) < 0.060f);
             }
-            float3 recon = clamp(aH + k * bgT, float3(0.0f, 0.0f, 0.0f), float3(65504.0f, 65504.0f, 65504.0f));
-            return half4((half3)recon, (half)semiA);
+            if (!movedWithFlow) {
+                float3 m0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - TARGET_T * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                float3 m1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - TARGET_T) * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                float3 bgT;
+                if (percepDiff3(m0, m1) < 0.08f) {
+                    bgT = lerp(m0, m1, TARGET_T);
+                } else {
+                    float e0 = min(percepDiff3(m0, b0), percepDiff3(m0, b1));
+                    float e1 = min(percepDiff3(m1, b0), percepDiff3(m1, b1));
+                    bgT = (e0 <= e1) ? m0 : m1;
+                }
+                float3 recon = clamp(aH + k * bgT, float3(0.0f, 0.0f, 0.0f), float3(65504.0f, 65504.0f, 65504.0f));
+                return half4((half3)recon, (half)semiA);
+            }
         }
         return half4(0.0h, 0.0h, 0.0h, 0.0h);
     }
@@ -400,7 +411,8 @@ half4 detectNoHudlessPin(
 
     float2 f0 = sampleFlowScaled(rw_output_flow_0to05, uv, flowScale, flowMinU, flowMaxU);
     float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
-    float vFlowPx = length((f1 - f0) * imgDim);
+    float2 vFlow = f1 - f0;
+    float vFlowPx = length(vFlow * imgDim);
     float sBox = (v3dPx > 2.5f)
         ? (smoothstep(2.5f, 5.0f, v3dPx) * (1.0f - smoothstep(0.85f * resScale, max(2.2f * resScale, 0.12f * v3dPx), vFlowPx)))
         : 0.0f;
@@ -409,6 +421,12 @@ half4 detectNoHudlessPin(
     float motionScale = smoothstep(1.1f, 2.4f, v3dPx);
     float alpha = saturate(staticConf * motionScale * max(sThin, max(sEdge, sBox)));
     if (alpha <= 0.002f) return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    // Optical-flow motion guard: reject moving weapons/katana/RT reflections whose color actually moves along vFlow!
+    if (vFlowPx >= 2.0f) {
+        float3 flFwd = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+        float3 flBwd = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+        if (min(percepDiff3(c0, flFwd), percepDiff3(c1, flBwd)) < 0.060f) return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    }
     if (alpha > 0.65f) alpha = 1.0f;
     return half4((half3)(0.5f * (c0 + c1)), (half)alpha);
 }
@@ -504,6 +522,23 @@ void rejectHudGhostEndpoints(
                     else        { u1IsHud = true; semiG1 = sA; }
                 }
             }
+        }
+    }
+
+    // Optical-flow motion guard: never reject a moving 3D weapon/katana/RT reflection whose endpoint moves along its own optical flow!
+    if (u0IsHud && !u1IsHud) {
+        float2 vfChk = sampleFlowScaled(rw_output_flow_1to05, u0, flowScale, flowMinU, flowMaxU)
+                     - sampleFlowScaled(rw_output_flow_0to05, u0, flowScale, flowMinU, flowMaxU);
+        if (length(vfChk * imgDim) >= 2.0f) {
+            float3 mv0 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(u0 + vfChk, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+            if (percepDiff3(s0Rgb, mv0) < 0.060f) { u0IsHud = false; occFlow0 = 0.0f; }
+        }
+    } else if (u1IsHud && !u0IsHud) {
+        float2 vfChk = sampleFlowScaled(rw_output_flow_1to05, u1, flowScale, flowMinU, flowMaxU)
+                     - sampleFlowScaled(rw_output_flow_0to05, u1, flowScale, flowMinU, flowMaxU);
+        if (length(vfChk * imgDim) >= 2.0f) {
+            float3 mv1 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(u1 - vfChk, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+            if (percepDiff3(s1Rgb, mv1) < 0.060f) { u1IsHud = false; occFlow1 = 0.0f; }
         }
     }
 
@@ -628,12 +663,19 @@ float3 applyNoHudlessUiFix(
             }
         }
         if (bestSc > 0.0f) {
+            // Optical-flow motion guard: never overwrite a cleanly tracked moving RT reflection / weapon (|vC| >= 3.5 px) with a swaying-UI guess!
+            bool trackedMovingObj = false;
+            if (length(vCenterIn * imgDim) >= 3.5f) {
+                float3 flM0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                float3 flM1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                trackedMovingObj = (percepDiff3(flM0, flM1) < 0.065f) && (percepDiff3(synthRgb, lerp(flM0, flM1, t)) < 0.065f);
+            }
             float3 cUi = lerp(c0s, c1s, t);
             float uiLocalEdge = max(winEdge, percepDiff3(cUi, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(u1s + float2(0.0f, 2.0f * resScale * invImgDim.y), generationRectMinUV, generationRectMaxUV), 0.0f).rgb));
             float dFwd3d = percepDiff3(c0s, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(u0s + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
             float dBwd3d = percepDiff3(c1s, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(u1s - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
             float dMid3d = percepDiff3(m0, m1);
-            bool transient3d = (dMid3d < 0.045f) && (percepDiff3(m0, cUi) > 0.065f) && (min(dFwd3d, dBwd3d) < 0.045f) && (uiLocalEdge < 0.045f);
+            bool transient3d = trackedMovingObj || ((dMid3d < 0.045f) && (percepDiff3(m0, cUi) > 0.065f) && (min(dFwd3d, dBwd3d) < 0.045f) && (uiLocalEdge < 0.045f));
             if (!transient3d) {
                 float defyMetric = max(max(dFwd3d, dBwd3d), (winEdge > 0.12f) ? percepDiff3(cUi, synthRgb) : 0.0f);
                 float sDefy = smoothstep(max(0.042f, 2.2f * dSway), max(0.090f, 3.5f * dSway), defyMetric);
@@ -648,7 +690,11 @@ float3 applyNoHudlessUiFix(
             float dMid3d = percepDiff3(m0, m1);
             float dSynBg = percepDiff3(synthRgb, bg3d);
             if (dMid3d < 0.045f && dSynBg > 0.095f && percepDiff3(c0p, c1p) > 0.15f) {
-                synthRgb = bg3d;
+                float3 flG0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                float3 flG1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                if (percepDiff3(flG0, flG1) > 0.085f) {
+                    synthRgb = bg3d;
+                }
             }
         }
     }
@@ -659,30 +705,55 @@ float3 applyNoHudlessUiFix(
         float d01 = percepDiff3(c0p, c1p);
         bool u0IsUi = (d0_3d_cur > 0.095f);
         bool u1IsUi = (d1_3d_cur > 0.095f);
-        // Prevent false +-1.0*v3d ghost crosshairs when (uv +- v3d) simply landed on a static/semi-transparent HUD pixel!
+        // Optical-flow motion guard: reject moving weapons/katana/RT reflections that translate along vCenterIn!
+        if (length(vCenterIn * imgDim) >= 2.0f) {
+            if (u0IsUi && percepDiff3(c0p, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb) < 0.065f) u0IsUi = false;
+            if (u1IsUi && percepDiff3(c1p, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb) < 0.065f) u1IsUi = false;
+        }
+        // Prevent false +-1.0*v3d ghost crosshairs & 3D foreground disocclusion shadows!
         if (u0IsUi) {
             float2 pFwd = clamp(uv + v3d, generationRectMinUV, generationRectMaxUV);
-            float3 f0 = r_input_rgb0.SampleLevel(g_sampler_linear, pFwd, 0.0f).rgb;
-            float3 f1 = r_input_rgb1.SampleLevel(g_sampler_linear, pFwd, 0.0f).rgb;
-            bool fwdIsHud = (percepDiff3(f0, f1) < 0.065f && percepDiff3(f0, c0p) > 0.085f);
-            if (!fwdIsHud) {
-                float3 b0Fwd = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(pFwd + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                float3 tAH; float tK; float sA;
-                fwdIsHud = detectSemiHudLinear(f0, f1, b0Fwd, c0p, tAH, tK, sA);
+            int2 fc0 = clamp(int2(floor(pFwd * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+            int2 fc1 = clamp(int2(floor(pFwd * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+            uint2 frs0 = r_input_packed_splatted0to05.Load(int3(fc0, 0));
+            uint2 frs1 = r_input_packed_splatted1to05.Load(int3(fc1, 0));
+            bool fok = (frs0.x != 2080340991u && frs0.y >= 1u) && (frs1.x != 2080340991u && frs1.y >= 1u);
+            float2 fv3d = fok ? (unpackHalf2Safe(frs0.x) - unpackHalf2Safe(frs1.x)) : v3d;
+            if (!fok || length((fv3d - v3d) * imgDim) > max(4.0f, 0.25f * v3dPx)) {
+                u0IsUi = false;
+            } else {
+                float3 f0 = r_input_rgb0.SampleLevel(g_sampler_linear, pFwd, 0.0f).rgb;
+                float3 f1 = r_input_rgb1.SampleLevel(g_sampler_linear, pFwd, 0.0f).rgb;
+                bool fwdIsHud = (percepDiff3(f0, f1) < 0.065f && percepDiff3(f0, c0p) > 0.085f);
+                if (!fwdIsHud) {
+                    float3 b0Fwd = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(pFwd + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 tAH; float tK; float sA;
+                    fwdIsHud = detectSemiHudLinear(f0, f1, b0Fwd, c0p, tAH, tK, sA);
+                }
+                if (fwdIsHud) u0IsUi = false;
             }
-            if (fwdIsHud) u0IsUi = false;
         }
         if (u1IsUi) {
             float2 pBwd = clamp(uv - v3d, generationRectMinUV, generationRectMaxUV);
-            float3 r0 = r_input_rgb0.SampleLevel(g_sampler_linear, pBwd, 0.0f).rgb;
-            float3 r1 = r_input_rgb1.SampleLevel(g_sampler_linear, pBwd, 0.0f).rgb;
-            bool bwdIsHud = (percepDiff3(r0, r1) < 0.065f && percepDiff3(r1, c1p) > 0.085f);
-            if (!bwdIsHud) {
-                float3 b1Bwd = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(pBwd - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                float3 tAH; float tK; float sA;
-                bwdIsHud = detectSemiHudLinear(r0, r1, c1p, b1Bwd, tAH, tK, sA);
+            int2 rc0 = clamp(int2(floor(pBwd * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+            int2 rc1 = clamp(int2(floor(pBwd * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+            uint2 rrs0 = r_input_packed_splatted0to05.Load(int3(rc0, 0));
+            uint2 rrs1 = r_input_packed_splatted1to05.Load(int3(rc1, 0));
+            bool rok = (rrs0.x != 2080340991u && rrs0.y >= 1u) && (rrs1.x != 2080340991u && rrs1.y >= 1u);
+            float2 rv3d = rok ? (unpackHalf2Safe(rrs0.x) - unpackHalf2Safe(rrs1.x)) : v3d;
+            if (!rok || length((rv3d - v3d) * imgDim) > max(4.0f, 0.25f * v3dPx)) {
+                u1IsUi = false;
+            } else {
+                float3 r0 = r_input_rgb0.SampleLevel(g_sampler_linear, pBwd, 0.0f).rgb;
+                float3 r1 = r_input_rgb1.SampleLevel(g_sampler_linear, pBwd, 0.0f).rgb;
+                bool bwdIsHud = (percepDiff3(r0, r1) < 0.065f && percepDiff3(r1, c1p) > 0.085f);
+                if (!bwdIsHud) {
+                    float3 b1Bwd = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(pBwd - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 tAH; float tK; float sA;
+                    bwdIsHud = detectSemiHudLinear(r0, r1, c1p, b1Bwd, tAH, tK, sA);
+                }
+                if (bwdIsHud) u1IsUi = false;
             }
-            if (bwdIsHud) u1IsUi = false;
         }
         if (d01 > 0.075f && (u0IsUi || u1IsUi)) {
             float2 uvMidF = clamp(uv - 0.5f * vCenterIn, generationRectMinUV, generationRectMaxUV);
@@ -701,7 +772,10 @@ float3 applyNoHudlessUiFix(
             bool bok = (brs0.x != 2080340991u && brs0.y >= 1u) && (brs1.x != 2080340991u && brs1.y >= 1u);
             float2 bv3d = bok ? (unpackHalf2Safe(brs0.x) - unpackHalf2Safe(brs1.x)) : v3d;
 
-            if (mok && bok && length((vCenterIn - mv3d) * imgDim) > 8.0f && length((vCenterIn - bv3d) * imgDim) > 8.0f) {
+            float mvContThr = max(4.0f, 0.25f * v3dPx);
+            if (mok && bok &&
+                length((mv3d - v3d) * imgDim) < mvContThr && length((bv3d - v3d) * imgDim) < mvContThr &&
+                length((vCenterIn - mv3d) * imgDim) > 8.0f && length((vCenterIn - bv3d) * imgDim) > 8.0f) {
                 float3 bg0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
                 float3 bg1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
                 float3 clean0 = (percepDiff3(bg0, c0p) < 0.12f) ? bg0 : c0p;
@@ -4160,6 +4234,21 @@ void rejectGhostPost(
         }
     }
 
+    // Optical-flow motion guard: never reject a moving 3D weapon/katana/RT reflection whose endpoint moves along its own optical flow!
+    if (u0IsHud && !u1IsHud) {
+        float2 vfChk = fastVel(u0, flowScale, flowMinU, flowMaxU);
+        if (length(vfChk * imgDim) >= 2.0f) {
+            float3 mv0 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(u0 + vfChk, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+            if (percepDiff3(s0Rgb, mv0) < 0.060f) { u0IsHud = false; occFlow0 = 0.0f; }
+        }
+    } else if (u1IsHud && !u0IsHud) {
+        float2 vfChk = fastVel(u1, flowScale, flowMinU, flowMaxU);
+        if (length(vfChk * imgDim) >= 2.0f) {
+            float3 mv1 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(u1 - vfChk, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+            if (percepDiff3(s1Rgb, mv1) < 0.060f) { u1IsHud = false; occFlow1 = 0.0f; }
+        }
+    }
+
     if (u0IsHud && !u1IsHud) {
         float g0 = max(max(occFlow0, semiG0), smoothstep(0.052f, 0.018f, dStay0) * smoothstep(0.065f, 0.115f, dWarp));
         k0 *= (1.0f - g0);
@@ -4239,12 +4328,19 @@ float3 applyUiFixPost(
             }
         }
         if (bestSc > 0.0f) {
+            // Optical-flow motion guard: never overwrite a cleanly tracked moving RT reflection / weapon (|vC| >= 3.5 px) with a swaying-UI guess!
+            bool trackedMovingObj = false;
+            if (length(vC * imgDim) >= 3.5f) {
+                float3 flM0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                float3 flM1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                trackedMovingObj = (percepDiff3(flM0, flM1) < 0.065f) && (percepDiff3(synthRgb, lerp(flM0, flM1, t)) < 0.065f);
+            }
             float3 cUi = lerp(c0s, c1s, t);
             float uiLocalEdge = max(winEdge, percepDiff3(cUi, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(u1s + float2(0.0f, 2.0f * resScale * invImgDim.y), generationRectMinUV, generationRectMaxUV), 0.0f).rgb));
             float dFwd3d = percepDiff3(c0s, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(u0s + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
             float dBwd3d = percepDiff3(c1s, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(u1s - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
             float dMid3d = percepDiff3(m0, m1);
-            bool transient3d = (dMid3d < 0.045f) && (percepDiff3(m0, cUi) > 0.065f) && (min(dFwd3d, dBwd3d) < 0.045f) && (uiLocalEdge < 0.045f);
+            bool transient3d = trackedMovingObj || ((dMid3d < 0.045f) && (percepDiff3(m0, cUi) > 0.065f) && (min(dFwd3d, dBwd3d) < 0.045f) && (uiLocalEdge < 0.045f));
             if (!transient3d) {
                 float defyMetric = max(max(dFwd3d, dBwd3d), (winEdge > 0.12f) ? percepDiff3(cUi, synthRgb) : 0.0f);
                 float sDefy = smoothstep(max(0.042f, 2.2f * dSway), max(0.090f, 3.5f * dSway), defyMetric);
@@ -4259,7 +4355,11 @@ float3 applyUiFixPost(
             float dMid3d = percepDiff3(m0, m1);
             float dSynBg = percepDiff3(synthRgb, bg3d);
             if (dMid3d < 0.045f && dSynBg > 0.095f && percepDiff3(c0, c1) > 0.15f) {
-                synthRgb = bg3d;
+                float3 flG0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                float3 flG1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                if (percepDiff3(flG0, flG1) > 0.085f) {
+                    synthRgb = bg3d;
+                }
             }
         }
     }
@@ -4412,7 +4512,8 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                 if (!skipTransient) {
                     float2 f0 = sampleFlowScaled(rw_output_flow_0to05, uv, flowScale, flowMinU, flowMaxU);
                     float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
-                    float vFlowPx = length((f1 - f0) * imgDim);
+                    float2 vFlow = f1 - f0;
+                    float vFlowPx = length(vFlow * imgDim);
                     float sBox = (v3dPx > 2.5f)
                         ? (smoothstep(2.5f, 5.0f, v3dPx) * (1.0f - smoothstep(0.85f * resScalePin, max(2.2f * resScalePin, 0.12f * v3dPx), vFlowPx)))
                         : 0.0f;
@@ -4420,14 +4521,31 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                     float motionScale = smoothstep(1.1f, 2.4f, v3dPx);
                     float alpha = saturate(staticConf * motionScale * max(sThin, max(sEdge, sBox)));
                     if (alpha > 0.002f) {
-                        if (alpha > 0.65f) alpha = 1.0f;
-                        hudPack = half4((half3)(0.5f * (c0 + c1)), (half)alpha);
+                        bool movedWithFlow = false;
+                        if (vFlowPx >= 2.0f) {
+                            float3 flFwd = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                            float3 flBwd = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                            movedWithFlow = (min(percepDiff3(c0, flFwd), percepDiff3(c1, flBwd)) < 0.060f);
+                        }
+                        if (!movedWithFlow) {
+                            if (alpha > 0.65f) alpha = 1.0f;
+                            hudPack = half4((half3)(0.5f * (c0 + c1)), (half)alpha);
+                        }
                     }
                 }
             } else if (min(dFwd, dBwd) >= 0.055f) {
                 float3 sAH; float sK; float sA;
-                if (detectSemiHudLinear(c0, c1, b0, b1, sAH, sK, sA) && sA > 0.35f) {
-                    hudPack = half4((half3)sAH, (half)(-max(sK, 0.01f)));
+                if (detectSemiHudLinear(c0, c1, b0, b1, sAH, sK, sA)) {
+                    float2 vFs = fastVel(uv, flowScale, flowMinU, flowMaxU);
+                    bool movedWithFlow = false;
+                    if (length(vFs * imgDim) >= 2.0f) {
+                        float3 ff0 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + vFs, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                        float3 ff1 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - vFs, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                        movedWithFlow = (min(percepDiff3(c0, ff0), percepDiff3(c1, ff1)) < 0.060f);
+                    }
+                    if (!movedWithFlow) {
+                        hudPack = half4((half3)sAH, (half)(-max(sK, 0.01f)));
+                    }
                 }
             }
         }
@@ -4486,22 +4604,37 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
             if (needUiFixWave && maybeWipe && dStatic > 0.075f) {
                 u0IsUi = (d0_3d > 0.095f);
                 u1IsUi = (d1_3d > 0.095f);
-                // Guard against false +-1.0*v3d ghost crosshairs (single folded loop -> 1 inline copy!)
+                // Optical-flow motion guard: reject moving weapons/katana/RT reflections that translate along vC!
+                if (vCPx >= 2.0f) {
+                    if (u0IsUi && percepDiff3(c0, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb) < 0.065f) u0IsUi = false;
+                    if (u1IsUi && percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb) < 0.065f) u1IsUi = false;
+                }
+                // Guard against false +-1.0*v3d ghost crosshairs & 3D foreground disocclusion shadows (single folded loop -> 1 inline copy!)
                 if (u0IsUi || u1IsUi) {
+                    float mvContThr = max(4.0f, 0.25f * v3dPx);
                     [loop]
                     for (int s = 0; s < 2; ++s) {
                         bool chk = (s == 0) ? u0IsUi : u1IsUi;
                         if (chk) {
                             float2 pTgt = clamp(uv + ((s == 0) ? v3d : -v3d), generationRectMinUV, generationRectMaxUV);
-                            float3 t0 = r_input_rgb0.SampleLevel(g_sampler_linear, pTgt, 0.0f).rgb;
-                            float3 t1 = r_input_rgb1.SampleLevel(g_sampler_linear, pTgt, 0.0f).rgb;
-                            float3 refC = (s == 0) ? c0 : c1;
-                            bool tgtIsHud = (percepDiff3(t0, t1) < 0.065f && percepDiff3((s == 0) ? t0 : t1, refC) > 0.085f);
+                            int2 tc0 = clamp(int2(floor(pTgt * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+                            int2 tc1 = clamp(int2(floor(pTgt * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+                            uint2 trs0 = r_input_packed_splatted0to05.Load(int3(tc0, 0));
+                            uint2 trs1 = r_input_packed_splatted1to05.Load(int3(tc1, 0));
+                            bool tok = (trs0.x != 2080340991u && trs0.y >= 1u) && (trs1.x != 2080340991u && trs1.y >= 1u);
+                            float2 tv3d = tok ? (unpackHalf2Safe(trs0.x) - unpackHalf2Safe(trs1.x)) : v3d;
+                            bool tgtIsHud = (!tok || length((tv3d - v3d) * imgDim) > mvContThr);
                             if (!tgtIsHud) {
-                                float3 tb0 = (s == 0) ? r_input_rgb1.SampleLevel(g_sampler_linear, clamp(pTgt + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb : refC;
-                                float3 tb1 = (s == 0) ? refC : r_input_rgb0.SampleLevel(g_sampler_linear, clamp(pTgt - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                                float3 tAH; float tK; float sA;
-                                tgtIsHud = detectSemiHudLinear(t0, t1, tb0, tb1, tAH, tK, sA);
+                                float3 t0 = r_input_rgb0.SampleLevel(g_sampler_linear, pTgt, 0.0f).rgb;
+                                float3 t1 = r_input_rgb1.SampleLevel(g_sampler_linear, pTgt, 0.0f).rgb;
+                                float3 refC = (s == 0) ? c0 : c1;
+                                tgtIsHud = (percepDiff3(t0, t1) < 0.065f && percepDiff3((s == 0) ? t0 : t1, refC) > 0.085f);
+                                if (!tgtIsHud) {
+                                    float3 tb0 = (s == 0) ? r_input_rgb1.SampleLevel(g_sampler_linear, clamp(pTgt + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb : refC;
+                                    float3 tb1 = (s == 0) ? refC : r_input_rgb0.SampleLevel(g_sampler_linear, clamp(pTgt - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                                    float3 tAH; float tK; float sA;
+                                    tgtIsHud = detectSemiHudLinear(t0, t1, tb0, tb1, tAH, tK, sA);
+                                }
                             }
                             if (tgtIsHud) {
                                 if (s == 0) u0IsUi = false;
@@ -4527,7 +4660,10 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                     bool bok = (brs0.x != 2080340991u && brs0.y >= 1u) && (brs1.x != 2080340991u && brs1.y >= 1u);
                     float2 bv3d = bok ? (unpackHalf2Safe(brs0.x) - unpackHalf2Safe(brs1.x)) : v3d;
 
-                    if (mok && bok && length((vC - mv3d) * imgDim) > 8.0f && length((vC - bv3d) * imgDim) > 8.0f) {
+                    float mvContThr = max(4.0f, 0.25f * v3dPx);
+                    if (mok && bok &&
+                        length((mv3d - v3d) * imgDim) < mvContThr && length((bv3d - v3d) * imgDim) < mvContThr &&
+                        length((vC - mv3d) * imgDim) > 8.0f && length((vC - bv3d) * imgDim) > 8.0f) {
                         wipeReady = true;
                         wWipe = smoothstep(0.075f, 0.16f, dStatic) * smoothstep(0.085f, 0.16f, max3dMismatch);
                     }
@@ -4600,8 +4736,20 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                 } else if (ghostCand && coherent3d && percepDiff3(spRgb0, spRgb1) < 0.055f && length((vC - v3d) * imgDim) > 4.0f) {
                     float3 bgMid = lerp(spRgb0, spRgb1, t);
                     if (percepDiff3(outC, bgMid) > 0.10f) {
-                        outC = bgMid;
-                        modified = true;
+                        // Guard against erasing moving RT reflections / weapons: only replace if the flow source is actually static HUD!
+                        float2 pF0 = clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV);
+                        float2 pF1 = clamp(uv + (1.0f - t) * vC, generationRectMinUV, generationRectMaxUV);
+                        float3 src0_0 = r_input_rgb0.SampleLevel(g_sampler_linear, pF0, 0.0f).rgb;
+                        float3 src0_1 = r_input_rgb1.SampleLevel(g_sampler_linear, pF0, 0.0f).rgb;
+                        float3 src1_0 = r_input_rgb0.SampleLevel(g_sampler_linear, pF1, 0.0f).rgb;
+                        float3 src1_1 = r_input_rgb1.SampleLevel(g_sampler_linear, pF1, 0.0f).rgb;
+                        bool srcStatic = (percepDiff3(src0_0, src0_1) < 0.075f && percepDiff3(src0_0, bgMid) > 0.09f) ||
+                                         (percepDiff3(src1_0, src1_1) < 0.075f && percepDiff3(src1_1, bgMid) > 0.09f);
+                        bool srcMoving = (vCPx >= 2.0f) && (percepDiff3(src0_0, src1_1) < 0.065f);
+                        if (srcStatic && !srcMoving) {
+                            outC = bgMid;
+                            modified = true;
+                        }
                     }
                 }
             }
