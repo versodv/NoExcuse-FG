@@ -14,7 +14,8 @@ param(
     [string]$GameDir = "",
     [string]$Fsr402Dll = "",
     [switch]$Uninstall,
-    [switch]$NoGui
+    [switch]$NoGui,
+    [switch]$ResetIni
 )
 
 $ErrorActionPreference = "Stop"
@@ -1227,6 +1228,7 @@ if (!(Test-DirWritable $TargetDir)) {
     $elevArgs = @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", "-GameDir", "`"$safeTarget`"")
     if ($Fsr402Dll) { $elevArgs += @("-Fsr402Dll", "`"$($Fsr402Dll.TrimEnd('\'))`"") }
     if ($Uninstall) { $elevArgs += "-Uninstall" }
+    if ($ResetIni)  { $elevArgs += "-ResetIni" }
     if ($NoGui) { $elevArgs += "-NoGui" }
     try {
         $p = Start-Process powershell -Verb RunAs -ArgumentList $elevArgs -Wait -PassThru
@@ -1412,7 +1414,7 @@ if ([System.IO.File]::Exists($fgDll) -and !((Test-IsOurWrapper $fgDll) -and [Sys
     $isUpgrade = Test-IsOurWrapper $fgDll
     $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($fgDll)
     if ($isUpgrade) {
-        Write-Host "[UPDATE: MODULAR FG DLL] Existing NoExcuse proxy found -> clean in-place update (.dll.old & .ini preserved!)" -ForegroundColor Cyan
+        Write-Host "[UPDATE: MODULAR FG DLL] Existing NoExcuse proxy found -> clean in-place update (.dll.old preserved; .ini auto-upgraded!)" -ForegroundColor Cyan
     } else {
         Write-Host "[MODE 1: MODULAR FG DLL] Found: amd_fidelityfx_framegeneration_dx12.dll (Version: $($fvi.FileVersion))" -ForegroundColor Cyan
         $bak = "$fgDll.old"
@@ -1455,7 +1457,7 @@ if ([System.IO.File]::Exists($fgDll) -and !((Test-IsOurWrapper $fgDll) -and [Sys
     $needChain = $false
     if ($existingZt) {
         $chosenZt = $existingZt
-        Write-Host "  [UPDATE] Existing Zero-Touch proxy ($chosenZt) found -> clean in-place update (.ini preserved!)" -ForegroundColor Cyan
+        Write-Host "  [UPDATE] Existing Zero-Touch proxy ($chosenZt) found -> clean in-place update (.ini auto-upgraded!)" -ForegroundColor Cyan
     } elseif (!(Test-IsOurWrapper $monoDll)) {
         $mainExe = Find-GameMainExe $TargetDir
         $imports = Get-PeImportedDllNames $mainExe
@@ -1524,13 +1526,97 @@ if ([System.IO.File]::Exists($fgDll) -and !((Test-IsOurWrapper $fgDll) -and [Sys
     exit 1
 }
 
-# Copy default rdna3_mlfg.ini if not already present
+# Install or safely upgrade rdna3_mlfg.ini (fixes stale legacy INIs breaking upgrades!)
 $iniSrc = Join-Path $ScriptDir "rdna3_mlfg.ini"
 if (![System.IO.File]::Exists($iniSrc)) { $iniSrc = Join-Path $ScriptDir "..\config\rdna3_mlfg.ini" }
 $iniDst = Join-Path $TargetDir "rdna3_mlfg.ini"
-if ([System.IO.File]::Exists($iniSrc) -and ![System.IO.File]::Exists($iniDst)) {
-    Copy-FileSafe $iniSrc $iniDst
-    Write-Host "  Added: rdna3_mlfg.ini (press Home in-game for DFG / 2x-6x / VRR menu)" -ForegroundColor Gray
+if ([System.IO.File]::Exists($iniSrc)) {
+    function Read-IniKeyMap([string]$Path) {
+        $map = @{}
+        if (![System.IO.File]::Exists($Path)) { return $map }
+        foreach ($ln in [System.IO.File]::ReadAllLines($Path)) {
+            $t = $ln.Trim()
+            if ($t.Length -eq 0 -or $t.StartsWith(";") -or $t.StartsWith("#") -or $t.StartsWith("[")) { continue }
+            $eq = $t.IndexOf('=')
+            if ($eq -gt 0) {
+                $k = $t.Substring(0, $eq).Trim()
+                $v = $t.Substring($eq + 1).Trim()
+                $map[$k.ToLowerInvariant()] = $v
+            }
+        }
+        return $map
+    }
+    function Write-IniTemplateWithOverrides([string]$TemplatePath, [string]$OutPath, [hashtable]$Overrides) {
+        $lines = [System.IO.File]::ReadAllLines($TemplatePath)
+        $out = New-Object System.Collections.Generic.List[string]
+        foreach ($ln in $lines) {
+            $t = $ln.Trim()
+            if ($t.Length -gt 0 -and !$t.StartsWith(";") -and !$t.StartsWith("#") -and !$t.StartsWith("[")) {
+                $eq = $t.IndexOf('=')
+                if ($eq -gt 0) {
+                    $kOrig = $t.Substring(0, $eq).Trim()
+                    $kLow  = $kOrig.ToLowerInvariant()
+                    if ($Overrides.ContainsKey($kLow) -and $Overrides[$kLow] -ne "") {
+                        $out.Add("$kOrig=$($Overrides[$kLow])")
+                        continue
+                    }
+                }
+            }
+            $out.Add($ln)
+        }
+        if ([System.IO.File]::Exists($OutPath)) {
+            try { [System.IO.File]::SetAttributes($OutPath, [System.IO.FileAttributes]::Normal) } catch {}
+        }
+        [System.IO.File]::WriteAllLines($OutPath, $out.ToArray(), [System.Text.Encoding]::ASCII)
+    }
+
+    if (![System.IO.File]::Exists($iniDst)) {
+        Copy-FileSafe $iniSrc $iniDst
+        Write-Host "  Added: rdna3_mlfg.ini (press Home in-game for MFG / VRR / Depth / Theme menu)" -ForegroundColor Gray
+    } else {
+        $srcMap = Read-IniKeyMap $iniSrc
+        $dstMap = Read-IniKeyMap $iniDst
+        $srcVer = 0; if ($srcMap.ContainsKey("configversion")) { [void][int]::TryParse($srcMap["configversion"], [ref]$srcVer) }
+        $dstVer = 0; if ($dstMap.ContainsKey("configversion")) { [void][int]::TryParse($dstMap["configversion"], [ref]$dstVer) }
+        $iniBak = "$iniDst.bak"
+
+        if ($ResetIni) {
+            Copy-FileSafe $iniDst $iniBak
+            try { [System.IO.File]::SetAttributes($iniDst, [System.IO.FileAttributes]::Normal) } catch {}
+            Copy-FileSafe $iniSrc $iniDst
+            Write-Host "  [INI RESET] Replaced rdna3_mlfg.ini with clean defaults (backup: rdna3_mlfg.ini.bak)" -ForegroundColor Yellow
+        } elseif ($dstVer -lt $srcVer) {
+            # Upgrading from an older version (e.g. v1.5.2-v1.5.6 -> v1.5.7):
+            # Overwrite with the fresh template so stale engine/RDNA2/sync/pacing defaults cannot break the new build,
+            # while safely preserving ONLY personal UI/hotkey preferences!
+            Copy-FileSafe $iniDst $iniBak
+            $keepPersonal = @{}
+            foreach ($pk in @("menukey", "fpscounterkey", "fpscounter", "overlaytheme", "manualvrrhz", "dfgtargetfps")) {
+                if ($dstMap.ContainsKey($pk) -and $dstMap[$pk] -ne "") {
+                    $keepPersonal[$pk] = $dstMap[$pk]
+                }
+            }
+            Write-IniTemplateWithOverrides $iniSrc $iniDst $keepPersonal
+            Write-Host "  [INI UPGRADE] Overwrote legacy rdna3_mlfg.ini (v$dstVer -> v$srcVer, backup: rdna3_mlfg.ini.bak; hotkeys/theme kept)" -ForegroundColor Cyan
+        } else {
+            # Same schema version: refresh template & fill any missing keys while preserving all current user settings
+            $missingCount = 0
+            foreach ($k in $srcMap.Keys) {
+                if (!$dstMap.ContainsKey($k)) { $missingCount++ }
+            }
+            if ($missingCount -gt 0) {
+                Copy-FileSafe $iniDst $iniBak
+                $keepAll = @{}
+                foreach ($k in $dstMap.Keys) {
+                    if ($k -ne "configversion") { $keepAll[$k] = $dstMap[$k] }
+                }
+                Write-IniTemplateWithOverrides $iniSrc $iniDst $keepAll
+                Write-Host "  [INI REFRESH] Updated rdna3_mlfg.ini (+$missingCount new keys, existing settings kept, backup: rdna3_mlfg.ini.bak)" -ForegroundColor Cyan
+            } else {
+                Write-Host "  [INI OK] Existing rdna3_mlfg.ini is already up to date (v$dstVer)" -ForegroundColor Gray
+            }
+        }
+    }
 }
 
 Write-Host ""

@@ -150,6 +150,22 @@ struct EngineState {
         PSO_MULTI_CLEAN4,
         PSO_MULTI_CLEAN5,
         PSO_MULTI_CLEAN6,
+        PSO_MULTI_Z3,
+        PSO_MULTI_Z4,
+        PSO_MULTI_Z5,
+        PSO_MULTI_Z6,
+        PSO_MULTI_CLEAN_Z3,
+        PSO_MULTI_CLEAN_Z4,
+        PSO_MULTI_CLEAN_Z5,
+        PSO_MULTI_CLEAN_Z6,
+        PSO_MULTI_D3,
+        PSO_MULTI_D4,
+        PSO_MULTI_D5,
+        PSO_MULTI_D6,
+        PSO_MULTI_CLEAN_D3,
+        PSO_MULTI_CLEAN_D4,
+        PSO_MULTI_CLEAN_D5,
+        PSO_MULTI_CLEAN_D6,
         PSO_NOHUD_POST,
         PSO_COUNT
     };
@@ -160,7 +176,7 @@ struct EngineState {
         bool is8k = false;
         bool hasDesc = false;
         std::atomic<ID3D12PipelineState*> psos[PSO_COUNT]{};
-        std::atomic<uint32_t> failedMask{0};
+        std::atomic<uint64_t> failedMask{0};
 
         Pass190Set() = default;
         Pass190Set(Pass190Set&& o) noexcept
@@ -524,7 +540,7 @@ struct EngineState {
     bool                 dispatchedExtra = false;
 
     // HUD-Fix: GPU UI-transfer from G0 (after game presentCallback) onto extra frames G1..G4.
-    // Enabled ONLY on games with presentCallback (e.g. Mafia 4) — zero overhead on HUDLess=1 games!
+    // Enabled ONLY on games with presentCallback (e.g. Mafia 4) â€” zero overhead on HUDLess=1 games!
     bool                 hudFixEnabled = true;
     bool                 hudFixFailed = false;
     bool                 hudFixLogged = false;
@@ -678,9 +694,10 @@ struct EngineState {
     std::atomic<float>   directEmaVrrWaitMs{0.0f};
     bool                 directFmtWarnLogged = false;
 
-    // Depth-Aware pass190 Z-buffer capture (Yol 1: exact foreground protection & disocclusion on t != 0.50!)
-    // Default (-1=auto): enabled ONLY on larp.exe unless explicitly opted-in via DepthAwareMfg=1 / MLFG_DEPTH_AWARE=1.
-    int                  depthAwareCfg = -1; // -1=auto(larp only), 0=off, 1=on
+    // Depth-Aware (Z-Occ Lite) & FG Guard (Head/Whip Protection): independent live HUD toggles.
+    // Both default = OFF (pure v1.5.6 pass190 shader, 0.00ms overhead & zero regression on all games!).
+    std::atomic<bool>    depthAwareLive{false};
+    std::atomic<bool>    fgGuardLive{false};
     std::atomic<uint32_t> fgCreateFlags{0};  // FFX_API_CREATE_FRAMEGENERATION_FLAG_ENABLE_DEPTH_INVERTED=0x8, INFINITE=0x10
     std::mutex           depthMtx;
     ID3D12Device*        depthDev = nullptr;
@@ -874,7 +891,7 @@ static void pollGpuUtil(int64_t nowQpc) {
     alignas(16) uint8_t buf[2048] = {};
     double maxUtil = 0.0;
 
-    // 1. Global Node 0 (Primary 3D Graphics Engine) — captures GPU 3D load including any background compositor/capture load
+    // 1. Global Node 0 (Primary 3D Graphics Engine) â€” captures GPU 3D load including any background compositor/capture load
     *(uint32_t*)(buf + 0x00) = 5u;
     memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
     *(uint32_t*)(buf + g_mfg.gpuNodeIdOffset) = 0u;
@@ -1325,7 +1342,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt) {
     //   - 0x04 sets g_bIsInterpolated = 0 while leaving g_al2FgActiveCountdown UNCHANGED!
     //   - Delag's 6-frame bucket ring advances ONLY on Present() when g_bIsInterpolated == 1 (1x per base frame in stock 2X).
     // Calling 0x0C then 0x04 before G1..G4 keeps g_al2FgActiveCountdown = 4 (FG mode never expires in 5X/6X)
-    // while clearing g_bIsInterpolated = 0 so Delag skips G1..G4 and ticks ONCE per base frame on G0 —
+    // while clearing g_bIsInterpolated = 0 so Delag skips G1..G4 and ticks ONCE per base frame on G0 â€”
     // completely preventing 6-frame ring wraparound & 100ms/200ms Delag::WaitForSlotFence stalls at 400+ FPS!
     if (!pExt) return;
     alignas(16) uint8_t pkt[0xB0] = {};
@@ -1351,7 +1368,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.6", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.7-preview", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1384,19 +1401,56 @@ static void initEngine(
         } else {
             g_mfg.directBufBumpCfg = GetPrivateProfileIntA("Settings", "DirectSwapChainBuffers", 0, iniPath.c_str());
         }
-        char zbuf[16] = {};
-        if (GetEnvironmentVariableA("MLFG_DEPTH_AWARE", zbuf, sizeof(zbuf)) > 0) {
-            g_mfg.depthAwareCfg = atoi(zbuf);
-        } else {
-            g_mfg.depthAwareCfg = GetPrivateProfileIntA("Settings", "DepthAwareMfg", -1, iniPath.c_str());
+        // Auto-migrate legacy pre-1.5.7 rdna3_mlfg.ini files when users drag-and-drop the new DLL without install_game.bat!
+        if (!iniPath.empty() && GetFileAttributesA(iniPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            const int iniVer = GetPrivateProfileIntA("Settings", "ConfigVersion", 0, iniPath.c_str());
+            if (iniVer < 157) {
+                const DWORD attrs = GetFileAttributesA(iniPath.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+                    SetFileAttributesA(iniPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+                }
+                std::string bakPath = iniPath + ".bak";
+                if (GetFileAttributesA(bakPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    CopyFileA(iniPath.c_str(), bakPath.c_str(), TRUE);
+                }
+                WritePrivateProfileStringA("Settings", "ConfigVersion", "157", iniPath.c_str());
+                char tmpCheck[16] = {};
+                if (GetPrivateProfileStringA("Settings", "DepthAwareMfg", "", tmpCheck, sizeof(tmpCheck), iniPath.c_str()) == 0) {
+                    WritePrivateProfileStringA("Settings", "DepthAwareMfg", "0", iniPath.c_str());
+                }
+                if (GetPrivateProfileStringA("Settings", "FgGuardMfg", "", tmpCheck, sizeof(tmpCheck), iniPath.c_str()) == 0) {
+                    WritePrivateProfileStringA("Settings", "FgGuardMfg", "0", iniPath.c_str());
+                }
+                if (g_mfg.log) {
+                    g_mfg.log("[RDNA-MLFG] Legacy rdna3_mlfg.ini auto-migrated (ConfigVersion %d -> 157, backup: rdna3_mlfg.ini.bak)\n", iniVer);
+                }
+            }
         }
+        char zbuf[16] = {};
+        bool depthInit = initialCfg.depthAware;
+        if (GetEnvironmentVariableA("MLFG_DEPTH_AWARE", zbuf, sizeof(zbuf)) > 0) {
+            depthInit = (atoi(zbuf) != 0 || _stricmp(zbuf, "true") == 0 || _stricmp(zbuf, "on") == 0);
+        } else {
+            depthInit = (GetPrivateProfileIntA("Settings", "DepthAwareMfg", initialCfg.depthAware ? 1 : 0, iniPath.c_str()) != 0);
+        }
+        g_mfg.depthAwareLive.store(depthInit, std::memory_order_release);
+
+        char fbuf[16] = {};
+        bool fgGuardInit = initialCfg.fgGuard;
+        if (GetEnvironmentVariableA("MLFG_FG_GUARD", fbuf, sizeof(fbuf)) > 0) {
+            fgGuardInit = (atoi(fbuf) != 0 || _stricmp(fbuf, "true") == 0 || _stricmp(fbuf, "on") == 0);
+        } else {
+            fgGuardInit = (GetPrivateProfileIntA("Settings", "FgGuardMfg", initialCfg.fgGuard ? 1 : 0, iniPath.c_str()) != 0);
+        }
+        g_mfg.fgGuardLive.store(fgGuardInit, std::memory_order_release);
     }
     if (g_mfg.log) {
-        const int depthEff = (g_mfg.depthAwareCfg > 0) ? 1 : ((g_mfg.depthAwareCfg == 0) ? 0 : (g_mfg.isLarpHost ? 1 : 0));
-        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d DirectBufBump=%d IsLarp=%d LarpPostHud=%d DepthAware=%d\n",
+        const int depthEff   = g_mfg.depthAwareLive.load(std::memory_order_relaxed) ? 1 : 0;
+        const int fgGuardEff = g_mfg.fgGuardLive.load(std::memory_order_relaxed) ? 1 : 0;
+        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d DirectBufBump=%d IsLarp=%d LarpPostHud=%d DepthAware=%d FgGuard=%d\n",
             g_mfg.highPrioPresentQueue ? 1 : 0,
             g_mfg.tearFreeMailbox.load(std::memory_order_relaxed) ? 1 : 0,
-            g_mfg.directBufBumpCfg, g_mfg.isLarpHost ? 1 : 0, g_mfg.larpPostHudActive ? 1 : 0, depthEff);
+            g_mfg.directBufBumpCfg, g_mfg.isLarpHost ? 1 : 0, g_mfg.larpPostHudActive ? 1 : 0, depthEff, fgGuardEff);
     }
     g_mfg.overlay.setInputBlockEnabled(blockInputInMenu);
     {
@@ -1426,6 +1480,8 @@ static void initEngine(
     cfg.rdna2Int8    = std::clamp(cfg.rdna2Int8, 0, 3);
     if (cfg.neuralScale != 50 && cfg.neuralScale != 75) cfg.neuralScale = 0;
     cfg.overlayTheme = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
+    cfg.depthAware   = g_mfg.depthAwareLive.load(std::memory_order_relaxed);
+    cfg.fgGuard      = g_mfg.fgGuardLive.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
         g_mfg.uiCfg = cfg;
@@ -1548,7 +1604,7 @@ static void maybeTickHudlessSelfHeal(bool isResetFrame = false) {
     const uint64_t elapsed = (nowTick >= g_mfg.hudlessGuardTripTick) ? (nowTick - g_mfg.hudlessGuardTripTick) : 0ULL;
     // After 1st trip on an ambiguous startup/loading screen, allow 1 timed re-probe at 12s OR on scene reset (>=1.5s).
     // When tripped during confirmed active 3D gameplay (high presentColor illumination + real optical flow, e.g. Cyberpunk 2077),
-    // NEVER run the blind 12s timer — only re-probe on an explicit scene reset (>=10s) or rawHudless false->true transition!
+    // NEVER run the blind 12s timer â€” only re-probe on an explicit scene reset (>=10s) or rawHudless false->true transition!
     const bool allowTimed = (g_mfg.hudlessGuardTrips == 1) && !g_mfg.hudlessGuardConfirmedGameplayTrip && (elapsed >= 12000ULL);
     const bool allowReset = isResetFrame && (elapsed >= ((g_mfg.hudlessGuardTrips == 1 && !g_mfg.hudlessGuardConfirmedGameplayTrip) ? 1500ULL : 10000ULL));
     if (allowTimed || allowReset) {
@@ -1623,6 +1679,11 @@ static void onSlowPathFgDispatched() {
 
 static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& cfg, int activeMult, int archGen) {
     if (iniPath.empty()) return;
+    const DWORD attrs = GetFileAttributesA(iniPath.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+        SetFileAttributesA(iniPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    WritePrivateProfileStringA("Settings", "ConfigVersion", "157", iniPath.c_str());
     char buf[32];
     if (cfg.selectedMode == MODE_DFG) {
         WritePrivateProfileStringA("Settings", "FrameGenMode", "DFG", iniPath.c_str());
@@ -1640,6 +1701,8 @@ static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& 
     snprintf(buf, sizeof(buf), "%d", cfg.dfgTargetFps);
     WritePrivateProfileStringA("Settings", "DfgTargetFps", buf, iniPath.c_str());
     WritePrivateProfileStringA("Settings", "OverlayTheme", overlayThemeIniName(cfg.overlayTheme), iniPath.c_str());
+    WritePrivateProfileStringA("Settings", "DepthAwareMfg", cfg.depthAware ? "1" : "0", iniPath.c_str());
+    WritePrivateProfileStringA("Settings", "FgGuardMfg", cfg.fgGuard ? "1" : "0", iniPath.c_str());
     if (archGen == 2 || archGen == 28 || archGen == 29 || archGen == 30) {
         int clampedI8 = std::clamp(cfg.rdna2Int8, 0, 3);
         snprintf(buf, sizeof(buf), "%d", clampedI8);
@@ -1726,6 +1789,11 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
     g_mfg.haveRealTarget = false;
     g_mfg.vrrMode = cfg.vrrMode;
     g_mfg.atomicSelectedMode.store(cfg.selectedMode, std::memory_order_release);
+    const bool prevDepth = g_mfg.depthAwareLive.exchange(cfg.depthAware, std::memory_order_acq_rel);
+    if (prevDepth && !cfg.depthAware) {
+        g_mfg.depthValidFrames.store(0, std::memory_order_release);
+    }
+    g_mfg.fgGuardLive.store(cfg.fgGuard, std::memory_order_release);
     if (multChanged) {
         g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
         upgradePacerReset(1);
@@ -1757,8 +1825,8 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
         char modeStr[16];
         if (cfg.selectedMode == MODE_DFG) snprintf(modeStr, sizeof(modeStr), "DFG");
         else snprintf(modeStr, sizeof(modeStr), "%dX", cfg.selectedMode);
-        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d RDNA2Int8=%d NeuralScale=%d Theme=%s\n",
-            modeStr, activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps, cfg.rdna2Int8, cfg.neuralScale, overlayThemeIniName(cfg.overlayTheme));
+        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d RDNA2Int8=%d NeuralScale=%d DepthAware=%d FgGuard=%d Theme=%s\n",
+            modeStr, activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps, cfg.rdna2Int8, cfg.neuralScale, cfg.depthAware ? 1 : 0, cfg.fgGuard ? 1 : 0, overlayThemeIniName(cfg.overlayTheme));
     }
 }
 
@@ -1826,7 +1894,7 @@ static void releasePresentGpuResources() {
     drainPresentQueueGpu();
     stopDiagProbes();
     g_mfg.overlay.releaseGpu();
-    // NOTE: Do NOT release g_mfg.tele.gpuTs here during ResizeBuffers — the 256 B device-level
+    // NOTE: Do NOT release g_mfg.tele.gpuTs here during ResizeBuffers â€” the 256 B device-level
     // timestamp heap/readback is SwapChain/resolution-independent and may still be referenced by
     // an in-flight Async Compute MLFG command list! It is safely released in finishDestroyContext().
     releaseExtraTextures();
@@ -1930,9 +1998,11 @@ static void waitForActiveDispatchesZero(DWORD maxMs) {
 }
 
 static inline bool isDepthAwareWanted() {
-    if (g_mfg.depthAwareCfg > 0) return true;
-    if (g_mfg.depthAwareCfg == 0) return false;
-    return g_mfg.isLarpHost;
+    return g_mfg.depthAwareLive.load(std::memory_order_acquire);
+}
+
+static inline bool isFgGuardWanted() {
+    return g_mfg.fgGuardLive.load(std::memory_order_acquire);
 }
 
 static void onFgCreateFlags(uint32_t fgFlags) {
@@ -2013,12 +2083,10 @@ cbuffer DepthLinCB : register(b0) {
     uint  flags; // bit0=inverted, bit1=infinite
     uint  _pad;
 };
-Texture2D<float>    g_rawDepth : register(t0);
-RWTexture2D<float>  g_outLogZ  : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= capW || dtid.y >= capH) return;
-    float zRaw = saturate(g_rawDepth.Load(int3(dtid.xy, 0)));
+Texture2D<float>     g_rawDepth : register(t0);
+RWTexture2D<float2>  g_outLogZ  : register(u0);
+float toLogZ(int2 c, int2 maxC) {
+    float zRaw = saturate(g_rawDepth.Load(int3(clamp(c, int2(0, 0), maxC), 0)));
     float dInv = ((flags & 1u) != 0u) ? zRaw : (1.0f - zRaw);
     float zLin;
     if ((flags & 2u) != 0u) {
@@ -2026,7 +2094,17 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     } else {
         zLin = (zNear * zFar) / max(zNear + dInv * (zFar - zNear), 1e-6f);
     }
-    g_outLogZ[dtid.xy] = log2(clamp(zLin, 1e-3f, 60000.0f));
+    return log2(clamp(zLin, 1e-3f, 60000.0f));
+}
+[numthreads(8, 8, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= capW || dtid.y >= capH) return;
+    int2 maxC = int2((int)capW - 1, (int)capH - 1);
+    int2 p = int2(dtid.xy);
+    float zC = toLogZ(p, maxC);
+    float zN = min(zC, min(min(toLogZ(p + int2(1, 0), maxC), toLogZ(p + int2(-1, 0), maxC)),
+                           min(toLogZ(p + int2(0, 1), maxC), toLogZ(p + int2(0, -1), maxC))));
+    g_outLogZ[dtid.xy] = float2(zC, zN);
 }
 )";
 
@@ -2118,7 +2196,7 @@ static bool ensureDepthCapturePipelineLocked(ID3D12Device* dev, uint32_t w, uint
         td.Height = h;
         td.DepthOrArraySize = 1;
         td.MipLevels = 1;
-        td.Format = DXGI_FORMAT_R16_FLOAT;
+        td.Format = DXGI_FORMAT_R16G16_FLOAT;
         td.SampleDesc.Count = 1;
         td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
@@ -2199,7 +2277,7 @@ static void onPrepareDispatchDepth(const void* prepDesc) {
     dev->CreateShaderResourceView(depthRes, &sv, {sliceCpu});
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
-    uv.Format = DXGI_FORMAT_R16_FLOAT;
+    uv.Format = DXGI_FORMAT_R16G16_FLOAT;
     uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     dev->CreateUnorderedAccessView(outTex, nullptr, &uv, {sliceCpu + g_mfg.depthDescInc});
 
@@ -2846,6 +2924,22 @@ static const Pass190PsoSpec& getPass190PsoSpec(bool is8k, EngineState::Pass190Ps
         { k_mfg_pass190_clean_m4,    sizeof(k_mfg_pass190_clean_m4),    true,  "clean_m4"   },
         { k_mfg_pass190_clean_m5,    sizeof(k_mfg_pass190_clean_m5),    true,  "clean_m5"   },
         { k_mfg_pass190_clean_m6,    sizeof(k_mfg_pass190_clean_m6),    true,  "clean_m6"   },
+        { k_mfg_pass190_zm3,         sizeof(k_mfg_pass190_zm3),         true,  "zm3"        },
+        { k_mfg_pass190_zm4,         sizeof(k_mfg_pass190_zm4),         true,  "zm4"        },
+        { k_mfg_pass190_zm5,         sizeof(k_mfg_pass190_zm5),         true,  "zm5"        },
+        { k_mfg_pass190_zm6,         sizeof(k_mfg_pass190_zm6),         true,  "zm6"        },
+        { k_mfg_pass190_clean_zm3,   sizeof(k_mfg_pass190_clean_zm3),   true,  "clean_zm3"  },
+        { k_mfg_pass190_clean_zm4,   sizeof(k_mfg_pass190_clean_zm4),   true,  "clean_zm4"  },
+        { k_mfg_pass190_clean_zm5,   sizeof(k_mfg_pass190_clean_zm5),   true,  "clean_zm5"  },
+        { k_mfg_pass190_clean_zm6,   sizeof(k_mfg_pass190_clean_zm6),   true,  "clean_zm6"  },
+        { k_mfg_pass190_dm3,         sizeof(k_mfg_pass190_dm3),         true,  "dm3"        },
+        { k_mfg_pass190_dm4,         sizeof(k_mfg_pass190_dm4),         true,  "dm4"        },
+        { k_mfg_pass190_dm5,         sizeof(k_mfg_pass190_dm5),         true,  "dm5"        },
+        { k_mfg_pass190_dm6,         sizeof(k_mfg_pass190_dm6),         true,  "dm6"        },
+        { k_mfg_pass190_clean_dm3,   sizeof(k_mfg_pass190_clean_dm3),   true,  "clean_dm3"  },
+        { k_mfg_pass190_clean_dm4,   sizeof(k_mfg_pass190_clean_dm4),   true,  "clean_dm4"  },
+        { k_mfg_pass190_clean_dm5,   sizeof(k_mfg_pass190_clean_dm5),   true,  "clean_dm5"  },
+        { k_mfg_pass190_clean_dm6,   sizeof(k_mfg_pass190_clean_dm6),   true,  "clean_dm6"  },
         { k_mfg_pass190_nohud_post,  sizeof(k_mfg_pass190_nohud_post),  true,  "nohud_post" },
     };
     static const Pass190PsoSpec kSpecs8k[EngineState::PSO_COUNT] = {
@@ -2864,11 +2958,27 @@ static const Pass190PsoSpec& getPass190PsoSpec(bool is8k, EngineState::Pass190Ps
         { k_mfg_pass190_8k_m4,       sizeof(k_mfg_pass190_8k_m4),       true,  "m4"         },
         { k_mfg_pass190_8k_m5,       sizeof(k_mfg_pass190_8k_m5),       true,  "m5"         },
         { k_mfg_pass190_8k_m6,       sizeof(k_mfg_pass190_8k_m6),       true,  "m6"         },
-        { k_mfg_pass190_8k_clean_m3, sizeof(k_mfg_pass190_8k_clean_m3), true,  "clean_m3"   },
-        { k_mfg_pass190_8k_clean_m4, sizeof(k_mfg_pass190_8k_clean_m4), true,  "clean_m4"   },
-        { k_mfg_pass190_8k_clean_m5, sizeof(k_mfg_pass190_8k_clean_m5), true,  "clean_m5"   },
-        { k_mfg_pass190_8k_clean_m6, sizeof(k_mfg_pass190_8k_clean_m6), true,  "clean_m6"   },
-        { k_mfg_pass190_nohud_post,  sizeof(k_mfg_pass190_nohud_post),  true,  "nohud_post" },
+        { k_mfg_pass190_8k_clean_m3,  sizeof(k_mfg_pass190_8k_clean_m3),  true,  "clean_m3"   },
+        { k_mfg_pass190_8k_clean_m4,  sizeof(k_mfg_pass190_8k_clean_m4),  true,  "clean_m4"   },
+        { k_mfg_pass190_8k_clean_m5,  sizeof(k_mfg_pass190_8k_clean_m5),  true,  "clean_m5"   },
+        { k_mfg_pass190_8k_clean_m6,  sizeof(k_mfg_pass190_8k_clean_m6),  true,  "clean_m6"   },
+        { k_mfg_pass190_8k_zm3,       sizeof(k_mfg_pass190_8k_zm3),       true,  "zm3"        },
+        { k_mfg_pass190_8k_zm4,       sizeof(k_mfg_pass190_8k_zm4),       true,  "zm4"        },
+        { k_mfg_pass190_8k_zm5,       sizeof(k_mfg_pass190_8k_zm5),       true,  "zm5"        },
+        { k_mfg_pass190_8k_zm6,       sizeof(k_mfg_pass190_8k_zm6),       true,  "zm6"        },
+        { k_mfg_pass190_8k_clean_zm3, sizeof(k_mfg_pass190_8k_clean_zm3), true,  "clean_zm3"  },
+        { k_mfg_pass190_8k_clean_zm4, sizeof(k_mfg_pass190_8k_clean_zm4), true,  "clean_zm4"  },
+        { k_mfg_pass190_8k_clean_zm5, sizeof(k_mfg_pass190_8k_clean_zm5), true,  "clean_zm5"  },
+        { k_mfg_pass190_8k_clean_zm6, sizeof(k_mfg_pass190_8k_clean_zm6), true,  "clean_zm6"  },
+        { k_mfg_pass190_8k_dm3,       sizeof(k_mfg_pass190_8k_dm3),       true,  "dm3"        },
+        { k_mfg_pass190_8k_dm4,       sizeof(k_mfg_pass190_8k_dm4),       true,  "dm4"        },
+        { k_mfg_pass190_8k_dm5,       sizeof(k_mfg_pass190_8k_dm5),       true,  "dm5"        },
+        { k_mfg_pass190_8k_dm6,       sizeof(k_mfg_pass190_8k_dm6),       true,  "dm6"        },
+        { k_mfg_pass190_8k_clean_dm3, sizeof(k_mfg_pass190_8k_clean_dm3), true,  "clean_dm3"  },
+        { k_mfg_pass190_8k_clean_dm4, sizeof(k_mfg_pass190_8k_clean_dm4), true,  "clean_dm4"  },
+        { k_mfg_pass190_8k_clean_dm5, sizeof(k_mfg_pass190_8k_clean_dm5), true,  "clean_dm5"  },
+        { k_mfg_pass190_8k_clean_dm6, sizeof(k_mfg_pass190_8k_clean_dm6), true,  "clean_dm6"  },
+        { k_mfg_pass190_nohud_post,   sizeof(k_mfg_pass190_nohud_post),   true,  "nohud_post" },
     };
     return is8k ? kSpecs8k[id] : kSpecs4k[id];
 }
@@ -2978,13 +3088,13 @@ static ID3D12PipelineState* getOrCreatePso(
     if (!cp || !ps || id >= EngineState::PSO_COUNT) return nullptr;
     // Lock-free fast path (steady state: zero mutex overhead)
     if (auto* cached = ps->psos[id].load(std::memory_order_acquire)) return cached;
-    const uint32_t bit = 1u << static_cast<uint32_t>(id);
-    if ((ps->failedMask.load(std::memory_order_acquire) & bit) != 0u) return nullptr;
+    const uint64_t bit = 1ULL << static_cast<uint32_t>(id);
+    if ((ps->failedMask.load(std::memory_order_acquire) & bit) != 0ULL) return nullptr;
     if (!cp->fgDevice || !cp->origCreateComputePSO || !cp->psoCreateMtx || !ps->hasDesc) return nullptr;
 
     std::lock_guard<std::mutex> lk(*cp->psoCreateMtx);
     if (auto* cached = ps->psos[id].load(std::memory_order_relaxed)) return cached;
-    if ((ps->failedMask.load(std::memory_order_relaxed) & bit) != 0u) return nullptr;
+    if ((ps->failedMask.load(std::memory_order_relaxed) & bit) != 0ULL) return nullptr;
 
     const auto& spec = getPass190PsoSpec(ps->is8k, id);
     if (!spec.bc || spec.len == 0) {
@@ -3216,16 +3326,26 @@ static const char kHudFixHlsl[] =
     "void main(uint3 id : SV_DispatchThreadID) {\n"
     "  if (id.x >= W || id.y >= H) return;\n"
     "  int2 p = int2(id.xy);\n"
-    "  float m = 0.0f;\n"
-    "  [unroll] for (int y = -1; y <= 1; y++) {\n"
-    "    [unroll] for (int x = -1; x <= 1; x++) { m = max(m, DiffAt(p + int2(x, y))); }\n"
-    "  }\n"
-    "  if (m > Thr) {\n"
+    "  float dC = DiffAt(p);\n"
+    "  uint nHit = 0u;\n"
+    "  if (DiffAt(p + int2( 1,  0)) > Thr) nHit++;\n"
+    "  if (DiffAt(p + int2(-1,  0)) > Thr) nHit++;\n"
+    "  if (DiffAt(p + int2( 0,  1)) > Thr) nHit++;\n"
+    "  if (DiffAt(p + int2( 0, -1)) > Thr) nHit++;\n"
+    "  if (dC > Thr || nHit >= 3u) {\n"
     "    float4 c = HudSrc[p];\n"
-    "    Dst0[id.xy] = c;\n"
-    "    if (Cnt > 1u) Dst1[id.xy] = c;\n"
-    "    if (Cnt > 2u) Dst2[id.xy] = c;\n"
-    "    if (Cnt > 3u) Dst3[id.xy] = c;\n"
+    "    if (dC >= 0.06f || nHit >= 3u) {\n"
+    "      Dst0[id.xy] = c;\n"
+    "      if (Cnt > 1u) Dst1[id.xy] = c;\n"
+    "      if (Cnt > 2u) Dst2[id.xy] = c;\n"
+    "      if (Cnt > 3u) Dst3[id.xy] = c;\n"
+    "    } else {\n"
+    "      float3 delta = c.rgb - RawSrc[p].rgb;\n"
+    "      Dst0[id.xy] = float4(saturate(Dst0[id.xy].rgb + delta), 1.0f);\n"
+    "      if (Cnt > 1u) Dst1[id.xy] = float4(saturate(Dst1[id.xy].rgb + delta), 1.0f);\n"
+    "      if (Cnt > 2u) Dst2[id.xy] = float4(saturate(Dst2[id.xy].rgb + delta), 1.0f);\n"
+    "      if (Cnt > 3u) Dst3[id.xy] = float4(saturate(Dst3[id.xy].rgb + delta), 1.0f);\n"
+    "    }\n"
     "  }\n"
     "}\n";
 
@@ -3471,6 +3591,7 @@ static void submitHudFix(ID3D12Resource* bb0, int slot, int cnt) {
             cnt, g_mfg.extraW, g_mfg.extraH, (int)g_mfg.extraFmt, thr);
     }
 }
+
 
 static HANDLE getThreadHiResTimer() {
     using PfnCreateWaitableTimerExW = HANDLE (WINAPI*)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
@@ -4289,12 +4410,30 @@ static bool tryFusedMultiDispatch(
     if (!ensureMultiResources(cp, noHudlessNow)) return false;
     if (noHudlessNow && !cp->ghostMaskBuf) return false;
 
-    const EngineState::Pass190PsoId multiId = (mult == 3) ? EngineState::PSO_MULTI3
-                                            : (mult == 4) ? EngineState::PSO_MULTI4
-                                            : (mult == 5) ? EngineState::PSO_MULTI5 : EngineState::PSO_MULTI6;
-    const EngineState::Pass190PsoId cleanId = (mult == 3) ? EngineState::PSO_MULTI_CLEAN3
-                                            : (mult == 4) ? EngineState::PSO_MULTI_CLEAN4
-                                            : (mult == 5) ? EngineState::PSO_MULTI_CLEAN5 : EngineState::PSO_MULTI_CLEAN6;
+    const bool wantDepth   = isDepthAwareWanted();
+    const bool wantFgGuard = isFgGuardWanted();
+    const EngineState::Pass190PsoId multiId = wantFgGuard
+        ? ((mult == 3) ? EngineState::PSO_MULTI_D3
+         : (mult == 4) ? EngineState::PSO_MULTI_D4
+         : (mult == 5) ? EngineState::PSO_MULTI_D5 : EngineState::PSO_MULTI_D6)
+        : (wantDepth
+            ? ((mult == 3) ? EngineState::PSO_MULTI_Z3
+             : (mult == 4) ? EngineState::PSO_MULTI_Z4
+             : (mult == 5) ? EngineState::PSO_MULTI_Z5 : EngineState::PSO_MULTI_Z6)
+            : ((mult == 3) ? EngineState::PSO_MULTI3
+             : (mult == 4) ? EngineState::PSO_MULTI4
+             : (mult == 5) ? EngineState::PSO_MULTI5 : EngineState::PSO_MULTI6));
+    const EngineState::Pass190PsoId cleanId = wantFgGuard
+        ? ((mult == 3) ? EngineState::PSO_MULTI_CLEAN_D3
+         : (mult == 4) ? EngineState::PSO_MULTI_CLEAN_D4
+         : (mult == 5) ? EngineState::PSO_MULTI_CLEAN_D5 : EngineState::PSO_MULTI_CLEAN_D6)
+        : (wantDepth
+            ? ((mult == 3) ? EngineState::PSO_MULTI_CLEAN_Z3
+             : (mult == 4) ? EngineState::PSO_MULTI_CLEAN_Z4
+             : (mult == 5) ? EngineState::PSO_MULTI_CLEAN_Z5 : EngineState::PSO_MULTI_CLEAN_Z6)
+            : ((mult == 3) ? EngineState::PSO_MULTI_CLEAN3
+             : (mult == 4) ? EngineState::PSO_MULTI_CLEAN4
+             : (mult == 5) ? EngineState::PSO_MULTI_CLEAN5 : EngineState::PSO_MULTI_CLEAN6));
     ID3D12PipelineState* activeMultiPso = nullptr;
     bool useCleanPso = false;
     if (!noHudlessNow) {
@@ -4329,7 +4468,7 @@ static bool tryFusedMultiDispatch(
             g_mfg.depthRing[s0] && g_mfg.depthRing[s1])
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC dsv = {};
-            dsv.Format = DXGI_FORMAT_R16_FLOAT;
+            dsv.Format = DXGI_FORMAT_R16G16_FLOAT;
             dsv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             dsv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             dsv.Texture2D.MipLevels = 1;
@@ -6528,7 +6667,7 @@ static HRESULT handleRealPresent(
         }
     }
 
-    // Draw overlay if open (Home menu / F8 badge / toast) — non-blocking!
+    // Draw overlay if open (Home menu / F8 badge / toast) â€” non-blocking!
     if ((needOverlay || g_mfg.pacingDiagEnabled) && g_mfg.presentQueue && sc4) {
         if (g_mfg.pacingDiagEnabled) diagMaybeFlushPixDiff();
         UINT idx = sc4->GetCurrentBackBufferIndex();

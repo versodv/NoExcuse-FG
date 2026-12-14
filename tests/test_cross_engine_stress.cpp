@@ -1493,22 +1493,17 @@ static int case_depth_aware_disocclusion_4x() {
         g_api.destroy(&g_fgCtx, nullptr); sc4->Release(); env.cleanup(); return 25;
     }
 
-    const uint32_t fgX0 = 540, fgX1 = 740, fgY0 = 200, fgY1 = 520;
-    const float bgVelX = 48.0f; // background scrolls +48 px/frame to the right -> disoccludes right of fgX1!
+    // Fast camera-pan parallax: near FG box (z=4.5m, vx=+96 px/frame) over moving BG (z=20m, vx=+58 px/frame).
+    // At 4x G0 (t=0.25), the trailing disocclusion strip left of fgX0 has u0 hitting FG(t=0) while u1 hits BG(t=1);
+    // velocity-only v1.5.6 (OFF+OFF) bleeds 100% solid red FG ghost here, whereas Depth-Aware eliminates it!
+    const float fgVelX = 96.0f;
+    const float bgVelX = 58.0f;
+    const uint32_t fgW = 200, fgY0 = 200, fgY1 = 520;
     std::vector<float> depthCpu((size_t)W * H);
     std::vector<uint16_t> mvCpu((size_t)W * H * 2);
-    const uint16_t mvBgX = f32ToF16(-bgVelX); // FFX MV points prev - cur = -48 px
+    const uint16_t mvFgX = f32ToF16(-fgVelX); // FFX MV points prev - cur
+    const uint16_t mvBgX = f32ToF16(-bgVelX);
     const uint16_t mvZero = f32ToF16(0.0f);
-    for (uint32_t y = 0; y < H; ++y) {
-        for (uint32_t x = 0; x < W; ++x) {
-            const bool isFg = (x >= fgX0 && x < fgX1 && y >= fgY0 && y < fgY1);
-            depthCpu[(size_t)y * W + x] = isFg ? 0.040f : 0.005f; // inverted Z: 0.04=near(2.5m), 0.005=far(20m)
-            mvCpu[((size_t)y * W + x) * 2 + 0] = isFg ? mvZero : mvBgX;
-            mvCpu[((size_t)y * W + x) * 2 + 1] = mvZero;
-        }
-    }
-    env.uploadBytes(d,  W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthCpu.data());
-    env.uploadBytes(mv, W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvCpu.data());
 
     FfxConfigureFG cfg = {};
     cfg.header.type = 0x00020002ULL;
@@ -1520,17 +1515,22 @@ static int case_depth_aware_disocclusion_4x() {
 
     std::vector<uint8_t> rgba((size_t)W * H * 4);
     bool failed = false;
-    for (int f = 1; f <= 8; ++f) {
-        const int shift = f * (int)bgVelX;
+    for (int f = 1; f <= 7; ++f) {
+        const double fgX0 = 160.0 + double(f - 1) * (double)fgVelX;
+        const double fgX1 = fgX0 + (double)fgW;
         for (uint32_t y = 0; y < H; ++y) {
             for (uint32_t x = 0; x < W; ++x) {
-                const bool isFg = (x >= fgX0 && x < fgX1 && y >= fgY0 && y < fgY1);
+                const bool isFg = ((double)x >= fgX0 && (double)x < fgX1 && y >= fgY0 && y < fgY1);
+                depthCpu[(size_t)y * W + x] = isFg ? (0.1f / 4.5f) : (0.1f / 20.0f);
+                mvCpu[((size_t)y * W + x) * 2 + 0] = isFg ? mvFgX : mvBgX;
+                mvCpu[((size_t)y * W + x) * 2 + 1] = mvZero;
                 size_t idx = ((size_t)y * W + x) * 4;
                 if (isFg) {
                     rgba[idx + 0] = 235; rgba[idx + 1] = 20; rgba[idx + 2] = 20; rgba[idx + 3] = 255;
                 } else {
-                    int sx = ((int)x - shift) & 63;
-                    bool stripe = (sx < 32);
+                    int sx = ((int)floor((double)x - double(f) * (double)bgVelX) / 24) & 1;
+                    int sy = (int)(y / 24) & 1;
+                    bool stripe = (sx ^ sy) != 0;
                     rgba[idx + 0] = 20;
                     rgba[idx + 1] = stripe ? 180 : 60;
                     rgba[idx + 2] = stripe ? 220 : 140;
@@ -1538,6 +1538,8 @@ static int case_depth_aware_disocclusion_4x() {
                 }
             }
         }
+        env.uploadBytes(d,  W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthCpu.data());
+        env.uploadBytes(mv, W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvCpu.data());
         env.uploadRgba8(realTex, W, H, D3D12_RESOURCE_STATE_COMMON, rgba);
         cfg.frameID = (uint64_t)f;
         g_api.config(&g_fgCtx, &cfg.header);
@@ -1578,14 +1580,16 @@ static int case_depth_aware_disocclusion_4x() {
     }
 
     auto g0 = env.readbackTex(genTex, D3D12_RESOURCE_STATE_COMMON, 4);
-    // Check foreground interior (x=640, y=360) stays solid red (ZERO head-erasure!)
-    size_t fgIdx = ((size_t)360 * W + 640) * 4;
+    // At frame 7 G0 (t=0.25 -> tf=6.25), fgX0 = 160 + 5.25 * 96 = 664, fgX1 = 864.
+    const uint32_t gtFgX0 = 664;
+    // Check foreground interior (x=764, y=360) stays solid red (ZERO head-erasure!)
+    size_t fgIdx = ((size_t)360 * W + (gtFgX0 + 100)) * 4;
     int fgR = g0[fgIdx + 0], fgG = g0[fgIdx + 1], fgB = g0[fgIdx + 2];
     bool fgSolid = (fgR > 190 && fgG < 70 && fgB < 70);
-    // Measure red ghost bleed in the disoccluded band right of fgX1 (x=752..784, y=300..420)
+    // Measure red ghost bleed in the trailing disoccluded band left of gtFgX0 (x=654..662, y=240..480)
     int bleedPx = 0, totalBand = 0, maxBandR = 0;
-    for (uint32_t y = 300; y < 420; y += 4) {
-        for (uint32_t x = fgX1 + 12; x < fgX1 + 44; ++x) {
+    for (uint32_t y = 240; y < 480; y += 4) {
+        for (uint32_t x = gtFgX0 - 10; x < gtFgX0 - 2; ++x) {
             size_t idx = ((size_t)y * W + x) * 4;
             int r = g0[idx + 0], b = g0[idx + 2];
             if (r > maxBandR) maxBandR = r;

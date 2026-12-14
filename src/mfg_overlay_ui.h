@@ -17,13 +17,14 @@
 
 namespace mfg {
 
-// Modern layout themes (0 = saved CLASSIC pixel-shader HUD; 1..4 = TrueType modern UI layouts)
+// Modern layout themes (0 = saved CLASSIC pixel-shader HUD; 1..5 = TrueType modern UI layouts)
 static constexpr int THEME_CLASSIC  = 0;
 static constexpr int THEME_FLUENT   = 1;
 static constexpr int THEME_TACTICAL = 2;
 static constexpr int THEME_MINIMAL  = 3;
 static constexpr int THEME_COMPACT  = 4;
-static constexpr int OVERLAY_THEME_COUNT = 5;
+static constexpr int THEME_VICE     = 5;
+static constexpr int OVERLAY_THEME_COUNT = 6;
 
 static inline const char* overlayThemeIniName(int id) {
     switch (id) {
@@ -32,6 +33,7 @@ static inline const char* overlayThemeIniName(int id) {
         case THEME_TACTICAL: return "tactical";
         case THEME_MINIMAL:  return "minimal";
         case THEME_COMPACT:  return "compact";
+        case THEME_VICE:     return "vice";
         default:             return "fluent";
     }
 }
@@ -43,6 +45,7 @@ static inline const char* overlayThemeTitle(int id) {
         case THEME_TACTICAL: return "Tactical HUD";
         case THEME_MINIMAL:  return "Minimal OLED";
         case THEME_COMPACT:  return "Compact Pro";
+        case THEME_VICE:     return "Vice Sunset";
         default:             return "Fluent Glass";
     }
 }
@@ -54,6 +57,7 @@ static inline const char* overlayThemeDisplay9(int id) {
         case THEME_TACTICAL: return " TACTICAL";
         case THEME_MINIMAL:  return " MINIMAL ";
         case THEME_COMPACT:  return " COMPACT ";
+        case THEME_VICE:     return "  VICE   ";
         default:             return " FLUENT  ";
     }
 }
@@ -65,6 +69,7 @@ static inline const char* overlayThemeTag(int id) {
         case THEME_TACTICAL: return "HUD";
         case THEME_MINIMAL:  return "OLED";
         case THEME_COMPACT:  return "DECK";
+        case THEME_VICE:     return "VI";
         default:             return "GLASS";
     }
 }
@@ -86,6 +91,7 @@ static inline int parseOverlayTheme(const char* raw, int defVal = THEME_FLUENT) 
     if (strcmp(buf, "2") == 0 || strcmp(buf, "tactical") == 0 || strcmp(buf, "esports") == 0 || strcmp(buf, "hud") == 0 || strcmp(buf, "crimson") == 0) return THEME_TACTICAL;
     if (strcmp(buf, "3") == 0 || strcmp(buf, "minimal") == 0 || strcmp(buf, "oled") == 0 || strcmp(buf, "amoled") == 0 || strcmp(buf, "clean") == 0) return THEME_MINIMAL;
     if (strcmp(buf, "4") == 0 || strcmp(buf, "compact") == 0 || strcmp(buf, "deck") == 0 || strcmp(buf, "pro") == 0 || strcmp(buf, "hero") == 0) return THEME_COMPACT;
+    if (strcmp(buf, "5") == 0 || strcmp(buf, "vice") == 0 || strcmp(buf, "gta6") == 0 || strcmp(buf, "gta") == 0 || strcmp(buf, "leonida") == 0 || strcmp(buf, "sunset") == 0 || strcmp(buf, "neon") == 0) return THEME_VICE;
     return defVal;
 }
 
@@ -99,6 +105,8 @@ struct UiHitMap {
     UiRect vrrRow;
     UiRect dfgRow;
     UiRect modePill[3];  // 0=100%, 1=75%, 2=50%
+    UiRect depthRow;     // Depth-Aware Z-Occ toggle (cheap)
+    UiRect fgGuardRow;   // FG Guard / Head Protection toggle
     UiRect themePrev;
     UiRect themeNext;
     UiRect logBtn;
@@ -135,6 +143,8 @@ struct ModernRenderParams {
     int   vrrOutInt = 139;
     bool  dfgAuto = true;
     int   dfgTargetFps = 180;
+    bool  depthAware = false;   // false=v1.5.6 default, true=Z-buffer depth occlusion (cheap)
+    bool  fgGuard = false;      // false=v1.5.6 default, true=bidirectional head/whip protection
     bool  isTyping = false;
     int   typingVal = 0;
     int   liveScaleOpt = 0;     // 0=100%, 1=75%, 2=50%, 3=INI
@@ -298,7 +308,7 @@ private:
 class ModernOverlayCanvas {
 public:
     static constexpr int MAX_W = 512;
-    static constexpr int MAX_H = 368;
+    static constexpr int MAX_H = 432;
 
     void ensureFonts() {
         if (m_fontsInit) return;
@@ -395,12 +405,15 @@ public:
         const bool isTact = (p.themeId == THEME_TACTICAL);
         const bool isMin  = (p.themeId == THEME_MINIMAL);
         const bool isCmp  = (p.themeId == THEME_COMPACT);
+        const bool isVice = (p.themeId == THEME_VICE);
+        const bool isHeroTop = (isCmp || isVice);
 
-        const int pw = isCmp ? 496 : 512;
-        int ph = 364;
-        if (isMin)      ph = p.canLiveScale ? 336 : 306;
-        else if (isCmp) ph = p.canLiveScale ? 334 : 304;
-        else            ph = p.canLiveScale ? 364 : 334;
+        const int pw = isCmp ? 496 : (isVice ? 506 : 512);
+        int ph = 428;
+        if (isMin)       ph = p.canLiveScale ? 400 : 370;
+        else if (isCmp)  ph = p.canLiveScale ? 398 : 368;
+        else if (isVice) ph = p.canLiveScale ? 410 : 380;
+        else             ph = p.canLiveScale ? 428 : 398;
         outW = (UINT)pw;
         outH = (UINT)ph;
 
@@ -416,7 +429,26 @@ public:
         float bgAlpha = 0.91f;
         float cardRad = 13.0f;
 
-        if (isTact) {
+        const UiColor vicePink = UiColor::rgb(255, 68, 166);
+        const UiColor viceCyan = UiColor::rgb(42, 226, 255);
+        const UiColor viceGold = UiColor::rgb(255, 174, 72);
+
+        if (isVice) {
+            bgTop    = UiColor::rgb(20, 10, 32);
+            bgBot    = UiColor::rgb(36, 13, 42);
+            hdrTop   = UiColor::rgb(56, 17, 60);
+            hdrBot   = UiColor::rgb(27, 11, 39);
+            cardBg   = UiColor::rgb(31, 15, 46);
+            cardRim  = UiColor::rgb(116, 52, 122);
+            trackBg  = UiColor::rgb(15, 7, 25);
+            pillBg   = UiColor::rgb(44, 20, 62);
+            pillRim  = UiColor::rgb(142, 62, 144);
+            txtMain  = UiColor::rgb(255, 248, 254);
+            txtMuted = UiColor::rgb(214, 176, 220);
+            txtDim   = UiColor::rgb(160, 118, 172);
+            bgAlpha  = 0.92f;
+            cardRad  = 14.0f;
+        } else if (isTact) {
             bgTop    = UiColor::rgb(12, 15, 20);
             bgBot    = UiColor::rgb(17, 21, 29);
             hdrTop   = UiColor::rgb(20, 26, 36);
@@ -485,7 +517,9 @@ public:
         const int lblX = (int)x0 + 18;
         const int ctrlX = (int)x0 + 82;
         const int ctrlRight = (int)x1 - 14;
-        const int themeRowIdx = p.canLiveScale ? 4 : 3;
+        const int depthRowIdx   = p.canLiveScale ? 4 : 3;
+        const int fgGuardRowIdx = p.canLiveScale ? 5 : 4;
+        const int themeRowIdx   = p.canLiveScale ? 6 : 5;
 
         // Fast path: if only live telemetry stats (and/or the 1Hz REC timer pill) changed AND we have a cached
         // static backdrop, restore ONLY the dirty rows from `m_staticPremul` and redraw ONLY the live numbers (~0.08 ms CPU!).
@@ -501,6 +535,28 @@ public:
                 fillChamferedRect(x0, y0, x1, y0 + 38.0f, 10.0f, hdrTop, hdrBot, 0.94f, true, false);
                 fillRoundedRect(x0 + 14.0f, y0 + 1.0f, x1 - 14.0f, y0 + 3.5f, 1.2f, acc, acc, 0.96f);
                 strokeChamferedRect(x0, y0, x1, y1, 10.0f, 1.25f, UiColor::lerp(cardRim, acc, 0.55f), cardRim, 0.90f);
+            } else if (isVice) {
+                drawDropShadow(x0, y0, x1, y1, cardRad, 5.0f, 0.52f);
+                fillRoundedRect(x0, y0, x1, y1, cardRad, bgTop, bgBot, bgAlpha);
+                fillRoundedRectClippedTop(x0, y0, x1, y0 + 38.0f, cardRad, hdrTop, hdrBot, 0.95f);
+                drawAmbientGlow(x0 + 95.0f, y0 + 18.0f, 145.0f, 34.0f, vicePink, 0.24f);
+                drawAmbientGlow(x1 - 90.0f, y0 + 18.0f, 130.0f, 30.0f, viceCyan, 0.18f);
+                drawAmbientGlow(x1 - 74.0f, y1 - 82.0f, 130.0f, 66.0f, vicePink, 0.14f);
+                drawAmbientGlow(x1 - 52.0f, y1 - 36.0f, 110.0f, 44.0f, viceCyan, 0.11f);
+                // Subtle translucent Vice City palm-bay horizon accent in lower-right open area (never obscures text!)
+                drawDivider(x1 - 126.0f, x1 - 18.0f, y1 - 66.0f, vicePink, 0.24f);
+                drawDivider(x1 - 102.0f, x1 - 18.0f, y1 - 61.0f, viceCyan, 0.18f);
+                // Iconic Vice Sunset 3-stop neon horizon bar across the top rim (gold -> hot pink -> cyan)
+                const float bx0 = x0 + 16.0f, bx1 = x1 - 16.0f, by0 = y0 + 1.2f, by1 = y0 + 3.6f;
+                const int steps = 24;
+                const float sw = (bx1 - bx0) / (float)steps;
+                for (int si = 0; si < steps; ++si) {
+                    float f0 = ((float)si + 0.5f) / (float)steps;
+                    UiColor sc = (f0 < 0.5f) ? UiColor::lerp(viceGold, vicePink, f0 * 2.0f)
+                                             : UiColor::lerp(vicePink, viceCyan, (f0 - 0.5f) * 2.0f);
+                    fillRoundedRect(bx0 + si * sw, by0, bx0 + (si + 1) * sw + 0.6f, by1, 0.8f, sc, sc, 0.98f);
+                }
+                strokeRoundedRect(x0, y0, x1, y1, cardRad, 1.45f, UiColor::lerp(vicePink, viceGold, 0.22f), UiColor::lerp(viceCyan, vicePink, 0.28f), 0.92f);
             } else {
                 drawDropShadow(x0, y0, x1, y1, cardRad, 4.0f, isMin ? 0.50f : 0.44f);
                 fillRoundedRect(x0, y0, x1, y1, cardRad, bgTop, bgBot, bgAlpha);
@@ -517,13 +573,19 @@ public:
 
             // 2. Header row: Bold "NoExcuse" + optional live REC pill (drawn dynamically after static snapshot!) + right arch badge
             const int titleX = isMin ? (int)x0 + 22 : (int)x0 + 16;
-            drawText(fTitle, titleX, (int)y0 + 9, "NoExcuse", isMin ? txtMain : UiColor::lerp(txtMain, acc, 0.45f), 1.0f);
+            if (isVice) {
+                drawText(fTitle, titleX + 1, (int)y0 + 10, "NoExcuse", vicePink, 0.42f);
+                drawText(fTitle, titleX,     (int)y0 + 9,  "NoExcuse", UiColor::rgb(255, 246, 252), 1.0f);
+            } else {
+                UiColor titleCol = isMin ? txtMain : UiColor::lerp(txtMain, acc, 0.45f);
+                drawText(fTitle, titleX, (int)y0 + 9, "NoExcuse", titleCol, 1.0f);
+            }
             const int afterTitleX = titleX + fTitle.measureWidth("NoExcuse") + 8;
             m_recX = afterTitleX;
             m_recY0 = std::max(0, (int)y0 + 10);
             m_recY1 = std::min(ph, (int)y0 + 29);
             m_lastRecSec = -1;
-            if (!p.benchRec && !isCmp) {
+            if (!p.benchRec && !isHeroTop) {
                 drawText(fMicro, afterTitleX, (int)y0 + 15, "MFG", txtDim, 0.95f);
             }
 
@@ -534,24 +596,41 @@ public:
                 const int by0 = (int)y0 + 8;
                 const int by1 = by0 + 22;
                 hitMap.hdrBadge = {bx0, by0, bx1, by1};
-                UiColor dotCol = p.canLiveScale ? scaleAccent(p.liveScaleOpt) : acc;
+                UiColor dotCol = isVice ? viceCyan : (p.canLiveScale ? scaleAccent(p.liveScaleOpt) : acc);
                 fillRoundedRect((float)bx0, (float)by0, (float)bx1, (float)by1, 11.0f, pillBg.mul(1.08f), pillBg.mul(0.88f), 0.95f);
-                strokeRoundedRect((float)bx0, (float)by0, (float)bx1, (float)by1, 11.0f, 1.1f, UiColor::lerp(pillRim, dotCol, 0.55f), pillRim, 0.90f);
+                strokeRoundedRect((float)bx0, (float)by0, (float)bx1, (float)by1, 11.0f, 1.1f, UiColor::lerp(pillRim, dotCol, 0.65f), isVice ? UiColor::lerp(pillRim, vicePink, 0.45f) : pillRim, 0.92f);
                 fillCircle((float)(bx0 + 10), (float)(by0 + 11), 3.2f, dotCol, 1.0f);
                 drawText(fSmall, bx0 + 18, by0 + 4, p.archBadge, txtMain, 0.96f);
             }
 
-            drawDivider(x0 + 12.0f, x1 - 12.0f, y0 + 39.0f, isMin ? cardRim : UiColor::lerp(cardRim, acc, 0.25f), isMin ? 0.55f : 0.65f);
+            if (isVice) {
+                // Smooth sunset horizon divider (gold -> hot pink -> electric cyan)
+                const float dx0 = x0 + 12.0f, dx1 = x1 - 12.0f;
+                const int dSteps = 20;
+                const float dsw = (dx1 - dx0) / (float)dSteps;
+                for (int si = 0; si < dSteps; ++si) {
+                    float f0 = ((float)si + 0.5f) / (float)dSteps;
+                    UiColor sc = (f0 < 0.5f) ? UiColor::lerp(viceGold, vicePink, f0 * 2.0f)
+                                             : UiColor::lerp(vicePink, viceCyan, (f0 - 0.5f) * 2.0f);
+                    drawDivider(dx0 + si * dsw, dx0 + (si + 1) * dsw + 0.5f, y0 + 39.0f, sc, 0.52f);
+                }
+            } else {
+                drawDivider(x0 + 12.0f, x1 - 12.0f, y0 + 39.0f, isMin ? cardRim : UiColor::lerp(cardRim, acc, 0.25f), isMin ? 0.55f : 0.65f);
+            }
 
             int curY = (int)y0 + 44;
 
-            // 3. COMPACT PRO static Hero container (dynamic text drawn below!)
-            if (isCmp) {
-                const int hx0 = (int)x0 + 12, hx1 = (int)x1 - 12, hy0 = curY, hy1 = curY + 52;
-                fillRoundedRect((float)hx0, (float)hy0, (float)hx1, (float)hy1, 10.0f,
-                    UiColor::lerp(cardBg, accF, 0.16f), cardBg, 0.96f);
-                strokeRoundedRect((float)hx0, (float)hy0, (float)hx1, (float)hy1, 10.0f, 1.1f,
-                    UiColor::lerp(cardRim, acc, 0.45f), cardRim, 0.85f);
+            // 3. COMPACT PRO & VICE SUNSET static Hero FPS container (big FPS readout at top!)
+            if (isHeroTop) {
+                const int hx0 = (int)x0 + 12, hx1 = (int)x1 - 12, hy0 = curY, hy1 = curY + (isVice ? 64 : 52);
+                if (isVice) {
+                    drawViceHeroBanner(hx0, hy0, hx1, hy1, 11.0f, viceGold, vicePink, viceCyan);
+                } else {
+                    fillRoundedRect((float)hx0, (float)hy0, (float)hx1, (float)hy1, 10.0f,
+                        UiColor::lerp(cardBg, accF, 0.16f), cardBg, 0.96f);
+                    strokeRoundedRect((float)hx0, (float)hy0, (float)hx1, (float)hy1, 10.0f, 1.1f,
+                        UiColor::lerp(cardRim, acc, 0.45f), cardRim, 0.85f);
+                }
                 m_teleY0 = hy0;
                 m_teleY1 = hy1;
                 curY = hy1 + 8;
@@ -559,11 +638,19 @@ public:
 
             auto drawRowFocus = [&](int rowIdx, int ry) {
                 if (p.selectedRow != rowIdx) return;
-                UiColor hlL = UiColor::lerp(cardBg, acc, isMin ? 0.10f : 0.16f);
-                UiColor hlR = UiColor::lerp(bgBot, acc, 0.03f);
-                fillRoundedRect(x0 + 8.0f, (float)ry, x1 - 8.0f, (float)(ry + rowH), 7.0f, hlL, hlR, 0.92f);
-                strokeRoundedRect(x0 + 8.0f, (float)ry, x1 - 8.0f, (float)(ry + rowH), 7.0f, 1.0f, UiColor::lerp(cardRim, acc, 0.45f), cardRim, 0.55f);
-                fillRoundedRect(x0 + 10.5f, (float)(ry + 5), x0 + 13.5f, (float)(ry + rowH - 5), 1.5f, acc, acc, 1.0f);
+                if (isVice) {
+                    UiColor hlL = UiColor::rgb(68, 22, 76);
+                    UiColor hlR = UiColor::rgb(34, 13, 48);
+                    fillRoundedRect(x0 + 8.0f, (float)ry, x1 - 8.0f, (float)(ry + rowH), 7.0f, hlL, hlR, 0.92f);
+                    strokeRoundedRect(x0 + 8.0f, (float)ry, x1 - 8.0f, (float)(ry + rowH), 7.0f, 1.0f, UiColor::lerp(cardRim, vicePink, 0.55f), UiColor::lerp(cardRim, viceCyan, 0.35f), 0.65f);
+                    fillRoundedRect(x0 + 10.5f, (float)(ry + 5), x0 + 13.5f, (float)(ry + rowH - 5), 1.5f, viceGold, vicePink, 1.0f);
+                } else {
+                    UiColor hlL = UiColor::lerp(cardBg, acc, isMin ? 0.10f : 0.16f);
+                    UiColor hlR = UiColor::lerp(bgBot, acc, 0.03f);
+                    fillRoundedRect(x0 + 8.0f, (float)ry, x1 - 8.0f, (float)(ry + rowH), 7.0f, hlL, hlR, 0.92f);
+                    strokeRoundedRect(x0 + 8.0f, (float)ry, x1 - 8.0f, (float)(ry + rowH), 7.0f, 1.0f, UiColor::lerp(cardRim, acc, 0.45f), cardRim, 0.55f);
+                    fillRoundedRect(x0 + 10.5f, (float)(ry + 5), x0 + 13.5f, (float)(ry + rowH - 5), 1.5f, acc, acc, 1.0f);
+                }
             };
 
             // 4. Row 0: MFG Segmented Control
@@ -606,7 +693,8 @@ public:
                 drawText(fSmall, lblX, ry + 7, "VRR Cap", (p.selectedRow == 1) ? txtMain : txtMuted, 1.0f);
 
                 const bool vrrOn = (p.vrrMode != 2);
-                drawToggleSwitch(ctrlX + 2, ry + 7, vrrOn, (p.vrrMode == 1) ? acc : UiColor::rgb(100, 180, 255), trackBg, pillRim);
+                UiColor vrrCol = isVice ? ((p.vrrMode == 1) ? vicePink : viceCyan) : ((p.vrrMode == 1) ? acc : UiColor::rgb(100, 180, 255));
+                drawToggleSwitch(ctrlX + 2, ry + 7, vrrOn, vrrCol, trackBg, pillRim);
 
                 char vTxt[64];
                 if (p.vrrMode == 1) {
@@ -629,7 +717,7 @@ public:
                 hitMap.dfgRow = {ctrlX, ry, ctrlRight, ry + rowH};
                 drawText(fSmall, lblX, ry + 7, "Auto", (p.selectedRow == 2) ? txtMain : txtMuted, 1.0f);
 
-                drawToggleSwitch(ctrlX + 2, ry + 7, p.dfgAuto, acc, trackBg, pillRim);
+                drawToggleSwitch(ctrlX + 2, ry + 7, p.dfgAuto, isVice ? viceGold : acc, trackBg, pillRim);
 
                 char dTxt[64];
                 if (p.dfgAuto) {
@@ -667,8 +755,8 @@ public:
                     hitMap.modePill[i] = {sx0, py0, sx1, py1};
                     const bool active = (p.liveScaleOpt == i);
                     if (active) {
-                        UiColor sCol = scaleAccent(i);
-                        UiColor sFill = sCol.mul(0.70f);
+                        UiColor sCol = isVice ? viceCyan : scaleAccent(i);
+                        UiColor sFill = isVice ? UiColor::rgb(20, 146, 184) : sCol.mul(0.70f);
                         fillRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, sFill.mul(1.18f), sFill.mul(0.84f), 0.99f);
                         strokeRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, 1.0f, UiColor::lerp(sCol, UiColor::rgb(255,255,255), 0.42f), sCol, 0.85f);
                     }
@@ -677,9 +765,35 @@ public:
                 }
 
                 if (p.modeTag && p.modeTag[0]) {
-                    UiColor tCol = scaleAccent(p.liveScaleOpt);
+                    UiColor tCol = isVice ? viceCyan : scaleAccent(p.liveScaleOpt);
                     drawText(fBody, ctrlX + segTrackW + 14, ry + 6, p.modeTag, tCol, 1.0f);
                 }
+                curY += rowH + rowGap;
+            }
+
+            // 7b. Depth-Aware Z-Occ toggle row (cheap Z-buffer occlusion)
+            {
+                const int ry = curY;
+                drawRowFocus(depthRowIdx, ry);
+                hitMap.depthRow = {ctrlX, ry, ctrlRight, ry + rowH};
+                drawText(fSmall, lblX, ry + 7, "Depth", (p.selectedRow == depthRowIdx) ? txtMain : txtMuted, 1.0f);
+
+                drawToggleSwitch(ctrlX + 2, ry + 7, p.depthAware, isVice ? viceCyan : UiColor::rgb(52, 224, 176), trackBg, pillRim);
+                const char* zTxt = p.depthAware ? "On    (Z-Buffer)" : "Off";
+                drawText(fBody, ctrlX + 42, ry + 6, zTxt, p.depthAware ? txtMain : txtMuted, 1.0f);
+                curY += rowH + rowGap;
+            }
+
+            // 7c. FG Guard / Head Protection toggle row (bidirectional occlusion + whip protection)
+            {
+                const int ry = curY;
+                drawRowFocus(fgGuardRowIdx, ry);
+                hitMap.fgGuardRow = {ctrlX, ry, ctrlRight, ry + rowH};
+                drawText(fSmall, lblX, ry + 7, "FG Guard", (p.selectedRow == fgGuardRowIdx) ? txtMain : txtMuted, 1.0f);
+
+                drawToggleSwitch(ctrlX + 2, ry + 7, p.fgGuard, isVice ? UiColor::rgb(255, 114, 126) : UiColor::rgb(250, 176, 56), trackBg, pillRim);
+                const char* fTxt = p.fgGuard ? "On    (Head + Whip)" : "Off";
+                drawText(fBody, ctrlX + 42, ry + 6, fTxt, p.fgGuard ? txtMain : txtMuted, 1.0f);
                 curY += rowH + rowGap;
             }
 
@@ -722,7 +836,7 @@ public:
             }
 
             // 9. Static telemetry containers (empty cards / dividers)
-            if (!isCmp) {
+            if (!isHeroTop) {
                 drawDivider(x0 + 12.0f, x1 - 12.0f, (float)curY, cardRim, 0.55f);
                 curY += 8;
                 m_teleY0 = curY;
@@ -790,8 +904,8 @@ public:
                     p.isRdna3 ? "RDNA3" : "RDNA2", p.isRdna3 ? "Native" : "Balanced", p.isRdna3 ? "Balanced" : "Fast");
                 hint1Col = acc;
             } else if (p.selectedRow == themeRowIdx) {
-                snprintf(hint1, sizeof(hint1), "Theme (1-5 / \x04\x05): Classic  \x03  Fluent  \x03  Tactical  \x03  Minimal  \x03  Compact");
-                hint1Col = acc;
+                snprintf(hint1, sizeof(hint1), "Theme (1-6 / \x04\x05): Classic \x03 Fluent \x03 Tactical \x03 Minimal \x03 Compact \x03 Vice");
+                hint1Col = isVice ? viceCyan : acc;
             } else {
                 snprintf(hint1, sizeof(hint1), "Arrows: Nav  \x03  Enter: Toggle  \x03  %s: FPS HUD  \x03  %s: Hide", p.fpsKeyLabel, p.menuKeyLabel);
             }
@@ -838,21 +952,31 @@ public:
         const char* hudTxt = hudStatusShort(p.hudStatus);
         const UiColor hudCol = hudStatusColor(p.hudStatus, txtDim);
 
-        if (isCmp) {
+        if (isHeroTop) {
             const int hx0 = (int)x0 + 12, hx1 = (int)x1 - 12, hy0 = m_teleY0;
+            const int textOffX = isVice ? 16 : 14;
+            const int heroYOff = isVice ? 8 : 5;
             char heroStr[64];
             if (p.fgActive) snprintf(heroStr, sizeof(heroStr), "%.0f \x01 %.0f FPS", p.baseFps, p.outFps);
             else            snprintf(heroStr, sizeof(heroStr), "FG OFF  \x03  %.0f FPS", p.baseFps);
-            drawText(m_segoeHero, hx0 + 14, hy0 + 5, heroStr, txtMain, 1.0f);
+            if (isVice) {
+                // Crisp dark drop shadow behind huge FPS digits for 100% legibility over sunset artwork
+                drawText(m_segoeHero, hx0 + textOffX + 1, hy0 + heroYOff + 1, heroStr, UiColor::rgb(18, 4, 28), 0.85f);
+            }
+            drawText(m_segoeHero, hx0 + textOffX, hy0 + heroYOff, heroStr, txtMain, 1.0f);
 
             if (p.fgActive) {
                 char multBadge[24];
                 if (realMult > 0.05f) snprintf(multBadge, sizeof(multBadge), "%.2f\x02 / %d\x02", realMult, p.activeMult);
                 else                  snprintf(multBadge, sizeof(multBadge), "%d\x02", p.activeMult);
                 int mw = fBold.measureWidth(multBadge) + 18;
-                UiColor bFill = multDegraded ? UiColor::rgb(196, 48, 48) : accF;
-                fillRoundedRect((float)(hx1 - 12 - mw), (float)(hy0 + 9), (float)(hx1 - 12), (float)(hy0 + 31), 6.0f, bFill.mul(1.15f), bFill.mul(0.85f), 0.98f);
-                drawText(fBold, hx1 - 12 - mw + 9, hy0 + 11, multBadge, UiColor::rgb(255, 255, 255), 1.0f);
+                // Multiplier pill ALWAYS reflects dynamic multiplier color (Auto/2x/3x/4x/5x/6x), leaving Vice artwork free!
+                UiColor bTop = multDegraded ? UiColor::rgb(220, 54, 54) : accF.mul(1.18f);
+                UiColor bBot = multDegraded ? UiColor::rgb(164, 34, 34) : accF.mul(0.84f);
+                const int badgeR = isVice ? (hx1 - 44) : (hx1 - 12); // leave clean space on right for Vice palm silhouette!
+                fillRoundedRect((float)(badgeR - mw), (float)(hy0 + heroYOff + 4), (float)badgeR, (float)(hy0 + heroYOff + 26), 6.5f, bTop, bBot, 0.98f);
+                strokeRoundedRect((float)(badgeR - mw), (float)(hy0 + heroYOff + 4), (float)badgeR, (float)(hy0 + heroYOff + 26), 6.5f, 1.0f, UiColor::lerp(acc, UiColor::rgb(255,255,255), 0.40f), acc, 0.85f);
+                drawText(fBold, badgeR - mw + 9, hy0 + heroYOff + 6, multBadge, UiColor::rgb(255, 255, 255), 1.0f);
             }
 
             char subStats[112];
@@ -864,7 +988,11 @@ public:
             } else {
                 snprintf(subStats, sizeof(subStats), "GPU %.0f%%  \x03  %d Hz  \x03  %s  \x03  %s", p.gpuUtilPct, p.dispMonHz, hudTxt, p.benchRec ? "REC LIVE" : "F7 Bench");
             }
-            drawText(fMicro, hx0 + 14, hy0 + 33, subStats, (p.fgActive && p.hudStatus == 2) ? hudCol : txtMuted, 0.96f);
+            UiColor subCol = (p.fgActive && p.hudStatus == 2) ? hudCol : (isVice ? UiColor::lerp(viceCyan, txtMain, 0.34f) : txtMuted);
+            if (isVice) {
+                drawText(fMicro, hx0 + textOffX + 1, hy0 + 46, subStats, UiColor::rgb(16, 4, 24), 0.80f);
+            }
+            drawText(fMicro, hx0 + textOffX, hy0 + (isVice ? 45 : 33), subStats, subCol, 0.98f);
         } else if (isMin) {
             const int bx0 = (int)x0 + 14, bx1 = (int)x1 - 14;
             const int colW = (bx1 - bx0) / 4;
@@ -1116,6 +1244,186 @@ private:
             return std::max(dBox, dDiag);
         }
         return dBox;
+    }
+
+    // Bespoke Vice City / Leonida Sunset Hero Banner artwork (baked into static cache ONCE — 0.00ms live cost!)
+    // Draws: twilight-to-coral sky gradient, sliced retro-Miami sun, stylized curving palm silhouette,
+    // glowing ocean horizon shimmer line, and neon pink-to-cyan rim — all clipped cleanly to the rounded hero box!
+    void drawViceHeroBanner(int hx0, int hy0, int hx1, int hy1, float rad, UiColor viceGold, UiColor vicePink, UiColor viceCyan) {
+        const float fx0 = (float)hx0, fy0 = (float)hy0, fx1 = (float)hx1, fy1 = (float)hy1;
+        const float cx = (fx0 + fx1) * 0.5f, cy = (fy0 + fy1) * 0.5f;
+        const float hx = (fx1 - fx0) * 0.5f, hy = (fy1 - fy0) * 0.5f;
+        const float hSpan = std::max(fy1 - fy0, 1.0f);
+        const float horizY = fy1 - 21.0f; // horizon line cleanly separates sunset sky (FPS) from twilight water (telemetry strip)
+
+        // Retro sliced Miami sun centered in the open sunset sky between the FPS readout and the multiplier badge!
+        const float sunCx = fx1 - 182.0f;
+        const float sunCy = horizY - 3.0f;
+        const float sunR  = 24.0f;
+
+        // Helper: distance from point p to segment (a, b) for crisp anti-aliased palm trunk & fronds
+        auto sdSeg = [](float px, float py, float ax, float ay, float bx, float by, float& outT) -> float {
+            float pax = px - ax, pay = py - ay;
+            float bax = bx - ax, bay = by - ay;
+            float denom = bax * bax + bay * bay;
+            float t = denom > 1e-5f ? std::clamp((pax * bax + pay * bay) / denom, 0.0f, 1.0f) : 0.0f;
+            outT = t;
+            float dx = pax - bax * t, dy = pay - bay * t;
+            return sqrtf(dx * dx + dy * dy);
+        };
+
+        // Palm tree anchor on far-right edge (strictly right of multiplier badge, zero text overlap!)
+        const float pBaseX = fx1 - 15.0f, pBaseY = fy1 - 1.0f;
+        const float pMidX  = fx1 - 21.0f, pMidY  = fy0 + 36.0f;
+        const float pTopX  = fx1 - 24.0f, pTopY  = fy0 + 18.0f;
+
+        // 6 graceful arching palm frond endpoints radiating from (pTopX, pTopY)
+        struct Frond { float mx, my, ex, ey; };
+        const Frond fronds[6] = {
+            { pTopX - 11.0f, pTopY - 4.0f, pTopX - 21.0f, pTopY + 5.0f  }, // upper-left arch
+            { pTopX - 9.0f,  pTopY + 2.0f, pTopX - 18.0f, pTopY + 14.0f }, // lower-left droop
+            { pTopX - 5.0f,  pTopY - 9.0f, pTopX - 13.0f, pTopY - 10.0f }, // crown-left
+            { pTopX + 6.0f,  pTopY - 8.0f, pTopX + 15.0f, pTopY - 5.0f  }, // crown-right
+            { pTopX + 10.0f, pTopY - 2.0f, pTopX + 19.0f, pTopY + 7.0f  }, // upper-right arch
+            { pTopX + 8.0f,  pTopY + 4.0f, pTopX + 15.0f, pTopY + 15.0f }  // lower-right droop
+        };
+
+        const int ix0 = std::max(0, hx0 - 1), ix1 = std::min(m_w, hx1 + 1);
+        const int iy0 = std::max(0, hy0 - 1), iy1 = std::min(m_h, hy1 + 1);
+        for (int y = iy0; y < iy1; ++y) {
+            const float py = y + 0.5f;
+            const float ty = std::clamp((py - fy0) / hSpan, 0.0f, 1.0f);
+
+            // Multi-stop Leonida twilight sky -> coral horizon -> deep violet water reflection
+            UiColor skyCol;
+            if (py <= horizY) {
+                float sy = std::clamp((py - fy0) / std::max(horizY - fy0, 1.0f), 0.0f, 1.0f);
+                if (sy < 0.58f)
+                    skyCol = UiColor::lerp(UiColor::rgb(34, 13, 58), UiColor::rgb(82, 20, 74), sy / 0.58f);
+                else
+                    skyCol = UiColor::lerp(UiColor::rgb(82, 20, 74), UiColor::rgb(138, 42, 74), (sy - 0.58f) / 0.42f);
+            } else {
+                float wy = std::clamp((py - horizY) / std::max(fy1 - horizY, 1.0f), 0.0f, 1.0f);
+                skyCol = UiColor::lerp(UiColor::rgb(46, 15, 58), UiColor::rgb(20, 9, 34), wy);
+            }
+
+            // Compute subtle retro sun scanline slice factor for this row
+            float sliceKeep = 1.0f;
+            if (py > sunCy - 3.0f && py < horizY) {
+                float dy = py - (sunCy - 3.0f);
+                // 4 horizontal gaps widening downward (classic Vice City synthwave sun)
+                const float gY[4] = { 3.5f, 8.5f, 14.0f, 19.5f };
+                const float gH[4] = { 0.85f, 1.20f, 1.55f, 1.95f };
+                for (int gi = 0; gi < 4; ++gi) {
+                    float dd = fabsf(dy - gY[gi]) - gH[gi];
+                    if (dd < 0.7f) sliceKeep = std::min(sliceKeep, std::clamp((dd + 0.7f) / 1.4f, 0.0f, 1.0f));
+                }
+            }
+
+            for (int x = ix0; x < ix1; ++x) {
+                const float px = x + 0.5f;
+                const float dBox = sdRounded(px, py, cx, cy, hx, hy, rad);
+                const float boxCov = std::clamp(0.5f - dBox, 0.0f, 1.0f);
+                if (boxCov <= 0.0f) continue;
+
+                // Subtle horizontal depth shading (darker left behind big FPS numbers for razor-sharp readability!)
+                const float tx = std::clamp((px - fx0) / std::max(fx1 - fx0, 1.0f), 0.0f, 1.0f);
+                UiColor col = UiColor::lerp(skyCol.mul(0.76f), skyCol, smoothstepF(0.18f, 0.65f, tx));
+
+                // Soft atmospheric sun bloom & sliced Miami sun disc above horizon
+                const float sdx = px - sunCx, sdy = py - sunCy;
+                const float sDist = sqrtf(sdx * sdx + sdy * sdy);
+                if (sDist < sunR * 2.5f) {
+                    float bloom = std::max(0.0f, 1.0f - sDist / (sunR * 2.5f));
+                    col = UiColor::lerp(col, UiColor::lerp(vicePink, viceGold, 0.45f), bloom * bloom * 0.24f);
+                }
+                if (py <= horizY && sDist < sunR + 1.0f) {
+                    float sunCov = std::clamp(sunR + 0.5f - sDist, 0.0f, 1.0f) * sliceKeep;
+                    if (sunCov > 0.0f) {
+                        float st = std::clamp((py - (sunCy - sunR)) / (sunR * 1.45f), 0.0f, 1.0f);
+                        UiColor sunCol = (st < 0.52f)
+                            ? UiColor::lerp(UiColor::rgb(255, 224, 96), UiColor::rgb(255, 118, 70), st / 0.52f)
+                            : UiColor::lerp(UiColor::rgb(255, 118, 70), UiColor::rgb(255, 44, 142), (st - 0.52f) / 0.48f);
+                        col = UiColor::lerp(col, sunCol, sunCov * 0.72f);
+                    }
+                }
+
+                // Subtle Miami Ocean Drive Art-Deco skyline silhouettes along horizon (framing the sun cleanly)
+                if (py <= horizY && px > fx1 - 240.0f && px < fx1 - 46.0f) {
+                    const float rx = fx1 - px; // distance from right edge
+                    float bH = 0.0f;
+                    if (rx >= 218.0f && rx < 234.0f) bH = 10.0f;
+                    else if (rx >= 200.0f && rx < 216.0f) bH = 16.0f;
+                    else if (rx >= 186.0f && rx < 198.0f) bH = 11.0f;
+                    else if (rx >= 134.0f && rx < 152.0f) bH = 14.0f;
+                    else if (rx >= 114.0f && rx < 132.0f) bH = 19.0f;
+                    else if (rx >= 98.0f  && rx < 112.0f) bH = 12.0f;
+                    else if (rx >= 58.0f  && rx < 76.0f)  bH = 15.0f;
+                    if (bH > 0.0f && py >= horizY - bH) {
+                        col = UiColor::lerp(col, UiColor::rgb(26, 8, 44), 0.54f);
+                    }
+                }
+
+                // Glowing water reflection ripples directly under the sun below the horizon
+                if (py > horizY) {
+                    float wy = py - horizY;
+                    float refW = sunR * (1.25f - 0.025f * wy);
+                    float rx = fabsf(px - sunCx);
+                    if (rx < refW) {
+                        float rFade = (1.0f - rx / refW) * std::max(0.0f, 1.0f - wy / 19.0f);
+                        float ripple = 0.55f + 0.45f * sinf(wy * 2.1f);
+                        col = UiColor::lerp(col, UiColor::lerp(viceGold, vicePink, wy / 19.0f), rFade * ripple * 0.42f);
+                    }
+                }
+
+                // Razor-thin glowing Miami neon horizon reflection line
+                float hDist = fabsf(py - horizY);
+                if (hDist < 1.35f) {
+                    float hCov = std::clamp(1.0f - hDist / 1.35f, 0.0f, 1.0f);
+                    UiColor hCol = (tx < 0.55f) ? UiColor::lerp(vicePink, viceGold, tx / 0.55f)
+                                                : UiColor::lerp(viceGold, viceCyan, (tx - 0.55f) / 0.45f);
+                    col = UiColor::lerp(col, hCol, hCov * 0.72f);
+                }
+
+                // Stylized dark-plum Twin Palm silhouettes on far right (px > fx1 - 54)
+                if (px > fx1 - 54.0f) {
+                    float t1 = 0.0f, t2 = 0.0f;
+                    float dTrunk1 = sdSeg(px, py, pBaseX, pBaseY, pMidX, pMidY, t1) - (2.7f - 0.7f * t1);
+                    float dTrunk2 = sdSeg(px, py, pMidX, pMidY, pTopX, pTopY, t2) - (1.9f - 0.6f * t2);
+                    float dPalm = std::min(dTrunk1, dTrunk2);
+                    for (int fi = 0; fi < 6; ++fi) {
+                        float ft1 = 0.0f, ft2 = 0.0f;
+                        float df1 = sdSeg(px, py, pTopX, pTopY, fronds[fi].mx, fronds[fi].my, ft1) - (1.8f - 0.4f * ft1);
+                        float df2 = sdSeg(px, py, fronds[fi].mx, fronds[fi].my, fronds[fi].ex, fronds[fi].ey, ft2) - (1.35f - 0.9f * ft2);
+                        dPalm = std::min(dPalm, std::min(df1, df2));
+                    }
+                    // Second smaller leaning palm near bottom-right corner
+                    float p2Bx = fx1 - 5.0f, p2By = fy1 - 1.0f, p2Tx = fx1 - 12.0f, p2Ty = fy0 + 36.0f;
+                    float t3 = 0.0f;
+                    dPalm = std::min(dPalm, sdSeg(px, py, p2Bx, p2By, p2Tx, p2Ty, t3) - (1.7f - 0.5f * t3));
+                    float ft3 = 0.0f;
+                    dPalm = std::min(dPalm, sdSeg(px, py, p2Tx, p2Ty, p2Tx - 12.0f, p2Ty + 3.0f, ft3) - (1.2f - 0.7f * ft3));
+                    dPalm = std::min(dPalm, sdSeg(px, py, p2Tx, p2Ty, p2Tx - 8.0f,  p2Ty - 6.0f, ft3) - (1.2f - 0.7f * ft3));
+                    dPalm = std::min(dPalm, sdSeg(px, py, p2Tx, p2Ty, p2Tx + 8.0f,  p2Ty - 3.0f, ft3) - (1.2f - 0.7f * ft3));
+
+                    float palmCov = std::clamp(0.6f - dPalm, 0.0f, 1.0f);
+                    if (palmCov > 0.0f) {
+                        col = UiColor::lerp(col, UiColor::rgb(18, 6, 30), palmCov * 0.94f);
+                    }
+                }
+
+                blendPixelU8(x, y, toU8(col.r), toU8(col.g), toU8(col.b), toU8(0.97f * boxCov));
+            }
+        }
+
+        // Left vertical sunset neon accent bar inside hero deck + crisp neon pink-to-cyan border
+        fillRoundedRect(fx0 + 4.0f, fy0 + 7.0f, fx0 + 7.0f, fy1 - 7.0f, 1.5f, viceGold, vicePink, 0.98f);
+        strokeRoundedRect(fx0, fy0, fx1, fy1, rad, 1.3f, UiColor::lerp(vicePink, viceGold, 0.28f), UiColor::lerp(viceCyan, vicePink, 0.25f), 0.94f);
+    }
+
+    static inline float smoothstepF(float e0, float e1, float x) {
+        float t = std::clamp((x - e0) / std::max(e1 - e0, 1e-5f), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
     }
 
     // Perimeter-only drop shadow (skips 96% interior pixels -> ~30x faster!)
@@ -1469,6 +1777,7 @@ private:
     void renderCompact(const ModernRenderParams& p, UiColor acc, UiColor accF, UINT& outW, UINT& outH) {
         const bool isTact = (p.themeId == THEME_TACTICAL);
         const bool isMin  = (p.themeId == THEME_MINIMAL);
+        const bool isVice = (p.themeId == THEME_VICE);
         const TrueTypeFont& fBody = isTact ? m_bahnBody : m_segoeBody;
         const TrueTypeFont& fBold = isTact ? m_bahnBold : m_segoeBold;
 
@@ -1536,23 +1845,36 @@ private:
         outH = (UINT)ph;
         beginCanvas(pw, ph);
 
-        UiColor bgTop = isMin ? UiColor::rgb(7, 8, 11) : (isTact ? UiColor::rgb(12, 15, 20) : UiColor::rgb(15, 19, 28));
-        UiColor bgBot = isMin ? UiColor::rgb(10, 11, 15) : (isTact ? UiColor::rgb(18, 22, 31) : UiColor::rgb(21, 27, 40));
-        UiColor rim   = isMin ? UiColor::rgb(42, 46, 58) : UiColor::lerp(UiColor::rgb(52, 66, 88), acc, 0.55f);
+        UiColor bgTop = isVice ? UiColor::rgb(26, 12, 40) : (isMin ? UiColor::rgb(7, 8, 11) : (isTact ? UiColor::rgb(12, 15, 20) : UiColor::rgb(15, 19, 28)));
+        UiColor bgBot = isVice ? UiColor::rgb(42, 15, 48) : (isMin ? UiColor::rgb(10, 11, 15) : (isTact ? UiColor::rgb(18, 22, 31) : UiColor::rgb(21, 27, 40)));
+        UiColor rim   = isVice ? UiColor::rgb(255, 76, 168) : (isMin ? UiColor::rgb(42, 46, 58) : UiColor::lerp(UiColor::rgb(52, 66, 88), acc, 0.55f));
+        UiColor rimB  = isVice ? UiColor::rgb(42, 226, 255) : rim.mul(0.70f);
 
         drawDropShadow(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, 3.0f, 0.44f);
         if (isTact) {
             fillChamferedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 7.0f, bgTop, bgBot, 0.92f);
             strokeChamferedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 7.0f, 1.2f, rim, rim.mul(0.75f), 0.90f);
         } else {
-            fillRoundedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, bgTop, bgBot, isMin ? 0.94f : 0.90f);
-            strokeRoundedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, 1.2f, rim, rim.mul(0.70f), 0.88f);
+            fillRoundedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, bgTop, bgBot, isMin ? 0.94f : 0.91f);
+            strokeRoundedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, isVice ? 1.35f : 1.2f, rim, rimB, 0.90f);
         }
 
-        // Colored status/multiplier pill badge on left
+        // Colored status/multiplier pill badge on left (ALWAYS multiplier-colored so only the multiplier badge tracks mult!)
         fillRoundedRect(9.0f, 8.0f, (float)(9 + bw), 28.0f, 6.5f, badgeFill.mul(1.18f), badgeFill.mul(0.84f), 0.98f);
+        if (isVice) {
+            // Subtle Vice neon sunset hairline along top of the floating FPS pill
+            const float lx0 = 14.0f, lx1 = (float)pw - 14.0f;
+            const int lSteps = 12;
+            const float lsw = (lx1 - lx0) / (float)lSteps;
+            for (int si = 0; si < lSteps; ++si) {
+                float f0 = ((float)si + 0.5f) / (float)lSteps;
+                UiColor sc = (f0 < 0.5f) ? UiColor::lerp(UiColor::rgb(255, 174, 72), UiColor::rgb(255, 68, 166), f0 * 2.0f)
+                                         : UiColor::lerp(UiColor::rgb(255, 68, 166), UiColor::rgb(42, 226, 255), (f0 - 0.5f) * 2.0f);
+                fillRoundedRect(lx0 + si * lsw, 3.6f, lx0 + (si + 1) * lsw + 0.6f, 5.2f, 0.5f, sc, sc, 0.95f);
+            }
+        }
         drawText(fBold, 9 + 9, 9, badge, UiColor::rgb(255, 255, 255), 1.0f);
-        drawText(fBody, 9 + bw + 11, 10, mainTxt, UiColor::rgb(244, 248, 255), 1.0f);
+        drawText(fBody, 9 + bw + 11, 10, mainTxt, isVice ? UiColor::rgb(255, 246, 254) : UiColor::rgb(244, 248, 255), 1.0f);
 
         finalizeStraightAlphaRows(0, ph);
     }

@@ -390,7 +390,7 @@ private:
 };
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 368;
+static constexpr UINT OVERLAY_MAX_H = 432;
 static constexpr UINT OVERLAY_POS_X = 24;
 static constexpr UINT OVERLAY_POS_Y = 24;
 
@@ -411,6 +411,8 @@ struct OverlaySettings {
     int  rdna2Int8    = 3;             // RDNA 2 profile: 0=NATIVE (FP16), 1=QUALITY (INT8 DYN), 2=BALANCED (INT8 HYB), 3=FAST (SCALED INT8, default)
     int  neuralScale  = 0;             // FAST neural scale: 0=Auto (75% <=1440p, 50% 4K), 75=75%, 50=50%
     int  overlayTheme = THEME_FLUENT;  // 0=CLASSIC (saved), 1=FLUENT, 2=TACTICAL, 3=MINIMAL, 4=COMPACT
+    bool depthAware   = false;         // false=v1.5.6 default, true=opt-in Z-buffer Depth-Aware (cheap)
+    bool fgGuard      = false;         // false=v1.5.6 default, true=opt-in Head/Whip FG Protection
 };
 
 struct OverlayCB {
@@ -775,8 +777,10 @@ public:
         }
 
         if (m_menuOpen && !menuJustOpened) {
-            const int themeRowIdx = canLiveScale ? 4 : 3;
-            const int numRowsNav  = canLiveScale ? 5 : 4;
+            const int depthRowIdx   = canLiveScale ? 4 : 3;
+            const int fgGuardRowIdx = canLiveScale ? 5 : 4;
+            const int themeRowIdx   = canLiveScale ? 6 : 5;
+            const int numRowsNav    = canLiveScale ? 7 : 6;
             if (m_selectedRow >= numRowsNav) m_selectedRow = 0;
             if (rising(VK_UP, m_prevUp)) {
                 commitTyping(changed);
@@ -856,6 +860,18 @@ public:
                                     handled = true; break;
                                 }
                             }
+                        }
+                        if (!handled && m_hitMap.depthRow.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = depthRowIdx;
+                            cfg.depthAware = !cfg.depthAware;
+                            changed = true; handled = true;
+                        }
+                        if (!handled && m_hitMap.fgGuardRow.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = fgGuardRowIdx;
+                            cfg.fgGuard = !cfg.fgGuard;
+                            changed = true; handled = true;
                         }
                         if (!handled && m_hitMap.themePrev.hit(lx, ly)) {
                             commitTyping(changed);
@@ -1058,6 +1074,26 @@ public:
                 } else if (pressedDigit == 3) {
                     applyLiveScaleOpt(2);
                 }
+            } else if (m_selectedRow == depthRowIdx) {
+                // Dedicated live Depth-Aware Z-Occ toggle (OFF=v1.5.6 default, ON=Z-Occ Lite)
+                if (trigLeft || trigRight || trigEnter) {
+                    cfg.depthAware = !cfg.depthAware;
+                    changed = true;
+                } else if (pressedDigit == 0) {
+                    if (cfg.depthAware) { cfg.depthAware = false; changed = true; }
+                } else if (pressedDigit == 1) {
+                    if (!cfg.depthAware) { cfg.depthAware = true; changed = true; }
+                }
+            } else if (m_selectedRow == fgGuardRowIdx) {
+                // Dedicated live FG Guard / Head Protection toggle (OFF=v1.5.6 default, ON=Head + Whip Guard)
+                if (trigLeft || trigRight || trigEnter) {
+                    cfg.fgGuard = !cfg.fgGuard;
+                    changed = true;
+                } else if (pressedDigit == 0) {
+                    if (cfg.fgGuard) { cfg.fgGuard = false; changed = true; }
+                } else if (pressedDigit == 1) {
+                    if (!cfg.fgGuard) { cfg.fgGuard = true; changed = true; }
+                }
             } else if (m_selectedRow == themeRowIdx) {
                 // Dedicated live Overlay Theme selector (all GPUs, 0.0ms instant apply + saved to INI)
                 int curTh = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
@@ -1139,7 +1175,9 @@ public:
         const bool showLiveProfToast    = !showLogToast && !showBenchToast && !showPackMissingToast && canLiveScale && (nowTick < m_restartToastUntilTick);
         const bool compact = !m_menuOpen;
         const int  themeIdx = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
-        const int  themeRowIdx = canLiveScale ? 4 : 3;
+        const int  depthRowIdx   = canLiveScale ? 4 : 3;
+        const int  fgGuardRowIdx = canLiveScale ? 5 : 4;
+        const int  themeRowIdx   = canLiveScale ? 6 : 5;
         UINT pw = compact
             ? ((showLogToast || showBenchToast || showPackMissingToast || showLiveProfToast) ? 448u
               : (benchRec ? 416u
@@ -1207,6 +1245,8 @@ public:
             mp.vrrOutInt = vrrOutInt;
             mp.dfgAuto = cfg.dfgAuto;
             mp.dfgTargetFps = cfg.dfgTargetFps;
+            mp.depthAware = cfg.depthAware;
+            mp.fgGuard = cfg.fgGuard;
             mp.isTyping = m_isTyping;
             mp.typingVal = m_typingVal;
             mp.liveScaleOpt = (int)liveScaleOpt;
@@ -1429,8 +1469,14 @@ public:
                 } else {
                     writeRow(cb, 9u + rOff, "[L/R/1-3] RDNA2 MODE: [100%] BALANCED  [75%] FAST 75%  [50%] FAST 50%");
                 }
+            } else if (m_selectedRow == depthRowIdx) {
+                snprintf(line, sizeof(line), "[L/R/ENTER] DEPTH AWARE: [%s]  (Z-BUFFER OCCLUSION)", cfg.depthAware ? "ON" : "OFF");
+                writeRow(cb, 9u + rOff, line);
+            } else if (m_selectedRow == fgGuardRowIdx) {
+                snprintf(line, sizeof(line), "[L/R/ENTER] FG GUARD: [%s]  (HEAD + WHIP PROTECTION)", cfg.fgGuard ? "ON" : "OFF");
+                writeRow(cb, 9u + rOff, line);
             } else if (m_selectedRow == themeRowIdx) {
-                writeRow(cb, 9u + rOff, "[L/R/1-5] THEME: 1:CLASSIC 2:FLUENT 3:TACTICAL 4:MINIMAL 5:COMPACT");
+                writeRow(cb, 9u + rOff, "[L/R/1-6] THEME: 1:CLASSIC 2:FLUENT 3:TACTICAL 4:MINIMAL 5:COMPACT 6:VICE");
             } else {
                 writeRow(cb, 9u + rOff, "[UP/DN] ROW  [ENTER] SELECT/TOGGLE  [L/R] ADJUST");
             }
@@ -1588,7 +1634,7 @@ private:
     uint64_t        m_lastUiCtrlHash = 0;
     uint64_t        m_lastUiUploadTick = 0;
     UINT            m_cachedModernW = OVERLAY_MAX_W;
-    UINT            m_cachedModernH = 368u;
+    UINT            m_cachedModernH = OVERLAY_MAX_H;
     ModernOverlayCanvas m_modernCanvas;
     UiHitMap        m_hitMap{};
     bool            m_hasModernHitMap = false;
@@ -1613,7 +1659,8 @@ private:
             ((uint64_t)(p.isRdna3 ? 8 : 0)) | ((uint64_t)(p.isRdna2 ? 16 : 0)) | ((uint64_t)(p.telemetryEnabled ? 32 : 0)) |
             ((uint64_t)(p.benchRec ? 64 : 0)) | ((uint64_t)(p.dfgAuto ? 128 : 0)) | ((uint64_t)(p.isTyping ? 256 : 0)) |
             ((uint64_t)(p.showLogToast ? 512 : 0)) | ((uint64_t)(p.showLiveProfToast ? 1024 : 0)) |
-            ((uint64_t)(p.showBenchToast ? 2048 : 0)) | ((uint64_t)(p.showPackMissingToast ? 4096 : 0)));
+            ((uint64_t)(p.showBenchToast ? 2048 : 0)) | ((uint64_t)(p.showPackMissingToast ? 4096 : 0)) |
+            ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)));
         mix((uint64_t)p.benchFeedState);
         mix((uint64_t)p.selectedMode);
         mix((uint64_t)p.activeMult);
