@@ -951,6 +951,8 @@ static std::string makePass190MultiHlsl(int mult, bool is8k) {
     s += "Texture2D<uint2>  r_input_packed_splatted0to05 : register(t5);\n";
     s += "Texture2D<uint2>  r_input_packed_splatted1to05 : register(t6);\n";
     s += "Texture2D<float4> r_hudless_ui                 : register(t7);\n";
+    s += "Texture2D<float>  r_depth0                     : register(t8);\n";
+    s += "Texture2D<float>  r_depth1                     : register(t9);\n";
     s += "RWByteAddressBuffer ScratchBuffer              : register(u0);\n";
     s += "RWTexture2D<float4> rw_out0                    : register(u1);\n";
     s += "RWTexture2D<float4> rw_out1                    : register(u2);\n";
@@ -1029,6 +1031,51 @@ float calcPerspOcc(float2 vAt, float2 myV, float vPx, float2 imgDim) {
     float  overAcc  = max(0.0f, vPar - 1.85f * vLen);
     float  occAcc   = smoothstep(max(8.0f, 0.35f * vLen), max(16.0f, 0.70f * vLen), overAcc);
     return max(occPerp, max(occDecel, occAcc));
+}
+
+float sampleLogZ(Texture2D<float> dTex, float2 u, float2 depthDim, float2 invGenSpan) {
+    float2 du = saturate((u - generationRectMinUV) * invGenSpan);
+    int2 c = clamp(int2(floor(du * depthDim)), int2(0, 0), max(int2(depthDim) - 1, int2(0, 0)));
+    return dTex.Load(int3(c, 0));
+}
+
+void applyDepthOcc(
+    float2 uv, float2 u0, float2 u1, float2 depthDim, float2 invGenSpan,
+    inout float occ0, inout float occ1)
+{
+    float z0 = sampleLogZ(r_depth0, u0, depthDim, invGenSpan);
+    float z1 = sampleLogZ(r_depth1, u1, depthDim, invGenSpan);
+    float dz = z1 - z0;
+    if (abs(dz) < 0.45f) return;
+
+    float zCur0 = sampleLogZ(r_depth0, uv, depthDim, invGenSpan);
+    float zCur1 = sampleLogZ(r_depth1, uv, depthDim, invGenSpan);
+    float zBg   = max(zCur0, zCur1);
+    float zFg   = min(zCur0, zCur1);
+
+    if (dz > 0.45f) {
+        float zStr = smoothstep(0.45f, 0.95f, dz);
+        bool uvIsBg = (zFg > z0 + 0.40f) || ((abs(z1 - zBg) + 0.35f < abs(z0 - zBg)) && occ1 < 0.35f);
+        bool uvIsFg = (zBg < z1 - 0.40f) && occ0 < 0.35f;
+        if (uvIsBg && !uvIsFg) {
+            occ0 = max(occ0, zStr);
+            occ1 *= (1.0f - 0.85f * zStr);
+        } else if (uvIsFg && !uvIsBg) {
+            occ1 = max(occ1, zStr);
+            occ0 *= (1.0f - 0.85f * zStr);
+        }
+    } else {
+        float zStr = smoothstep(0.45f, 0.95f, -dz);
+        bool uvIsBg = (zFg > z1 + 0.40f) || ((abs(z0 - zBg) + 0.35f < abs(z1 - zBg)) && occ0 < 0.35f);
+        bool uvIsFg = (zBg < z0 - 0.40f) && occ1 < 0.35f;
+        if (uvIsBg && !uvIsFg) {
+            occ1 = max(occ1, zStr);
+            occ0 *= (1.0f - 0.85f * zStr);
+        } else if (uvIsFg && !uvIsBg) {
+            occ0 = max(occ0, zStr);
+            occ1 *= (1.0f - 0.85f * zStr);
+        }
+    }
 }
 
 bool isUvOob(float2 u) {
@@ -1141,6 +1188,14 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float2 imgDim = float2(imgW, imgH);
     float2 invImgDim = 1.0f / imgDim;
     float2 uv = (float2(tid.xy) + 0.5f) * invImgDim;
+    bool   hasDepth = ((writeHudRaw & 4u) != 0u);
+    float2 depthDim = float2(1.0f, 1.0f);
+    float2 invGenSpan = rcp(max(generationRectMaxUV - generationRectMinUV, float2(1e-5f, 1e-5f)));
+    if (hasDepth) {
+        uint dW, dH;
+        r_depth0.GetDimensions(dW, dH);
+        depthDim = float2(max(dW, 1u), max(dH, 1u));
+    }
 
     bool outsideRect = (uv.x > generationRectMaxUV.x || uv.y > generationRectMaxUV.y ||
                         uv.x < generationRectMinUV.x || uv.y < generationRectMinUV.y);
@@ -1342,6 +1397,9 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                         float2 vAt0 = sampleVel1x1(uvS0, false, splat0Dim, splat1Dim, flowScale, flowMinU, flowMaxU);
                         occS0 = calcPerspOcc(vAt0, myV0, vS0Px, imgDim);
                     }
+                    if (hasDepth && !oobS0 && !oobS1 && max(vS0Px, vS1Px) > 6.0f) {
+                        applyDepthOcc(uv, uvS0, uvS1, depthDim, invGenSpan, occS0, occS1);
+                    }
                     float rej0 = occS0 * (1.0f - occS1);
                     float rej1 = occS1 * (1.0f - occS0);
                     if (rej0 > 1e-3f) {
@@ -1432,6 +1490,9 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                         float2 myV0 = -2.0f * flow0;
                         float2 vAt0 = sampleVel1x1(uvF0, false, splat0Dim, splat1Dim, flowScale, flowMinU, flowMaxU);
                         occF0 = calcPerspOcc(vAt0, myV0, vF0Px, imgDim);
+                    }
+                    if (hasDepth && !oobF0 && !oobF1 && max(vF0Px, vF1Px) > 6.0f) {
+                        applyDepthOcc(uv, uvF0, uvF1, depthDim, invGenSpan, occF0, occF1);
                     }
                     float rej0 = occF0 * (1.0f - occF1);
                     float rej1 = occF1 * (1.0f - occF0);
@@ -1552,6 +1613,8 @@ static std::string makePass190MultiCleanHlsl(int mult, bool is8k) {
     s += "Texture2D<uint2>  r_input_packed_splatted0to05 : register(t5);\n";
     s += "Texture2D<uint2>  r_input_packed_splatted1to05 : register(t6);\n";
     s += "Texture2D<float4> r_hudless_ui                 : register(t7);\n";
+    s += "Texture2D<float>  r_depth0                     : register(t8);\n";
+    s += "Texture2D<float>  r_depth1                     : register(t9);\n";
     s += "RWByteAddressBuffer ScratchBuffer              : register(u0);\n";
     s += "RWTexture2D<float4> rw_out0                    : register(u1);\n";
     s += "RWTexture2D<float4> rw_out1                    : register(u2);\n";
@@ -1630,6 +1693,51 @@ float calcPerspOcc(float2 vAt, float2 myV, float vPx, float2 imgDim) {
     float  overAcc  = max(0.0f, vPar - 1.85f * vLen);
     float  occAcc   = smoothstep(max(8.0f, 0.35f * vLen), max(16.0f, 0.70f * vLen), overAcc);
     return max(occPerp, max(occDecel, occAcc));
+}
+
+float sampleLogZ(Texture2D<float> dTex, float2 u, float2 depthDim, float2 invGenSpan) {
+    float2 du = saturate((u - generationRectMinUV) * invGenSpan);
+    int2 c = clamp(int2(floor(du * depthDim)), int2(0, 0), max(int2(depthDim) - 1, int2(0, 0)));
+    return dTex.Load(int3(c, 0));
+}
+
+void applyDepthOcc(
+    float2 uv, float2 u0, float2 u1, float2 depthDim, float2 invGenSpan,
+    inout float occ0, inout float occ1)
+{
+    float z0 = sampleLogZ(r_depth0, u0, depthDim, invGenSpan);
+    float z1 = sampleLogZ(r_depth1, u1, depthDim, invGenSpan);
+    float dz = z1 - z0;
+    if (abs(dz) < 0.45f) return;
+
+    float zCur0 = sampleLogZ(r_depth0, uv, depthDim, invGenSpan);
+    float zCur1 = sampleLogZ(r_depth1, uv, depthDim, invGenSpan);
+    float zBg   = max(zCur0, zCur1);
+    float zFg   = min(zCur0, zCur1);
+
+    if (dz > 0.45f) {
+        float zStr = smoothstep(0.45f, 0.95f, dz);
+        bool uvIsBg = (zFg > z0 + 0.40f) || ((abs(z1 - zBg) + 0.35f < abs(z0 - zBg)) && occ1 < 0.35f);
+        bool uvIsFg = (zBg < z1 - 0.40f) && occ0 < 0.35f;
+        if (uvIsBg && !uvIsFg) {
+            occ0 = max(occ0, zStr);
+            occ1 *= (1.0f - 0.85f * zStr);
+        } else if (uvIsFg && !uvIsBg) {
+            occ1 = max(occ1, zStr);
+            occ0 *= (1.0f - 0.85f * zStr);
+        }
+    } else {
+        float zStr = smoothstep(0.45f, 0.95f, -dz);
+        bool uvIsBg = (zFg > z1 + 0.40f) || ((abs(z0 - zBg) + 0.35f < abs(z1 - zBg)) && occ0 < 0.35f);
+        bool uvIsFg = (zBg < z0 - 0.40f) && occ1 < 0.35f;
+        if (uvIsBg && !uvIsFg) {
+            occ1 = max(occ1, zStr);
+            occ0 *= (1.0f - 0.85f * zStr);
+        } else if (uvIsFg && !uvIsBg) {
+            occ0 = max(occ0, zStr);
+            occ1 *= (1.0f - 0.85f * zStr);
+        }
+    }
 }
 
 bool isUvOob(float2 u) {
@@ -1743,6 +1851,14 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float2 imgDim = float2(imgW, imgH);
     float2 invImgDim = 1.0f / imgDim;
     float2 uv = (float2(tid.xy) + 0.5f) * invImgDim;
+    bool   hasDepth = ((writeHudRaw & 4u) != 0u);
+    float2 depthDim = float2(1.0f, 1.0f);
+    float2 invGenSpan = rcp(max(generationRectMaxUV - generationRectMinUV, float2(1e-5f, 1e-5f)));
+    if (hasDepth) {
+        uint dW, dH;
+        r_depth0.GetDimensions(dW, dH);
+        depthDim = float2(max(dW, 1u), max(dH, 1u));
+    }
 
     bool outsideRect = (uv.x > generationRectMaxUV.x || uv.y > generationRectMaxUV.y ||
                         uv.x < generationRectMinUV.x || uv.y < generationRectMinUV.y);
@@ -1945,6 +2061,9 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     float2 vAt0 = sampleVel1x1(uvS0, false, splat0Dim, splat1Dim, flowScale, flowMinU, flowMaxU);
                     occS0 = calcPerspOcc(vAt0, myV0, vS0Px, imgDim);
                 }
+                if (hasDepth && !oobS0 && !oobS1 && max(vS0Px, vS1Px) > 6.0f) {
+                    applyDepthOcc(uv, uvS0, uvS1, depthDim, invGenSpan, occS0, occS1);
+                }
                 float rej0 = occS0 * (1.0f - occS1);
                 float rej1 = occS1 * (1.0f - occS0);
                 if (rej0 > 1e-3f) { float sh = ws0 * rej0; ws0 -= sh; ws1 += sh; }
@@ -2023,6 +2142,9 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     float2 myV0 = -2.0f * flow0;
                     float2 vAt0 = sampleVel1x1(uvF0, false, splat0Dim, splat1Dim, flowScale, flowMinU, flowMaxU);
                     occF0 = calcPerspOcc(vAt0, myV0, vF0Px, imgDim);
+                }
+                if (hasDepth && !oobF0 && !oobF1 && max(vF0Px, vF1Px) > 6.0f) {
+                    applyDepthOcc(uv, uvF0, uvF1, depthDim, invGenSpan, occF0, occF1);
                 }
                 float rej0 = occF0 * (1.0f - occF1);
                 float rej1 = occF1 * (1.0f - occF0);

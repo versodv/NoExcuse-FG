@@ -1573,6 +1573,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     const uint32_t dispH    = *(const uint32_t*)((const uint8_t*)fgDesc + 24);
     const uint32_t maxRendW = *(const uint32_t*)((const uint8_t*)fgDesc + 28);
     const uint32_t maxRendH = *(const uint32_t*)((const uint8_t*)fgDesc + 32);
+    mfg::onFgCreateFlags(fgFlags);
     mfg::onTeleFgCreate(dispW, dispH, maxRendW, maxRendH);
     const FfxOverrideVersionDesc* ovDesc = findOverrideVersion(desc);
     const uint64_t reqVer = ovDesc ? ovDesc->versionId : 0ULL;
@@ -2037,13 +2038,14 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
         return g_hostDispatch ? g_hostDispatch(context, desc) : 1;
     }
     if (g_origDispatch && !g_isFsr402Core) return g_origDispatch(context, desc);
-    // Capture live renderSize & FOV from PREPARE / PREPARE_V2 (0x00020004 / 0x0002000C) for universal graphics telemetry
+    // Capture live renderSize, FOV & linearized Z-buffer from PREPARE / PREPARE_V2 (0x00020004 / 0x0002000C)
     if (desc && (desc->type == 0x00020004ULL || desc->type == 0x0002000CULL)) {
         const uint8_t* pr = (const uint8_t*)desc;
         uint32_t rW = *(const uint32_t*)(pr + 40);
         uint32_t rH = *(const uint32_t*)(pr + 44);
         float fovRad = *(const float*)(pr + 80);
         mfg::onTelePrepDispatch(rW, rH, fovRad);
+        mfg::onPrepareDispatchDepth(desc);
     }
     // Lock-free hot path once InitializerBuffer FP16 tail is uploaded (zero mutex at 2x!)
     if (g_origDispatch && g_pendingTailUploads.load(std::memory_order_acquire) == 0) {

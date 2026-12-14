@@ -677,6 +677,29 @@ struct EngineState {
     int64_t              directVrrNextQpc = 0;
     std::atomic<float>   directEmaVrrWaitMs{0.0f};
     bool                 directFmtWarnLogged = false;
+
+    // Depth-Aware pass190 Z-buffer capture (Yol 1: exact foreground protection & disocclusion on t != 0.50!)
+    // Default (-1=auto): enabled ONLY on larp.exe unless explicitly opted-in via DepthAwareMfg=1 / MLFG_DEPTH_AWARE=1.
+    int                  depthAwareCfg = -1; // -1=auto(larp only), 0=off, 1=on
+    std::atomic<uint32_t> fgCreateFlags{0};  // FFX_API_CREATE_FRAMEGENERATION_FLAG_ENABLE_DEPTH_INVERTED=0x8, INFINITE=0x10
+    std::mutex           depthMtx;
+    ID3D12Device*        depthDev = nullptr;
+    ID3D12RootSignature* depthRootSig = nullptr;
+    ID3D12PipelineState* depthPso = nullptr;
+    ID3D12DescriptorHeap* depthHeap = nullptr;
+    UINT                 depthDescInc = 0;
+    uint32_t             depthSliceSeq = 0;
+    static constexpr int DEPTH_RING_SLOTS = 4;
+    ID3D12Resource*      depthRing[DEPTH_RING_SLOTS] = {};
+    uint32_t             depthW = 0;
+    uint32_t             depthH = 0;
+    uint32_t             depthWriteSeq = 0;
+    std::atomic<int>     depthCurSlot{-1};
+    std::atomic<int>     depthPrevSlot{-1};
+    std::atomic<int>     depthValidFrames{0};
+    std::atomic<bool>    depthCaptureFailed{false};
+    bool                 depthCaptureLogged = false;
+    bool                 depthMultiLogged = false;
 };
 
 static EngineState g_mfg;
@@ -1361,12 +1384,19 @@ static void initEngine(
         } else {
             g_mfg.directBufBumpCfg = GetPrivateProfileIntA("Settings", "DirectSwapChainBuffers", 0, iniPath.c_str());
         }
+        char zbuf[16] = {};
+        if (GetEnvironmentVariableA("MLFG_DEPTH_AWARE", zbuf, sizeof(zbuf)) > 0) {
+            g_mfg.depthAwareCfg = atoi(zbuf);
+        } else {
+            g_mfg.depthAwareCfg = GetPrivateProfileIntA("Settings", "DepthAwareMfg", -1, iniPath.c_str());
+        }
     }
     if (g_mfg.log) {
-        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d DirectBufBump=%d IsLarp=%d LarpPostHud=%d\n",
+        const int depthEff = (g_mfg.depthAwareCfg > 0) ? 1 : ((g_mfg.depthAwareCfg == 0) ? 0 : (g_mfg.isLarpHost ? 1 : 0));
+        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d DirectBufBump=%d IsLarp=%d LarpPostHud=%d DepthAware=%d\n",
             g_mfg.highPrioPresentQueue ? 1 : 0,
             g_mfg.tearFreeMailbox.load(std::memory_order_relaxed) ? 1 : 0,
-            g_mfg.directBufBumpCfg, g_mfg.isLarpHost ? 1 : 0, g_mfg.larpPostHudActive ? 1 : 0);
+            g_mfg.directBufBumpCfg, g_mfg.isLarpHost ? 1 : 0, g_mfg.larpPostHudActive ? 1 : 0, depthEff);
     }
     g_mfg.overlay.setInputBlockEnabled(blockInputInMenu);
     {
@@ -1899,7 +1929,332 @@ static void waitForActiveDispatchesZero(DWORD maxMs) {
     }
 }
 
+static inline bool isDepthAwareWanted() {
+    if (g_mfg.depthAwareCfg > 0) return true;
+    if (g_mfg.depthAwareCfg == 0) return false;
+    return g_mfg.isLarpHost;
+}
+
+static void onFgCreateFlags(uint32_t fgFlags) {
+    g_mfg.fgCreateFlags.store(fgFlags, std::memory_order_release);
+}
+
+static void releaseDepthCaptureResources() {
+    std::lock_guard<std::mutex> lk(g_mfg.depthMtx);
+    g_mfg.depthValidFrames.store(0, std::memory_order_release);
+    g_mfg.depthCurSlot.store(-1, std::memory_order_release);
+    g_mfg.depthPrevSlot.store(-1, std::memory_order_release);
+    for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
+        if (g_mfg.depthRing[i]) { g_mfg.depthRing[i]->Release(); g_mfg.depthRing[i] = nullptr; }
+    }
+    if (g_mfg.depthPso)     { g_mfg.depthPso->Release();     g_mfg.depthPso = nullptr; }
+    if (g_mfg.depthRootSig) { g_mfg.depthRootSig->Release(); g_mfg.depthRootSig = nullptr; }
+    if (g_mfg.depthHeap)    { g_mfg.depthHeap->Release();    g_mfg.depthHeap = nullptr; }
+    g_mfg.depthDev = nullptr;
+    g_mfg.depthDescInc = 0;
+    g_mfg.depthW = 0;
+    g_mfg.depthH = 0;
+    g_mfg.depthSliceSeq = 0;
+    g_mfg.depthWriteSeq = 0;
+    g_mfg.depthCaptureFailed.store(false, std::memory_order_release);
+    g_mfg.depthCaptureLogged = false;
+    g_mfg.depthMultiLogged = false;
+}
+
+static DXGI_FORMAT depthResourceToSrvFormat(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_R16_TYPELESS:
+            return DXGI_FORMAT_R16_UNORM;
+        case DXGI_FORMAT_R16_FLOAT:
+            return DXGI_FORMAT_R16_FLOAT;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+static D3D12_RESOURCE_STATES ffxStateToD3d12State(uint32_t s) {
+    switch (s) {
+        case 0x001u: return D3D12_RESOURCE_STATE_COMMON;
+        case 0x002u: return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        case 0x004u: return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        case 0x008u: return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        case 0x00Cu: return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        case 0x010u: return D3D12_RESOURCE_STATE_COPY_SOURCE;
+        case 0x020u: return D3D12_RESOURCE_STATE_COPY_DEST;
+        case 0x014u: return D3D12_RESOURCE_STATE_GENERIC_READ;
+        case 0x040u: return D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        case 0x080u: return D3D12_RESOURCE_STATE_PRESENT;
+        case 0x100u: return D3D12_RESOURCE_STATE_RENDER_TARGET;
+        case 0x200u: return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        default:     return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    }
+}
+
+static const char kDepthLinHlsl[] = R"(
+cbuffer DepthLinCB : register(b0) {
+    uint  capW;
+    uint  capH;
+    float zNear;
+    float zFar;
+    uint  flags; // bit0=inverted, bit1=infinite
+    uint  _pad;
+};
+Texture2D<float>    g_rawDepth : register(t0);
+RWTexture2D<float>  g_outLogZ  : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= capW || dtid.y >= capH) return;
+    float zRaw = saturate(g_rawDepth.Load(int3(dtid.xy, 0)));
+    float dInv = ((flags & 1u) != 0u) ? zRaw : (1.0f - zRaw);
+    float zLin;
+    if ((flags & 2u) != 0u) {
+        zLin = zNear / max(dInv, 1e-6f);
+    } else {
+        zLin = (zNear * zFar) / max(zNear + dInv * (zFar - zNear), 1e-6f);
+    }
+    g_outLogZ[dtid.xy] = log2(clamp(zLin, 1e-3f, 60000.0f));
+}
+)";
+
+static bool ensureDepthCapturePipelineLocked(ID3D12Device* dev, uint32_t w, uint32_t h) {
+    if (!dev || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return false;
+    if (g_mfg.depthDev != dev) {
+        for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
+            if (g_mfg.depthRing[i]) { g_mfg.depthRing[i]->Release(); g_mfg.depthRing[i] = nullptr; }
+        }
+        if (g_mfg.depthPso)     { g_mfg.depthPso->Release();     g_mfg.depthPso = nullptr; }
+        if (g_mfg.depthRootSig) { g_mfg.depthRootSig->Release(); g_mfg.depthRootSig = nullptr; }
+        if (g_mfg.depthHeap)    { g_mfg.depthHeap->Release();    g_mfg.depthHeap = nullptr; }
+        g_mfg.depthW = 0; g_mfg.depthH = 0;
+        g_mfg.depthValidFrames.store(0, std::memory_order_release);
+        g_mfg.depthCurSlot.store(-1, std::memory_order_release);
+        g_mfg.depthPrevSlot.store(-1, std::memory_order_release);
+        g_mfg.depthDev = dev;
+    }
+    if (!g_mfg.depthPso || !g_mfg.depthRootSig || !g_mfg.depthHeap) {
+        using PfnD3DCompile = HRESULT (WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+                                                LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        HMODULE hc = LoadLibraryExA("d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!hc) hc = LoadLibraryA("d3dcompiler_47.dll");
+        auto pCompile = hc ? (PfnD3DCompile)GetProcAddress(hc, "D3DCompile") : nullptr;
+        if (!pCompile) { g_mfg.depthCaptureFailed.store(true, std::memory_order_release); return false; }
+
+        ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
+        HRESULT hr = pCompile(kDepthLinHlsl, sizeof(kDepthLinHlsl) - 1, "noexcuse_depthlin", nullptr, nullptr,
+                              "main", "cs_5_0", (1u << 15), 0, &cs, &err);
+        if (err) {
+            if (FAILED(hr) && g_mfg.log) g_mfg.log("[RDNA-MLFG] DEPTH-AWARE compile err: %s\n", (const char*)err->GetBufferPointer());
+            err->Release();
+        }
+        if (FAILED(hr) || !cs) { g_mfg.depthCaptureFailed.store(true, std::memory_order_release); return false; }
+
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+        ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        ranges[0].NumDescriptors = 1;
+        ranges[0].BaseShaderRegister = 0;
+        ranges[0].OffsetInDescriptorsFromTableStart = 0;
+        ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        ranges[1].NumDescriptors = 1;
+        ranges[1].BaseShaderRegister = 0;
+        ranges[1].OffsetInDescriptorsFromTableStart = 1;
+
+        D3D12_ROOT_PARAMETER rp[2] = {};
+        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rp[0].Constants = {0, 0, 6};
+        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[1].DescriptorTable = {2, ranges};
+        rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsd = {2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ID3DBlob* sig = nullptr; ID3DBlob* serr = nullptr;
+        hr = zero_touch::dynD3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &serr);
+        if (serr) serr->Release();
+        if (FAILED(hr) || !sig) { cs->Release(); g_mfg.depthCaptureFailed.store(true, std::memory_order_release); return false; }
+        hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_mfg.depthRootSig));
+        sig->Release();
+        if (FAILED(hr) || !g_mfg.depthRootSig) { cs->Release(); g_mfg.depthCaptureFailed.store(true, std::memory_order_release); return false; }
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = g_mfg.depthRootSig;
+        pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+        hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_mfg.depthPso));
+        cs->Release();
+        if (FAILED(hr) || !g_mfg.depthPso) { g_mfg.depthCaptureFailed.store(true, std::memory_order_release); return false; }
+
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = 16 * 2; // 16 rotating slices x (t0 rawDepth, u0 outLogZ)
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_mfg.depthHeap));
+        if (FAILED(hr) || !g_mfg.depthHeap) { g_mfg.depthCaptureFailed.store(true, std::memory_order_release); return false; }
+        g_mfg.depthDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    if (g_mfg.depthW != w || g_mfg.depthH != h || !g_mfg.depthRing[0]) {
+        g_mfg.depthValidFrames.store(0, std::memory_order_release);
+        g_mfg.depthCurSlot.store(-1, std::memory_order_release);
+        g_mfg.depthPrevSlot.store(-1, std::memory_order_release);
+        for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
+            if (g_mfg.depthRing[i]) { g_mfg.depthRing[i]->Release(); g_mfg.depthRing[i] = nullptr; }
+        }
+        D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
+        D3D12_RESOURCE_DESC td = {};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = w;
+        td.Height = h;
+        td.DepthOrArraySize = 1;
+        td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R16_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.depthRing[i])))) {
+                for (int j = 0; j < i; ++j) { g_mfg.depthRing[j]->Release(); g_mfg.depthRing[j] = nullptr; }
+                g_mfg.depthCaptureFailed.store(true, std::memory_order_release);
+                return false;
+            }
+        }
+        g_mfg.depthW = w;
+        g_mfg.depthH = h;
+    }
+    return true;
+}
+
+static void onPrepareDispatchDepth(const void* prepDesc) {
+    if (!prepDesc || !isDepthAwareWanted() || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return;
+    if (g_mfg.multiplier.load(std::memory_order_relaxed) <= 2) return;
+
+    const uint8_t* pr = (const uint8_t*)prepDesc;
+    auto* cl = *(ID3D12GraphicsCommandList* const*)(pr + 32);
+    const uint32_t renderW = *(const uint32_t*)(pr + 40);
+    const uint32_t renderH = *(const uint32_t*)(pr + 44);
+    const bool reset = (pr[68] != 0);
+    const float rawNear = *(const float*)(pr + 72);
+    const float rawFar  = *(const float*)(pr + 76);
+    auto* depthRes = *(ID3D12Resource* const*)(pr + 88);
+    const uint32_t depthFfxState = *(const uint32_t*)(pr + 128);
+    if (!cl || !depthRes || renderW < 64u || renderH < 64u) return;
+
+    D3D12_RESOURCE_DESC rd = depthRes->GetDesc();
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.SampleDesc.Count != 1 ||
+        (rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+        g_mfg.depthValidFrames.store(0, std::memory_order_release);
+        return;
+    }
+    const DXGI_FORMAT srvFmt = depthResourceToSrvFormat(rd.Format);
+    if (srvFmt == DXGI_FORMAT_UNKNOWN) {
+        if (!g_mfg.depthCaptureLogged && g_mfg.log) {
+            g_mfg.depthCaptureLogged = true;
+            g_mfg.log("[RDNA-MLFG] DEPTH-AWARE: unsupported depth format=%d -> silent fallback to calcPerspOcc\n", (int)rd.Format);
+        }
+        g_mfg.depthValidFrames.store(0, std::memory_order_release);
+        return;
+    }
+    const uint32_t capW = std::min<uint32_t>(renderW, (uint32_t)rd.Width);
+    const uint32_t capH = std::min<uint32_t>(renderH, rd.Height);
+    if (capW < 64u || capH < 64u) return;
+
+    ID3D12Device* dev = nullptr;
+    if (FAILED(depthRes->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return;
+
+    std::lock_guard<std::mutex> lk(g_mfg.depthMtx);
+    if (!ensureDepthCapturePipelineLocked(dev, capW, capH)) {
+        dev->Release();
+        return;
+    }
+
+    const uint32_t fgFlags = g_mfg.fgCreateFlags.load(std::memory_order_acquire);
+    const bool inverted = ((fgFlags & 0x8u) != 0u);
+    float zNear = (std::isfinite(rawNear) && rawNear > 1e-5f) ? rawNear : 0.1f;
+    float zFar  = (std::isfinite(rawFar)  && rawFar  > 1e-5f) ? rawFar  : 10000.0f;
+    if (zNear > zFar) std::swap(zNear, zFar);
+    const bool infinite = ((fgFlags & 0x10u) != 0u) || (zFar <= zNear * 1.01f) || (zFar > 1e8f);
+
+    const int writeSlot = (int)((g_mfg.depthWriteSeq++) % (uint32_t)EngineState::DEPTH_RING_SLOTS);
+    ID3D12Resource* outTex = g_mfg.depthRing[writeSlot];
+    const uint32_t slice = (g_mfg.depthSliceSeq++) & 15u;
+    const SIZE_T sliceCpu = g_mfg.depthHeap->GetCPUDescriptorHandleForHeapStart().ptr + (SIZE_T)(slice * 2u) * g_mfg.depthDescInc;
+    const UINT64 sliceGpu = g_mfg.depthHeap->GetGPUDescriptorHandleForHeapStart().ptr + (UINT64)(slice * 2u) * g_mfg.depthDescInc;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.Format = srvFmt;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    dev->CreateShaderResourceView(depthRes, &sv, {sliceCpu});
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
+    uv.Format = DXGI_FORMAT_R16_FLOAT;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    dev->CreateUnorderedAccessView(outTex, nullptr, &uv, {sliceCpu + g_mfg.depthDescInc});
+
+    const D3D12_RESOURCE_STATES origState = ffxStateToD3d12State(depthFfxState);
+    const bool needDepthTrans = ((origState & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0);
+
+    D3D12_RESOURCE_BARRIER bIn[2] = {};
+    UINT nIn = 0;
+    if (needDepthTrans) {
+        bIn[nIn].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[nIn++].Transition = {depthRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, origState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    }
+    bIn[nIn].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bIn[nIn++].Transition = {outTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    cl->ResourceBarrier(nIn, bIn);
+
+    ID3D12DescriptorHeap* heaps[1] = { g_mfg.depthHeap };
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetComputeRootSignature(g_mfg.depthRootSig);
+    cl->SetPipelineState(g_mfg.depthPso);
+    uint32_t nearBits = 0, farBits = 0;
+    memcpy(&nearBits, &zNear, sizeof(nearBits));
+    memcpy(&farBits,  &zFar,  sizeof(farBits));
+    const uint32_t linFlags = (inverted ? 1u : 0u) | (infinite ? 2u : 0u);
+    const uint32_t consts[6] = {capW, capH, nearBits, farBits, linFlags, 0u};
+    cl->SetComputeRoot32BitConstants(0, 6, consts, 0);
+    cl->SetComputeRootDescriptorTable(1, {sliceGpu});
+    cl->Dispatch((capW + 7u) / 8u, (capH + 7u) / 8u, 1);
+
+    D3D12_RESOURCE_BARRIER bOut[2] = {};
+    UINT nOut = 0;
+    bOut[nOut].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bOut[nOut++].Transition = {outTex, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+    if (needDepthTrans) {
+        bOut[nOut].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[nOut++].Transition = {depthRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, origState};
+    }
+    cl->ResourceBarrier(nOut, bOut);
+
+    const int prevCur = g_mfg.depthCurSlot.load(std::memory_order_relaxed);
+    g_mfg.depthPrevSlot.store(prevCur, std::memory_order_release);
+    g_mfg.depthCurSlot.store(writeSlot, std::memory_order_release);
+    const int prevValid = g_mfg.depthValidFrames.load(std::memory_order_relaxed);
+    g_mfg.depthValidFrames.store(reset ? 1 : std::min(prevValid + 1, 2), std::memory_order_release);
+
+    if (!g_mfg.depthCaptureLogged && g_mfg.log) {
+        g_mfg.depthCaptureLogged = true;
+        g_mfg.log("[RDNA-MLFG] DEPTH-AWARE: ACTIVE (Z-buffer capture %ux%u fmt=%d->srv=%d ffxState=0x%X inv=%d inf=%d near=%.3f far=%.1f)\n",
+            capW, capH, (int)rd.Format, (int)srvFmt, depthFfxState, inverted ? 1 : 0, infinite ? 1 : 0, zNear, zFar);
+    }
+    dev->Release();
+}
+
 static void releaseAllPresentObjects() {
+    releaseDepthCaptureResources();
     g_mfg.overlay.detachInputBlocker();
     releasePresentGpuResources();
     g_mfg.tele.releaseGpu(/*releaseTs=*/g_mfg.ctxPsos.empty());
@@ -2457,6 +2812,7 @@ static void finishDestroyContext(void* ctx) {
         // finished draining both Direct and Async Compute queues before finishDestroyContext() runs!
         if (allContextsGone) {
             releaseDiagInspectorLocked();
+            releaseDepthCaptureResources();
             g_mfg.tele.gpuTs.release();
         }
     }
@@ -2529,7 +2885,7 @@ static bool ensureMultiResourcesLocked(EngineState::ContextPsos* cp, bool needGh
 
         D3D12_DESCRIPTOR_RANGE srvRange = {};
         srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        srvRange.NumDescriptors = 7; // t1..t7
+        srvRange.NumDescriptors = 9; // t1..t7 + t8(depth0) + t9(depth1)
         srvRange.BaseShaderRegister = 1;
         srvRange.OffsetInDescriptorsFromTableStart = 0;
 
@@ -2577,7 +2933,7 @@ static bool ensureMultiResourcesLocked(EngineState::ContextPsos* cp, bool needGh
     if (cp->multiRootSig && !cp->multiHeap) {
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 16 * 16; // 16 rotating slices x 16 descriptors (u0..u7 + t1..t7)
+        hd.NumDescriptors = 16 * 20; // 16 rotating slices x 20 descriptors (u0..u7 + t1..t9)
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cp->multiHeap)))) {
             cp->multiDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -3952,13 +4308,43 @@ static bool tryFusedMultiDispatch(
     if (!activeMultiPso) return false;
 
     const uint32_t sliceIdx = (cp->multiSliceSeq++) & 15u;
-    const SIZE_T sliceCpu = cp->multiHeap->GetCPUDescriptorHandleForHeapStart().ptr + (SIZE_T)(sliceIdx * 16u) * inc;
-    const UINT64 sliceGpu = cp->multiHeap->GetGPUDescriptorHandleForHeapStart().ptr + (UINT64)(sliceIdx * 16u) * inc;
+    const SIZE_T sliceCpu = cp->multiHeap->GetCPUDescriptorHandleForHeapStart().ptr + (SIZE_T)(sliceIdx * 20u) * inc;
+    const UINT64 sliceGpu = cp->multiHeap->GetGPUDescriptorHandleForHeapStart().ptr + (UINT64)(sliceIdx * 20u) * inc;
 
     // 1. Copy u0 (ScratchBuffer) & t1..t7 directly from AMD's non-shader-visible CPU heap into our shader-visible slice!
     copyFn(cp->fgDevice, 1, {sliceCpu + 0u * inc}, {capU0}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     for (int k = 0; k < 7; ++k) {
         copyFn(cp->fgDevice, 1, {sliceCpu + (SIZE_T)(8 + k) * inc}, {capT[k]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+
+    // 1b. Bind t8 (depth0 = Frame 0 log2(z)) & t9 (depth1 = Frame 1 log2(z)) when Depth-Aware Z-buffer is ready!
+    bool depthReady = false;
+    if (isDepthAwareWanted() && g_mfg.depthValidFrames.load(std::memory_order_acquire) >= 2) {
+        std::lock_guard<std::mutex> dlk(g_mfg.depthMtx);
+        const int s0 = g_mfg.depthPrevSlot.load(std::memory_order_acquire);
+        const int s1 = g_mfg.depthCurSlot.load(std::memory_order_acquire);
+        if (g_mfg.depthDev == cp->fgDevice &&
+            s0 >= 0 && s0 < EngineState::DEPTH_RING_SLOTS &&
+            s1 >= 0 && s1 < EngineState::DEPTH_RING_SLOTS &&
+            g_mfg.depthRing[s0] && g_mfg.depthRing[s1])
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC dsv = {};
+            dsv.Format = DXGI_FORMAT_R16_FLOAT;
+            dsv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            dsv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            dsv.Texture2D.MipLevels = 1;
+            cp->fgDevice->CreateShaderResourceView(g_mfg.depthRing[s0], &dsv, {sliceCpu + 15u * inc});
+            cp->fgDevice->CreateShaderResourceView(g_mfg.depthRing[s1], &dsv, {sliceCpu + 16u * inc});
+            depthReady = true;
+            if (!g_mfg.depthMultiLogged && g_mfg.log) {
+                g_mfg.depthMultiLogged = true;
+                g_mfg.log("[RDNA-MLFG] DEPTH-AWARE: Bound t8/t9 logZ (%ux%u) into pass190_multi!\n", g_mfg.depthW, g_mfg.depthH);
+            }
+        }
+    }
+    if (!depthReady) {
+        copyFn(cp->fgDevice, 1, {sliceCpu + 15u * inc}, {capT[1]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        copyFn(cp->fgDevice, 1, {sliceCpu + 16u * inc}, {capT[1]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
 
     // 2. Create UAVs u1 (out0), u2..u5 (extraRing[s][0..3]), u6 (curHudRaw or dummy out0), u7 (ghostMaskBuf)
@@ -4012,8 +4398,8 @@ static bool tryFusedMultiDispatch(
     cl->ResourceBarrier(nB, bIn);
 
     // 4. Bind fused pass190_multi pipeline & execute ONE SINGLE DISPATCH for all N-1 frames!
-    //    b2 bit 0 = writeHudRaw, bit 1 = forceNoHudless (keeps rw_ghostMask & post-pass active on autoDisableHudless!)
-    const uint32_t multiFlags = (fuseHudRaw ? 1u : 0u) | (noHudlessNow ? 2u : 0u);
+    //    b2 bit 0 = writeHudRaw, bit 1 = forceNoHudless, bit 2 = depthValid (t8/t9 linear log2(z))
+    const uint32_t multiFlags = (fuseHudRaw ? 1u : 0u) | (noHudlessNow ? 2u : 0u) | (depthReady ? 4u : 0u);
     ID3D12DescriptorHeap* myHeaps[1] = { cp->multiHeap };
     setHeapsFn(cl, 1, myHeaps);
     setRootSigFn(cl, cp->multiRootSig);
