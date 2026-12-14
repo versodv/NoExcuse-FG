@@ -1234,6 +1234,208 @@ static int case_got_hudless_6x_pacing() {
     return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0) ? 23 : 0;
 }
 
+// =========================================================================
+// CASE 16: Standalone Dispatch-Only Direct-SwapChain MFG (larp.exe profile)
+//   - No AMD FfxFrameGenerationSwapChain (0x0003000x)
+//   - Direct CreateSwapChainForHwnd(BufferCount=2) -> bumped to 12
+//   - Hardware CopyResource G0 tracking + simulated dropped G0 hitch + ResizeBuffers + Overlay
+// =========================================================================
+static int case_standalone_direct_sc_larp_4x() {
+    writeIni("[Settings]\nFrameGenMode=4\nAutoVrrCap=2\nDirectSwapChainBuffers=1\nFpsCounter=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    // 1. Trigger ensureLoaded() via ffxQuery(GetVersions), matching larp.exe startup order
+    struct FfxQueryGetVersionsLocal {
+        ffxQueryDescHeader header;
+        uint64_t createDescType;
+        void* device;
+        uint64_t* outputCount;
+        uint64_t* versionIds;
+        const char** versionNames;
+    };
+    uint64_t verCnt = 0;
+    FfxQueryGetVersionsLocal qv = {};
+    qv.header.type = 0x00000004ULL;
+    qv.createDescType = 0x00020001ULL;
+    qv.device = env.dev;
+    qv.outputCount = &verCnt;
+    g_api.query(nullptr, &qv.header);
+
+    // 2. Host creates its own raw DXGI SwapChain with BufferCount=2 (NO AMD FfxFrameGenerationSwapChain!)
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = W; sd.Height = H; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    IDXGISwapChain1* sc1 = nullptr;
+    HRESULT hrSc = env.fac->CreateSwapChainForHwnd(env.cq, env.hwnd, &sd, nullptr, nullptr, &sc1);
+    if (FAILED(hrSc) || !sc1) {
+        printf("[CASE16 standalone_direct_sc_larp_4x] CreateSwapChainForHwnd FAILED hr=0x%08lX\n", (unsigned long)hrSc);
+        env.cleanup();
+        return 24;
+    }
+    IDXGISwapChain4* sc4 = nullptr;
+    sc1->QueryInterface(IID_PPV_ARGS(&sc4));
+    sc1->Release();
+    if (!sc4) { env.cleanup(); return 24; }
+
+    DXGI_SWAP_CHAIN_DESC1 actualSd = {};
+    sc4->GetDesc1(&actualSd);
+    const UINT proxyCreateBufs = actualSd.BufferCount;
+    UINT actualMaxLat = 0;
+    sc4->GetMaximumFrameLatency(&actualMaxLat);
+
+    // 3. Create FG context (0x00020001) directly without any SwapChain context
+    ffxCreateBackendDX12Desc be = {};
+    be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL;
+    fgD.header.pNext = &be.header;
+    fgD.flags = (1u << 1);
+    fgD.displaySize = {W, H};
+    fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    ffxReturnCode_t fgRc = g_api.create(&g_fgCtx, &fgD.header, nullptr);
+    if (fgRc != 0 || !g_fgCtx) {
+        printf("[CASE16 standalone_direct_sc_larp_4x] FG create FAILED rc=%u\n", fgRc);
+        sc4->Release(); env.cleanup();
+        return 24;
+    }
+
+    ID3D12Resource* d       = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv      = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* realTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* genTex  = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+    // Separate presenter command allocator + list (mirrors larp.exe's dedicated presenter CL!)
+    ID3D12CommandAllocator* presCa = nullptr;
+    ID3D12GraphicsCommandList* presCl = nullptr;
+    env.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&presCa));
+    env.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, presCa, nullptr, IID_PPV_ARGS(&presCl));
+    presCl->Close();
+
+    std::vector<uint8_t> realImg(W * H * 4);
+    for (uint32_t i = 0; i < W * H; i++) { realImg[i*4+0]=90; realImg[i*4+1]=130; realImg[i*4+2]=170; realImg[i*4+3]=255; }
+    env.uploadRgba8(realTex, W, H, D3D12_RESOURCE_STATE_COMMON, realImg);
+
+    auto copyAndPresent = [&](ID3D12Resource* srcTex) -> HRESULT {
+        UINT idx = sc4->GetCurrentBackBufferIndex();
+        ID3D12Resource* bb = nullptr;
+        HRESULT hrB = sc4->GetBuffer(idx, IID_PPV_ARGS(&bb));
+        if (FAILED(hrB) || !bb) return hrB;
+        presCa->Reset();
+        presCl->Reset(presCa, nullptr);
+        D3D12_RESOURCE_BARRIER b1[2] = {};
+        b1[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b1[0].Transition = {srcTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        b1[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b1[1].Transition = {bb, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST};
+        presCl->ResourceBarrier(2, b1);
+        presCl->CopyResource(bb, srcTex);
+        D3D12_RESOURCE_BARRIER b2[2] = {};
+        b2[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b2[0].Transition = {srcTex, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+        b2[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b2[1].Transition = {bb, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT};
+        presCl->ResourceBarrier(2, b2);
+        presCl->Close();
+        ID3D12CommandList* lists[1] = { presCl };
+        env.cq->ExecuteCommandLists(1, lists);
+        env.waitQueue(env.cq);
+        bb->Release();
+        return sc4->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+    };
+
+    bool failed = false;
+    UINT resizeBufs = 0;
+    for (int f = 1; f <= 24; f++) {
+        if (f == 18) {
+            env.waitQueue(env.cq);
+            HRESULT hrR = sc4->ResizeBuffers(2, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+            if (FAILED(hrR)) { printf("  [FAIL] ResizeBuffers hr=0x%08lX\n", (unsigned long)hrR); failed = true; break; }
+            DXGI_SWAP_CHAIN_DESC1 rsd = {};
+            sc4->GetDesc1(&rsd);
+            resizeBufs = rsd.BufferCount;
+        }
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = sc4;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.flags = 0x8u;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, (uint64_t)f, W, H, d, mv, W, H, f == 1 || f == 18);
+
+        // Standalone ffxDispatch(0x00020003) directly on game CL (larp.exe fsrfg::generate)
+        env.ca->Reset();
+        env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER bIn[2] = {};
+        bIn[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[0].Transition = {realTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        bIn[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[1].Transition = {genTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        env.cl->ResourceBarrier(2, bIn);
+
+        FfxDispatchFG fd = {};
+        fd.header.type = 0x00020003ULL;
+        fd.commandList = env.cl;
+        fd.presentColor = mkRes(realTex, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        fd.outputs[0]   = mkRes(genTex,  W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 2, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        fd.numGeneratedFrames = 1;
+        fd.reset = (f == 1 || f == 18);
+        fd.backbufferTransferFunction = 0;
+        fd.minMaxLuminance[0] = 0.0f; fd.minMaxLuminance[1] = 1000.0f;
+        fd.generationRect = {0, 0, (int)W, (int)H};
+        fd.frameID = (uint64_t)f;
+        ffxReturnCode_t dRc = g_api.dispatch(&g_fgCtx, &fd.header);
+
+        D3D12_RESOURCE_BARRIER bOut[2] = {};
+        bOut[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[0].Transition = {realTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+        bOut[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[1].Transition = {genTex, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+        env.cl->ResourceBarrier(2, bOut);
+        env.cl->Close();
+        ID3D12CommandList* dLists[1] = { env.cl };
+        env.cq->ExecuteCommandLists(1, dLists);
+        env.waitQueue(env.cq);
+        if (dRc != 0) { printf("  [FAIL] ffxDispatch FG frame %d rc=%u\n", f, dRc); failed = true; break; }
+
+        // Frame 12: simulate larp.exe dropping a late G0 frame (presents ONLY R_n!)
+        if (f != 12) {
+            if (FAILED(copyAndPresent(genTex))) { printf("  [FAIL] G0 Present frame %d\n", f); failed = true; break; }
+        }
+        if (FAILED(copyAndPresent(realTex))) { printf("  [FAIL] R_n Present frame %d\n", f); failed = true; break; }
+        Sleep(8);
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    presCl->Release(); presCa->Release();
+    genTex->Release(); realTex->Release(); d->Release(); mv->Release();
+    g_api.destroy(&g_fgCtx, nullptr);
+    sc4->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasDirectSc  = (log.find("DIRECT-SC") != std::string::npos);
+    const bool hasDedQ      = (log.find("Created dedicated HIGH-priority direct present queue") != std::string::npos);
+    const bool hasProxySc   = (log.find("Attached DirectProxySwapChain=") != std::string::npos);
+    const bool hasBypass    = (log.find("Direct presCl HIGH-priority queue bypass ACTIVE") != std::string::npos);
+    const bool hasReal12    = (log.find("realBufs=12 maxLat=1->12 (hr=0x00000000)") != std::string::npos);
+    const bool hasResize12  = (log.find("ResizeBuffers(2->12,") != std::string::npos);
+    const bool hasQueueHook = (log.find("Hooked direct SwapChain queue") != std::string::npos);
+    const bool hasLive4x    = (log.find("MFG LIVE 4x") != std::string::npos);
+    printf("[CASE16 standalone_direct_sc_larp_4x] proxyBufs=%u->%u maxLat=%u directSc=%d dedQ=%d proxySc=%d bypass=%d real12=%d resize12=%d qHook=%d live4x=%d devRem=0x%08lX\n",
+           proxyCreateBufs, resizeBufs, actualMaxLat, hasDirectSc ? 1 : 0, hasDedQ ? 1 : 0, hasProxySc ? 1 : 0,
+           hasBypass ? 1 : 0, hasReal12 ? 1 : 0, hasResize12 ? 1 : 0, hasQueueHook ? 1 : 0, hasLive4x ? 1 : 0, (unsigned long)devRem);
+    return (failed || FAILED(devRem) || proxyCreateBufs != 2u || resizeBufs != 2u || actualMaxLat < 8u ||
+            !hasDirectSc || !hasDedQ || !hasProxySc || !hasBypass || !hasReal12 || !hasResize12 || !hasQueueHook || !hasLive4x) ? 24 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -1277,6 +1479,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "rdna2_1080p_50pct_fallback") == 0)     return case_rdna2_1080p_50pct_fallback();
         if (strcmp(c, "cp2077_async_broken_hudless_6x") == 0) return case_cp2077_async_broken_hudless_6x();
         if (strcmp(c, "got_hudless_6x_pacing") == 0)          return case_got_hudless_6x_pacing();
+        if (strcmp(c, "standalone_direct_sc_larp_4x") == 0)   return case_standalone_direct_sc_larp_4x();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -1298,9 +1501,10 @@ int main(int argc, char** argv) {
         "rdna2_fast_hotswap_reset_1440p",
         "rdna2_1080p_50pct_fallback",
         "cp2077_async_broken_hudless_6x",
-        "got_hudless_6x_pacing"
+        "got_hudless_6x_pacing",
+        "standalone_direct_sc_larp_4x"
     };
-    printf("=== NoExcuse v1.5.6 Cross-Engine Stress Suite (15 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse v1.5.6 Cross-Engine Stress Suite (16 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

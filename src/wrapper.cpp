@@ -791,6 +791,12 @@ static void ensureLoaded() {
 
             // Install uniform 1/N pacer & zero-stall instant reset hook in AMD ML Interpolation Thread (5/5 copies)
             mfg::installAmdPacerHook(g_origDll);
+
+            // Install persistent IDXGIFactory2::CreateSwapChainForHwnd hook for standalone-dispatch hosts
+            // (e.g. LarpCity GTA 6 `larp.exe`) that do not create an AMD FfxFrameGenerationSwapChain.
+            if (!g_zeroTouchMode) {
+                mfg::installDirectDxgiFactoryHook();
+            }
         }
 
         g_origCreateContext  = (PFN_ffxCreateContext) GetProcAddress(g_origDll, "ffxCreateContext");
@@ -1562,6 +1568,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
 
     // ffxCreateContextDescFrameGeneration layout: header(16) + flags(4) + displaySize{w(4),h(4)} + maxRenderSize{w(4),h(4)}
+    const uint32_t fgFlags  = *(const uint32_t*)((const uint8_t*)fgDesc + 16);
     const uint32_t dispW    = *(const uint32_t*)((const uint8_t*)fgDesc + 20);
     const uint32_t dispH    = *(const uint32_t*)((const uint8_t*)fgDesc + 24);
     const uint32_t maxRendW = *(const uint32_t*)((const uint8_t*)fgDesc + 28);
@@ -1590,8 +1597,8 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             smData.HighestShaderModel = (D3D_SHADER_MODEL)0x66;
             hrSm = dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData));
         }
-        logMsg("[RDNA-MLFG] Device ShaderModel probe: hr=0x%08lX HighestSM=0x%X display=%ux%u\n",
-            hrSm, (unsigned)smData.HighestShaderModel, dispW, dispH);
+        logMsg("[RDNA-MLFG] Device ShaderModel probe: hr=0x%08lX HighestSM=0x%X display=%ux%u fgFlags=0x%X\n",
+            hrSm, (unsigned)smData.HighestShaderModel, dispW, dispH, fgFlags);
     }
     g_gpuPath = detectGpuPath(dev);
 
@@ -1886,12 +1893,14 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
     }
     if (fgCfgNode) {
         const uint8_t* raw = (const uint8_t*)fgCfgNode;
+        void* scPtr = *(void* const*)(raw + 16);
         bool fgEn = raw[56] != 0;
         bool asyncW = raw[57] != 0;
         void* pCb = *(void* const*)(raw + 24);
         void* hudRes = *(void* const*)(raw + 64);
         bool onlyGen = raw[116] != 0;
         uint32_t origFlags = *(const uint32_t*)(raw + 112);
+        if (scPtr) mfg::onConfigureSwapChain(scPtr);
         mfg::maybeTickHudlessSelfHeal(false);
         bool modAsync   = (forceSync == 1 && asyncW);
         bool modFlags   = (g_cfgDebugPacingLines && ((origFlags & 0x10u) == 0));
@@ -1912,10 +1921,15 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
         mfg::onConfigureFg(fgEn, pCb != nullptr);
         mfg::onTeleFgConfigure(asyncW && !modAsync, hudRes != nullptr && !modHudless, hudRes != nullptr);
         int cIdx = g_cfgLogCount.fetch_add(1, std::memory_order_relaxed);
-        if (cIdx < 8) {
-            logMsg("[RDNA-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d flags=0x%X presentCb=%p hudless=%p onlyGen=%d forceSync=%d disableHudless=%d\n",
-                fgEn ? 1 : 0, asyncW ? 1 : 0, origFlags, pCb, hudRes, onlyGen ? 1 : 0, forceSync, modHudless ? 1 : 0);
-            if (cIdx == 0 && fgEn && hudRes) {
+        static std::atomic<int> sLastHudState{-1};
+        const int curHudState = (fgEn && hudRes != nullptr) ? 1 : 0;
+        const int prevHudState = sLastHudState.exchange(curHudState, std::memory_order_relaxed);
+        const bool hudTransitioned = (prevHudState != -1 && prevHudState != curHudState);
+        if (cIdx < 8 || hudTransitioned) {
+            logMsg("[RDNA-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d flags=0x%X sc=%p presentCb=%p hudless=%p onlyGen=%d forceSync=%d disableHudless=%d%s\n",
+                fgEn ? 1 : 0, asyncW ? 1 : 0, origFlags, scPtr, pCb, hudRes, onlyGen ? 1 : 0, forceSync, modHudless ? 1 : 0,
+                hudTransitioned ? " [HUDLESS-CHANGE]" : "");
+            if ((cIdx == 0 || hudTransitioned) && fgEn && hudRes) {
                 auto* hr = (ID3D12Resource*)hudRes;
                 D3D12_RESOURCE_DESC rd = hr->GetDesc();
                 const uint32_t* ffx = (const uint32_t*)(raw + 72);
@@ -2147,6 +2161,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
         // by the OS and CRT/winmm/mutexes may be locked or torn down — never acquire locks or call winmm!
         if (lpReserved == nullptr) {
             if (g_zeroTouchMode) zero_touch::uninstall();
+            mfg::uninstallDirectDxgiFactoryHook();
             mfg::OverlayInputBlocker::instance().detachAll();
             mfg::flushPendingIniSave(true);
             mfg::flushSessionBenchmark("dll-detach");

@@ -654,7 +654,8 @@ public:
     bool pollInput(
         HWND gameHwnd, OverlaySettings& cfg, int detectedMonHz,
         bool* outToggleBench = nullptr, bool telemetryEnabled = true, bool* outCollectLog = nullptr,
-        int backendArchGen = 0, int activeRdna2Int8 = -1, int activeNeuralScalePct = 0)
+        int backendArchGen = 0, int activeRdna2Int8 = -1, int activeNeuralScalePct = 0,
+        bool disableF9F10QuickSwitch = false)
     {
         if (outToggleBench) *outToggleBench = false;
         if (outCollectLog)  *outCollectLog = false;
@@ -754,9 +755,10 @@ public:
 
         // Global quick-switch hotkeys (work even with menu closed, showing 2.8s toast)
         // F12=DFG, F9=2X, F10=3X, F11=4X, Shift+F10=5X, Shift+F11=6X
+        // On hosts that bind F9/F10 to their own HUD/settings menu (e.g. larp.exe), keep F9/F10 untouched.
         const bool trigF12 = (m_menuVk != VK_F12 && m_fpsCounterVk != VK_F12) && rising(VK_F12, m_prevF12);
-        const bool trigF9  = (m_menuVk != VK_F9  && m_fpsCounterVk != VK_F9)  && rising(VK_F9,  m_prevF9);
-        const bool trigF10 = (m_menuVk != VK_F10 && m_fpsCounterVk != VK_F10) && rising(VK_F10, m_prevF10);
+        const bool trigF9  = !disableF9F10QuickSwitch && (m_menuVk != VK_F9  && m_fpsCounterVk != VK_F9)  && rising(VK_F9,  m_prevF9);
+        const bool trigF10 = !disableF9F10QuickSwitch && (m_menuVk != VK_F10 && m_fpsCounterVk != VK_F10) && rising(VK_F10, m_prevF10);
         const bool trigF11 = (m_menuVk != VK_F11 && m_fpsCounterVk != VK_F11) && rising(VK_F11, m_prevF11);
         const bool needShift = trigF10 || trigF11 || (m_menuOpen && !menuJustOpened);
         const bool shiftHeld = needShift && ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);

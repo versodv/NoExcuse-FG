@@ -605,6 +605,78 @@ struct EngineState {
     // and actual DXGI SwapChain buffer count after fallback-aware creation/resize.
     std::atomic<int>     lastKnownTransferFunc{-1};
     std::atomic<UINT>    actualRealBufCount{MIN_REAL_SWAPCHAIN_BUFFERS};
+
+    // Standalone / Dispatch-Only Direct-SwapChain MFG mode (e.g. LarpCity GTA 6 `larp.exe`):
+    // Active ONLY when the host creates its own DXGI SwapChain without AMD's FfxFrameGenerationSwapChain (0x0003000x).
+    // Automatically hands off cleanly if a WRAP_DX12 / FOR_HWND_DX12 SwapChain is created later.
+    std::atomic<bool>    directSwapChainMode{false};
+    bool                 isLarpHost = false;
+    bool                 larpPostHudActive = false;
+    bool                 directAddedWaitableFlag = false;
+    int                  directBufBumpCfg = 0; // 0=auto (safe whitelist), 1=force 12 buffers, -1=disable bump
+    void**               directFactoryVt = nullptr;
+    std::atomic<bool>    directFactoryHookInstalled{false};
+    ID3D12CommandQueue*  directGameQueue = nullptr;    // Host's 3D queue (when SwapChain uses our dedicated HIGH-priority presentQueue)
+    ID3D12CommandQueue*  directStagingQueue = nullptr; // Dedicated staging queue: runs presCl_G0/presCl_Rn + proxy->stage copies so Wait(Frame N+1) NEVER stalls dedicatedPresentQ!
+    ID3D12Fence*         directSyncFence = nullptr;    // Cross-queue GPU fence: directGameQueue <-> directStagingQueue <-> asyncPacerThread
+    std::atomic<UINT64>  directSyncFenceVal{0};
+    IDXGISwapChain4*     directProxySC = nullptr;      // Active DirectProxySwapChain wrapper (non-owning; host holds COM ref)
+    std::mutex           presentQueueMtx;              // Leaf lock serializing dedicatedPresentQ submissions & origPresent
+    std::mutex           stagingQueueMtx;              // Leaf lock serializing directStagingQueue submissions
+    static constexpr int STAGING_CMD_SLOTS = 16;
+    ID3D12CommandAllocator*    stagingCmdAlloc[STAGING_CMD_SLOTS] = {};
+    ID3D12GraphicsCommandList* stagingCmdList[STAGING_CMD_SLOTS] = {};
+    UINT64                     stagingCmdFenceVal[STAGING_CMD_SLOTS] = {};
+    uint32_t                   stagingCmdIdx = 0;
+    ID3D12Fence*               stagingCmdFence = nullptr;
+    UINT64                     stagingCmdFenceSeq = 0;
+    HANDLE                     stagingCmdFenceEv = nullptr;
+    std::atomic<ID3D12Resource*> directProxyBufTable[16]{};
+    std::atomic<uint32_t>        directProxyBufCount{0};
+    struct DirectPresClTag {
+        std::atomic<ID3D12GraphicsCommandList*> cl{nullptr};
+        std::atomic<int> kind{0}; // 0=none, 1=G0, 2=R_n
+    };
+    static constexpr int DIRECT_PRES_CL_CAP = 32;
+    DirectPresClTag      directPresClTags[DIRECT_PRES_CL_CAP]{};
+    std::atomic<UINT64>  directLastGenFrameFence{0};
+    std::atomic<bool>    directHaveGenFenceForReal{false};
+    std::atomic<bool>    directPresClRedirected{false};
+    std::atomic<bool>    directPresClBypassLogged{false};
+
+    using PfnQueueExecCl = void (STDMETHODCALLTYPE *)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+    using PfnClCopyRes   = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*);
+    void**                        hookedDirectQueueVt = nullptr;
+    std::atomic<PfnQueueExecCl>   origDirectQueueExecCl{nullptr};
+    struct ClCopyOverride {
+        void** vt = nullptr;
+        std::atomic<PfnClCopyRes> orig{nullptr};
+    };
+    static constexpr int          MAX_CL_COPY_OVERRIDES = 32;
+    ClCopyOverride                clCopyOverrides[MAX_CL_COPY_OVERRIDES]{};
+    std::atomic<int>              clCopyOverrideCount{0};
+    std::atomic<PfnClCopyRes>     origDirectCopyRes{nullptr};
+    std::mutex                    directCopyMtx;
+    static constexpr int          DIRECT_GEN_OUT_CAP = 8;
+    std::atomic<ID3D12Resource*>  directGenOutRing[DIRECT_GEN_OUT_CAP]{};
+    std::atomic<uint32_t>         directGenOutWrite{0};
+    std::atomic<ID3D12Resource*>  directPendingGenBb{nullptr};
+    std::atomic<bool>             directCopyTrackerActive{false};
+    std::atomic<uint64_t>         directG0MatchedCount{0};
+
+    // Direct-mode 1/N uniform frame pacing & base-frame timing (presenter & game thread)
+    int64_t              directPrevG0Qpc = 0;
+    int64_t              directPrevRealBaseQpc = 0;
+    int64_t              directG0PeriodRing[10] = {};
+    int                  directG0RingIdx = 0;
+    int                  directG0RingCount = 0;
+    int64_t              directRealTargetQpc = 0;
+    double               directRealMaxWaitMs = 0.0;
+    bool                 directHaveRealTarget = false;
+    int64_t              directPrevRealTickQpc = 0;
+    int64_t              directVrrNextQpc = 0;
+    std::atomic<float>   directEmaVrrWaitMs{0.0f};
+    bool                 directFmtWarnLogged = false;
 };
 
 static EngineState g_mfg;
@@ -1265,10 +1337,36 @@ static void initEngine(
     g_mfg.hudFixEnabled = (GetPrivateProfileIntA("Settings", "HudFix", 1, iniPath.c_str()) != 0);
     g_mfg.highPrioPresentQueue = (GetPrivateProfileIntA("Settings", "HighPriorityPresentQueue", 1, iniPath.c_str()) != 0);
     g_mfg.tearFreeMailbox.store(GetPrivateProfileIntA("Settings", "TearFree", 0, iniPath.c_str()) != 0, std::memory_order_release);
+    {
+        g_mfg.isLarpHost = false;
+        g_mfg.larpPostHudActive = false;
+        if (!exePath.empty()) {
+            const char* base = exePath.c_str();
+            for (const char* p = base; *p; ++p) {
+                if (*p == '\\' || *p == '/') base = p + 1;
+            }
+            if (_stricmp(base, "larp.exe") == 0) g_mfg.isLarpHost = true;
+        }
+        if (g_mfg.isLarpHost) {
+            char hbuf[16] = {};
+            bool larpHudOff = false;
+            if (GetEnvironmentVariableA("LARP_FG_HUDLESS", hbuf, sizeof(hbuf)) > 0) {
+                larpHudOff = (strcmp(hbuf, "0") == 0 || _stricmp(hbuf, "false") == 0 || _stricmp(hbuf, "off") == 0);
+            }
+            g_mfg.larpPostHudActive = !larpHudOff;
+        }
+        char dbuf[16] = {};
+        if (GetEnvironmentVariableA("MLFG_DIRECT_SC_BUFFERS", dbuf, sizeof(dbuf)) > 0) {
+            g_mfg.directBufBumpCfg = atoi(dbuf);
+        } else {
+            g_mfg.directBufBumpCfg = GetPrivateProfileIntA("Settings", "DirectSwapChainBuffers", 0, iniPath.c_str());
+        }
+    }
     if (g_mfg.log) {
-        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d\n",
+        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d DirectBufBump=%d IsLarp=%d LarpPostHud=%d\n",
             g_mfg.highPrioPresentQueue ? 1 : 0,
-            g_mfg.tearFreeMailbox.load(std::memory_order_relaxed) ? 1 : 0);
+            g_mfg.tearFreeMailbox.load(std::memory_order_relaxed) ? 1 : 0,
+            g_mfg.directBufBumpCfg, g_mfg.isLarpHost ? 1 : 0, g_mfg.larpPostHudActive ? 1 : 0);
     }
     g_mfg.overlay.setInputBlockEnabled(blockInputInMenu);
     {
@@ -1440,6 +1538,9 @@ static void flushSessionBenchmark(const char* reason) { g_mfg.tele.flushSessionR
 static void onConfigureFg(bool enabled, bool hasPresentCb) {
     bool prev = g_mfg.fgConfiguredEnabled.exchange(enabled, std::memory_order_acq_rel);
     g_mfg.hasPresentCb.store(hasPresentCb, std::memory_order_release);
+    if (g_mfg.larpPostHudActive && enabled && !g_mfg.rawHudlessAttached.load(std::memory_order_acquire)) {
+        g_mfg.hudlessGuardStatus.store(4, std::memory_order_release); // HUD-FIX active
+    }
     if (enabled && !prev) {
         // Clean phase resync whenever FG transitions OFF -> ON (e.g. leaving pause menu / loading screen)
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
@@ -1721,9 +1822,34 @@ static void releasePresentGpuResources() {
     g_mfg.lastOutPresentQpc = 0;
     g_mfg.cachedBbValid = false;
     g_mfg.lastSeenDispatchSeq.store(g_mfg.dispatchedFrameSeq.load(std::memory_order_acquire), std::memory_order_release);
+    g_mfg.directPendingGenBb.store(nullptr, std::memory_order_release);
+    g_mfg.directCopyTrackerActive.store(false, std::memory_order_release);
+    g_mfg.directPrevG0Qpc = 0;
+    g_mfg.directPrevRealBaseQpc = 0;
+    g_mfg.directG0RingIdx = 0;
+    g_mfg.directG0RingCount = 0;
+    g_mfg.directHaveRealTarget = false;
+    g_mfg.directRealTargetQpc = 0;
+    g_mfg.directRealMaxWaitMs = 0.0;
+    g_mfg.directPrevRealTickQpc = 0;
+    g_mfg.directVrrNextQpc = 0;
+    g_mfg.directFmtWarnLogged = false;
+}
+
+static void unhookDirectQueueLocked() {
+    if (g_mfg.hookedDirectQueueVt) {
+        auto origFn = g_mfg.origDirectQueueExecCl.load(std::memory_order_acquire);
+        DWORD oldP = 0;
+        if (origFn && VirtualProtect(&g_mfg.hookedDirectQueueVt[10], sizeof(void*), PAGE_READWRITE, &oldP)) {
+            InterlockedExchangePointer(&g_mfg.hookedDirectQueueVt[10], (void*)origFn);
+            VirtualProtect(&g_mfg.hookedDirectQueueVt[10], sizeof(void*), oldP, &oldP);
+        }
+        g_mfg.hookedDirectQueueVt = nullptr;
+    }
 }
 
 static void unhookSwapChainsLocked() {
+    unhookDirectQueueLocked();
     if (g_mfg.hookedProxyVt) {
         DWORD oldP = 0;
         if (VirtualProtect(g_mfg.hookedProxyVt, 24 * sizeof(void*), PAGE_READWRITE, &oldP)) {
@@ -1797,6 +1923,23 @@ static void releaseAllPresentObjects() {
     g_mfg.paceFenceSeq = 0;
     if (g_mfg.presentDev)   { g_mfg.presentDev->Release();   g_mfg.presentDev = nullptr; }
     if (g_mfg.presentQueue) { g_mfg.presentQueue->Release(); g_mfg.presentQueue = nullptr; }
+    for (int i = 0; i < EngineState::STAGING_CMD_SLOTS; ++i) {
+        if (g_mfg.stagingCmdList[i])  { g_mfg.stagingCmdList[i]->Release();  g_mfg.stagingCmdList[i] = nullptr; }
+        if (g_mfg.stagingCmdAlloc[i]) { g_mfg.stagingCmdAlloc[i]->Release(); g_mfg.stagingCmdAlloc[i] = nullptr; }
+        g_mfg.stagingCmdFenceVal[i] = 0;
+    }
+    if (g_mfg.stagingCmdFence)   { g_mfg.stagingCmdFence->Release();   g_mfg.stagingCmdFence = nullptr; }
+    if (g_mfg.stagingCmdFenceEv) { CloseHandle(g_mfg.stagingCmdFenceEv); g_mfg.stagingCmdFenceEv = nullptr; }
+    g_mfg.stagingCmdFenceSeq = 0;
+    g_mfg.stagingCmdIdx = 0;
+    if (g_mfg.directStagingQueue) { g_mfg.directStagingQueue->Release(); g_mfg.directStagingQueue = nullptr; }
+    if (g_mfg.directSyncFence) { g_mfg.directSyncFence->Release(); g_mfg.directSyncFence = nullptr; }
+    g_mfg.directSyncFenceVal.store(0, std::memory_order_release);
+    g_mfg.directLastGenFrameFence.store(0, std::memory_order_release);
+    g_mfg.directHaveGenFenceForReal.store(false, std::memory_order_release);
+    g_mfg.directPresClRedirected.store(false, std::memory_order_release);
+    if (g_mfg.directGameQueue) { g_mfg.directGameQueue->Release(); g_mfg.directGameQueue = nullptr; }
+    g_mfg.directAddedWaitableFlag = false;
     g_mfg.realSC = nullptr;
     g_mfg.proxySC = nullptr;
     g_mfg.scContext = nullptr;
@@ -2288,6 +2431,23 @@ static void finishDestroyContext(void* ctx) {
             g_mfg.hudlessGuardOkStreak = 0;
             g_mfg.autoDisableHudless.store(false, std::memory_order_release);
             g_mfg.hudlessGuardStatus.store(0, std::memory_order_release);
+            if (g_mfg.directSwapChainMode.load(std::memory_order_acquire)) {
+                {
+                    std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+                    g_mfg.presentQueueFifo.clear();
+                    g_mfg.phaseSkipNextGen = false;
+                    g_mfg.phaseInvertStreak = 0;
+                }
+                for (int i = 0; i < EngineState::DIRECT_GEN_OUT_CAP; ++i) {
+                    g_mfg.directGenOutRing[i].store(nullptr, std::memory_order_relaxed);
+                }
+                g_mfg.directPendingGenBb.store(nullptr, std::memory_order_release);
+                g_mfg.directCopyTrackerActive.store(false, std::memory_order_release);
+                g_mfg.directHaveRealTarget = false;
+                g_mfg.directPrevG0Qpc = 0;
+                g_mfg.directG0RingCount = 0;
+                g_mfg.directVrrNextQpc = 0;
+            }
         }
     }
     if (toRelease || allContextsGone) {
@@ -2831,7 +2991,7 @@ static bool ensureHudRawTextures(ID3D12Device* dev) {
 
 static bool hudFixWanted() {
     return g_mfg.hudFixEnabled && !g_mfg.hudFixFailed && g_mfg.extraUavCapable &&
-           g_mfg.hasPresentCb.load(std::memory_order_acquire);
+           (g_mfg.hasPresentCb.load(std::memory_order_acquire) || g_mfg.larpPostHudActive);
 }
 
 static void submitHudFix(ID3D12Resource* bb0, int slot, int cnt) {
@@ -3765,9 +3925,10 @@ static bool tryFusedMultiDispatch(
     const bool hasT7 = (capT[6] != 0);
     if (!hasT7) capT[6] = capT[1]; // safe valid dummy SRV when HUDLess=NO
 
+    const bool postHudComposited = g_mfg.hasPresentCb.load(std::memory_order_acquire) || g_mfg.larpPostHudActive;
     // Decide HUDLess=YES vs HUDLess=NO BEFORE lazy resource & PSO creation!
     const bool noHudlessNow = (!hasT7 || !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire)) &&
-                              !g_mfg.hasPresentCb.load(std::memory_order_acquire);
+                              !postHudComposited;
 
     if (!ensureMultiResources(cp, noHudlessNow)) return false;
     if (noHudlessNow && !cp->ghostMaskBuf) return false;
@@ -3937,7 +4098,8 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
         else if (cp && cp->set8k.psoStock190 && g_mfg.curClPso == cp->set8k.psoStock190) ps = &cp->set8k;
         if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult <= 2) {
             const bool noHudlessNow = !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
-                                      !g_mfg.hasPresentCb.load(std::memory_order_acquire);
+                                      !g_mfg.hasPresentCb.load(std::memory_order_acquire) &&
+                                      !g_mfg.larpPostHudActive;
             auto psoFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetPSO.load(std::memory_order_acquire)
                                           : g_mfg.origSetPSO.load(std::memory_order_relaxed);
             ID3D12PipelineState* psoT50 = nullptr;
@@ -4889,6 +5051,553 @@ static void diagMaybeFlushPixDiff() {
 }
 
 // ============================================================================
+// Standalone / Dispatch-Only Direct-SwapChain Helpers (e.g. larp.exe)
+// ============================================================================
+static inline bool isSafeDirectBufBumpHost() {
+    if (g_mfg.directBufBumpCfg > 0) return true;
+    if (g_mfg.directBufBumpCfg < 0) return false;
+    return g_mfg.isLarpHost;
+}
+
+static inline void recordDirectGenOut(ID3D12Resource* out0) {
+    if (!out0) return;
+    for (int i = 0; i < EngineState::DIRECT_GEN_OUT_CAP; ++i) {
+        if (g_mfg.directGenOutRing[i].load(std::memory_order_relaxed) == out0) return;
+    }
+    uint32_t w = g_mfg.directGenOutWrite.fetch_add(1, std::memory_order_relaxed) % EngineState::DIRECT_GEN_OUT_CAP;
+    g_mfg.directGenOutRing[w].store(out0, std::memory_order_release);
+}
+
+static inline bool isDirectProxyBuf(ID3D12Resource* r) {
+    if (!r) return false;
+    const uint32_t cnt = std::min<uint32_t>(g_mfg.directProxyBufCount.load(std::memory_order_acquire), 16u);
+    for (uint32_t i = 0; i < cnt; ++i) {
+        if (g_mfg.directProxyBufTable[i].load(std::memory_order_relaxed) == r) return true;
+    }
+    return false;
+}
+
+static inline void tagDirectPresCl(ID3D12GraphicsCommandList* cl, int kind) {
+    if (!cl || kind == 0) return;
+    for (int i = 0; i < EngineState::DIRECT_PRES_CL_CAP; ++i) {
+        if (g_mfg.directPresClTags[i].cl.load(std::memory_order_relaxed) == cl) {
+            g_mfg.directPresClTags[i].kind.store(kind, std::memory_order_release);
+            return;
+        }
+    }
+    for (int i = 0; i < EngineState::DIRECT_PRES_CL_CAP; ++i) {
+        ID3D12GraphicsCommandList* expected = nullptr;
+        if (g_mfg.directPresClTags[i].cl.compare_exchange_strong(expected, cl, std::memory_order_acq_rel)) {
+            g_mfg.directPresClTags[i].kind.store(kind, std::memory_order_release);
+            return;
+        }
+    }
+}
+
+static inline int consumeDirectPresClTag(ID3D12GraphicsCommandList* cl) {
+    if (!cl) return 0;
+    for (int i = 0; i < EngineState::DIRECT_PRES_CL_CAP; ++i) {
+        if (g_mfg.directPresClTags[i].cl.load(std::memory_order_acquire) == cl) {
+            int k = g_mfg.directPresClTags[i].kind.exchange(0, std::memory_order_acq_rel);
+            g_mfg.directPresClTags[i].cl.store(nullptr, std::memory_order_release);
+            return k;
+        }
+    }
+    return 0;
+}
+
+static void STDMETHODCALLTYPE hook_DirectCopyResource(
+    ID3D12GraphicsCommandList* cl, ID3D12Resource* dst, ID3D12Resource* src)
+{
+    if (g_mfg.directSwapChainMode.load(std::memory_order_relaxed) && dst && src) {
+        bool srcIsGen = false;
+        for (int i = 0; i < EngineState::DIRECT_GEN_OUT_CAP; ++i) {
+            if (g_mfg.directGenOutRing[i].load(std::memory_order_relaxed) == src) {
+                g_mfg.directPendingGenBb.store(dst, std::memory_order_release);
+                g_mfg.directCopyTrackerActive.store(true, std::memory_order_release);
+                srcIsGen = true;
+                break;
+            }
+        }
+        if (cl && isDirectProxyBuf(dst)) {
+            tagDirectPresCl(cl, srcIsGen ? 1 : 2);
+        }
+    }
+    auto fn = g_mfg.origDirectCopyRes.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.clCopyOverrideCount.load(std::memory_order_relaxed);
+    if (ovCnt > 0 && cl) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        void** vt = *(void***)cl;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.clCopyOverrides[i].vt == vt) {
+                fn = g_mfg.clCopyOverrides[i].orig.load(std::memory_order_acquire);
+                break;
+            }
+        }
+    }
+    if (fn) fn(cl, dst, src);
+}
+
+static void ensureDirectCopyHooked(ID3D12GraphicsCommandList* cl) {
+    if (!cl) return;
+    void** clvt = *(void***)cl;
+    if (!clvt) return;
+    if ((EngineState::PfnClCopyRes)clvt[17] == &hook_DirectCopyResource) return;
+
+    std::lock_guard<std::mutex> lk(g_mfg.directCopyMtx);
+    auto curFn = (EngineState::PfnClCopyRes)clvt[17];
+    if (!curFn || curFn == &hook_DirectCopyResource) return;
+
+    auto primFn = g_mfg.origDirectCopyRes.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.clCopyOverrideCount.load(std::memory_order_relaxed);
+    if (!primFn) {
+        g_mfg.origDirectCopyRes.store(curFn, std::memory_order_release);
+    } else if (curFn != primFn) {
+        int found = -1;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.clCopyOverrides[i].vt == clvt) {
+                g_mfg.clCopyOverrides[i].orig.store(curFn, std::memory_order_release);
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            if (ovCnt >= EngineState::MAX_CL_COPY_OVERRIDES) return;
+            g_mfg.clCopyOverrides[ovCnt].vt = clvt;
+            g_mfg.clCopyOverrides[ovCnt].orig.store(curFn, std::memory_order_release);
+            g_mfg.clCopyOverrideCount.store(ovCnt + 1, std::memory_order_release);
+        }
+    }
+    DWORD oldP = 0;
+    if (VirtualProtect(&clvt[17], sizeof(void*), PAGE_READWRITE, &oldP)) {
+        InterlockedExchangePointer(&clvt[17], (void*)&hook_DirectCopyResource);
+        if (oldP != PAGE_READWRITE) VirtualProtect(&clvt[17], sizeof(void*), oldP, &oldP);
+    }
+}
+
+static void STDMETHODCALLTYPE hook_DirectQueueExecCl(
+    ID3D12CommandQueue* q, UINT num, ID3D12CommandList* const* lists)
+{
+    auto fn = g_mfg.origDirectQueueExecCl.load(std::memory_order_acquire);
+    ID3D12CommandQueue* watchedQ = g_mfg.directGameQueue ? g_mfg.directGameQueue : g_mfg.presentQueue;
+    if (q == watchedQ && g_mfg.directSwapChainMode.load(std::memory_order_relaxed) && lists && num > 0) {
+        const UINT nCheck = std::min<UINT>(num, 16u);
+        for (UINT i = 0; i < nCheck; ++i) {
+            if (lists[i] && lists[i]->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                ensureDirectCopyHooked((ID3D12GraphicsCommandList*)lists[i]);
+            }
+        }
+        // When DirectProxySwapChain is active, redirect single-CL presenter copies (presCl_G0 / presCl_Rn)
+        // onto our isolated directStagingQueue! That keeps dedicatedPresentQ 100% free of Wait(Frame N+1)
+        // AND isolates presCl_Rn from Frame N+1's 28ms 3D workload on directGameQueue!
+        ID3D12CommandQueue* stgQ = g_mfg.directStagingQueue ? g_mfg.directStagingQueue : g_mfg.presentQueue;
+        if (num == 1 && lists[0] && q == g_mfg.directGameQueue && g_mfg.directProxySC != nullptr &&
+            stgQ != nullptr && g_mfg.directSyncFence != nullptr &&
+            !g_mfg.scShuttingDown.load(std::memory_order_acquire) &&
+            !g_mfg.scResizing.load(std::memory_order_acquire))
+        {
+            const int tagKind = consumeDirectPresClTag((ID3D12GraphicsCommandList*)lists[0]);
+            if (tagKind == 1) {
+                // presCl_G0: sync Frame N (3D + ffxDispatch + PASS 7) -> directStagingQueue, record Frame N fence!
+                UINT64 sv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+                q->Signal(g_mfg.directSyncFence, sv);
+                g_mfg.directLastGenFrameFence.store(sv, std::memory_order_release);
+                g_mfg.directHaveGenFenceForReal.store(true, std::memory_order_release);
+                UINT64 pv = 0;
+                {
+                    std::lock_guard<std::mutex> slk(g_mfg.stagingQueueMtx);
+                    stgQ->Wait(g_mfg.directSyncFence, sv);
+                    if (fn) fn(stgQ, 1, lists);
+                    pv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    stgQ->Signal(g_mfg.directSyncFence, pv);
+                }
+                g_mfg.directPresClRedirected.store(true, std::memory_order_release);
+                q->Wait(g_mfg.directSyncFence, pv);
+                return;
+            } else if (tagKind == 2) {
+                const bool fgOn = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire);
+                if (fgOn && g_mfg.directHaveGenFenceForReal.exchange(false, std::memory_order_acq_rel)) {
+                    // presCl_Rn: bypass Frame N+1 on directGameQueue! Wait ONLY on Frame N's fence (already done!)
+                    const UINT64 depFence = g_mfg.directLastGenFrameFence.load(std::memory_order_acquire);
+                    UINT64 pv = 0;
+                    {
+                        std::lock_guard<std::mutex> slk(g_mfg.stagingQueueMtx);
+                        if (depFence > 0) stgQ->Wait(g_mfg.directSyncFence, depFence);
+                        if (fn) fn(stgQ, 1, lists);
+                        pv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+                        stgQ->Signal(g_mfg.directSyncFence, pv);
+                    }
+                    g_mfg.directPresClRedirected.store(true, std::memory_order_release);
+                    q->Wait(g_mfg.directSyncFence, pv);
+                    if (!g_mfg.directPresClBypassLogged.exchange(true, std::memory_order_acq_rel) && g_mfg.log) {
+                        g_mfg.log("[RDNA-MLFG] MFG: Direct presCl HIGH-priority queue bypass ACTIVE (R_n isolated from Frame N+1 3D queue!)\n");
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    if (fn) fn(q, num, lists);
+}
+
+static void hookDirectQueueLocked(ID3D12CommandQueue* pq) {
+    if (!pq || !g_mfg.directSwapChainMode.load(std::memory_order_acquire)) return;
+    void** qvt = *(void***)pq;
+    if (!qvt || qvt == g_mfg.hookedDirectQueueVt) return;
+    unhookDirectQueueLocked();
+    auto curExec = (EngineState::PfnQueueExecCl)qvt[10];
+    if (!curExec || curExec == &hook_DirectQueueExecCl) return;
+    DWORD oldP = 0;
+    if (VirtualProtect(&qvt[10], sizeof(void*), PAGE_READWRITE, &oldP)) {
+        g_mfg.origDirectQueueExecCl.store(curExec, std::memory_order_release);
+        InterlockedExchangePointer(&qvt[10], (void*)&hook_DirectQueueExecCl);
+        if (oldP != PAGE_READWRITE) VirtualProtect(&qvt[10], sizeof(void*), oldP, &oldP);
+        g_mfg.hookedDirectQueueVt = qvt;
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] MFG: Hooked direct SwapChain queue=%p ExecuteCommandLists for hardware G0 tracking\n", pq);
+        }
+    }
+}
+
+static inline void syncDirectGameToPresentQueue() {
+    if (g_mfg.directGameQueue && g_mfg.presentQueue && g_mfg.directSyncFence &&
+        g_mfg.directGameQueue != g_mfg.presentQueue) {
+        UINT64 sv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+        g_mfg.directGameQueue->Signal(g_mfg.directSyncFence, sv);
+        g_mfg.presentQueue->Wait(g_mfg.directSyncFence, sv);
+    }
+}
+
+static inline void syncPresentToDirectGameQueue() {
+    if (g_mfg.directGameQueue && g_mfg.presentQueue && g_mfg.directSyncFence &&
+        g_mfg.directGameQueue != g_mfg.presentQueue) {
+        UINT64 pv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+        g_mfg.presentQueue->Signal(g_mfg.directSyncFence, pv);
+        g_mfg.directGameQueue->Wait(g_mfg.directSyncFence, pv);
+    }
+}
+
+static void drainDirectGameQueueGpu() {
+    if (!g_mfg.directGameQueue || !g_mfg.directSyncFence || !g_mfg.fenceEv) return;
+    UINT64 sv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (SUCCEEDED(g_mfg.directGameQueue->Signal(g_mfg.directSyncFence, sv)) &&
+        g_mfg.directSyncFence->GetCompletedValue() < sv) {
+        ResetEvent(g_mfg.fenceEv);
+        if (SUCCEEDED(g_mfg.directSyncFence->SetEventOnCompletion(sv, g_mfg.fenceEv))) {
+            WaitForSingleObject(g_mfg.fenceEv, 500);
+        }
+    }
+}
+
+static void drainDirectStagingQueueGpu() {
+    if (!g_mfg.directStagingQueue || !g_mfg.directSyncFence || !g_mfg.fenceEv) return;
+    UINT64 sv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (SUCCEEDED(g_mfg.directStagingQueue->Signal(g_mfg.directSyncFence, sv)) &&
+        g_mfg.directSyncFence->GetCompletedValue() < sv) {
+        ResetEvent(g_mfg.fenceEv);
+        if (SUCCEEDED(g_mfg.directSyncFence->SetEventOnCompletion(sv, g_mfg.fenceEv))) {
+            WaitForSingleObject(g_mfg.fenceEv, 500);
+        }
+    }
+}
+
+static bool ensureStagingCmd(ID3D12Resource* anyRes) {
+    if (!g_mfg.directStagingQueue || !anyRes) return false;
+    ID3D12Device* dev = g_mfg.presentDev;
+    ID3D12Device* tmpDev = nullptr;
+    if (!dev) {
+        if (FAILED(g_mfg.directStagingQueue->GetDevice(IID_PPV_ARGS(&tmpDev))) || !tmpDev) return false;
+        dev = tmpDev;
+    }
+    bool ok = true;
+    if (!g_mfg.stagingCmdFence) {
+        if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_mfg.stagingCmdFence)))) ok = false;
+        else g_mfg.stagingCmdFenceEv = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    }
+    for (int i = 0; ok && i < EngineState::STAGING_CMD_SLOTS; ++i) {
+        if (!g_mfg.stagingCmdAlloc[i]) {
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_mfg.stagingCmdAlloc[i])))) ok = false;
+        }
+        if (ok && !g_mfg.stagingCmdList[i]) {
+            if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_mfg.stagingCmdAlloc[i], nullptr, IID_PPV_ARGS(&g_mfg.stagingCmdList[i])))) ok = false;
+            else g_mfg.stagingCmdList[i]->Close();
+        }
+    }
+    if (tmpDev) tmpDev->Release();
+    return ok;
+}
+
+static void copyTexOnStagingQueueAsync(ID3D12Resource* dst, ID3D12Resource* src) {
+    if (!dst || !src || !g_mfg.directStagingQueue || !ensureStagingCmd(dst)) return;
+    uint32_t slot = (g_mfg.stagingCmdIdx++) % EngineState::STAGING_CMD_SLOTS;
+    UINT64 needed = g_mfg.stagingCmdFenceVal[slot];
+    if (needed > 0 && g_mfg.stagingCmdFence->GetCompletedValue() < needed && g_mfg.stagingCmdFenceEv) {
+        ResetEvent(g_mfg.stagingCmdFenceEv);
+        if (SUCCEEDED(g_mfg.stagingCmdFence->SetEventOnCompletion(needed, g_mfg.stagingCmdFenceEv))) {
+            WaitForSingleObject(g_mfg.stagingCmdFenceEv, 500);
+        }
+    }
+    g_mfg.stagingCmdAlloc[slot]->Reset();
+    g_mfg.stagingCmdList[slot]->Reset(g_mfg.stagingCmdAlloc[slot], nullptr);
+    ID3D12GraphicsCommandList* cl = g_mfg.stagingCmdList[slot];
+    D3D12_RESOURCE_BARRIER b1[2] = {};
+    b1[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b1[0].Transition = {src, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    b1[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b1[1].Transition = {dst, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    cl->ResourceBarrier(2, b1);
+    recordCopy(cl, dst, src);
+    D3D12_RESOURCE_BARRIER b2[2] = {};
+    b2[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2[0].Transition = {src, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+    b2[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2[1].Transition = {dst, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+    cl->ResourceBarrier(2, b2);
+    cl->Close();
+    ID3D12CommandList* lists[] = { cl };
+    g_mfg.directStagingQueue->ExecuteCommandLists(1, lists);
+    UINT64 fv = ++g_mfg.stagingCmdFenceSeq;
+    g_mfg.directStagingQueue->Signal(g_mfg.stagingCmdFence, fv);
+    g_mfg.stagingCmdFenceVal[slot] = fv;
+}
+
+static void copyTexToTexAsync(ID3D12Resource* dst, ID3D12Resource* src) {
+    if (!dst || !src || !ensurePresentCmd(dst)) return;
+    uint32_t slot = 0;
+    ID3D12GraphicsCommandList* cl = beginPresentCmd(slot);
+    D3D12_RESOURCE_BARRIER b1[2] = {};
+    b1[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b1[0].Transition = {src, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    b1[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b1[1].Transition = {dst, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    cl->ResourceBarrier(2, b1);
+    recordCopy(cl, dst, src);
+    D3D12_RESOURCE_BARRIER b2[2] = {};
+    b2[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2[0].Transition = {src, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+    b2[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2[1].Transition = {dst, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+    cl->ResourceBarrier(2, b2);
+    submitPresentCmdAsync(slot);
+}
+
+// Per-base-frame control tick for Standalone / Direct-SwapChain mode (replaces handleProxyPresent's
+// UI hotkey polling, DFG Auto-MFG, VRR target computation, monitor Hz tracking, and telemetry!).
+// Called on every Present when FG=OFF, and on every real frame R_n when FG=ON.
+static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQpc) {
+    const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
+    const uint64_t nowTick = GetTickCount64();
+
+    // 1. Refresh active display Hz & fullscreen state every 1s
+    if (nowTick - g_mfg.lastMonitorPollTick >= 1000ULL) {
+        g_mfg.lastMonitorPollTick = nowTick;
+        refreshMonitorHz(g_mfg.gameHwnd, false);
+        if (g_mfg.realSC) {
+            BOOL isFs = FALSE;
+            if (SUCCEEDED(g_mfg.realSC->GetFullscreenState(&isFs, nullptr))) {
+                bool wasFs = g_mfg.realScIsFullscreen.exchange(isFs != FALSE, std::memory_order_acq_rel);
+                if (wasFs && !isFs) {
+                    g_mfg.tearingOverrideBlocked.store(false, std::memory_order_release);
+                }
+            }
+        }
+    }
+    const int monHz = g_mfg.cachedMonitorHz.load(std::memory_order_relaxed);
+
+    // 2. Poll Home / PageUp / Arrows / Digits / Mouse hotkeys (keep F9/F10 free on larp.exe!)
+    const bool teleOn = g_mfg.tele.telemetryEnabled.load(std::memory_order_relaxed);
+    const uint32_t lSeq = g_mfg.tele.collectLogSeq.load(std::memory_order_acquire);
+    const int      lSt  = g_mfg.tele.collectLogState.load(std::memory_order_acquire);
+    if (lSt == 2 || lSt == 3) {
+        g_mfg.overlay.notifyLogResult(lSeq, lSt, g_mfg.tele.collectFolderName);
+    }
+    const uint32_t pmSeq = g_mfg.int8PackMissingSeq.load(std::memory_order_acquire);
+    if (pmSeq != 0u) {
+        g_mfg.overlay.notifyPackMissing(pmSeq);
+    }
+
+    int curMult = g_mfg.multiplier.load(std::memory_order_acquire);
+    OverlaySettings cfg{};
+    { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); cfg = g_mfg.uiCfg; }
+    const OverlaySettings prevCfg = cfg;
+    bool toggleBench = false;
+    bool collectLog  = false;
+    const int curArchGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
+    const int curLiveI8  = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);
+    const int curLiveSc  = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
+    bool uiChanged = g_mfg.overlay.pollInput(
+        g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog,
+        curArchGen, curLiveI8, curLiveSc, g_mfg.isLarpHost);
+
+    if (uiChanged) {
+        bool multChanged = false;
+        if (cfg.selectedMode != MODE_DFG && curMult != cfg.selectedMode) {
+            curMult = cfg.selectedMode;
+            g_mfg.multiplier.store(curMult, std::memory_order_release);
+            multChanged = true;
+        }
+        const bool vrrOrTargetChanged =
+            (cfg.vrrMode != prevCfg.vrrMode) ||
+            (cfg.vrrManualHz != prevCfg.vrrManualHz) ||
+            (cfg.dfgAuto != prevCfg.dfgAuto) ||
+            (cfg.dfgTargetFps != prevCfg.dfgTargetFps);
+        if (vrrOrTargetChanged || multChanged) {
+            g_mfg.directVrrNextQpc = 0;
+            g_mfg.directHaveRealTarget = false;
+            g_mfg.directG0RingCount = 0;
+            g_mfg.directG0RingIdx = 0;
+        }
+        { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); g_mfg.uiCfg = cfg; }
+        g_mfg.dfgUpSinceTick = 0;
+        g_mfg.dfgDownSinceTick = 0;
+        g_mfg.dfgLastDownTick = 0;
+        g_mfg.dfgDownBackoffMs = 2500ULL;
+        g_mfg.dfgProbeBackoffMs = 10000ULL;
+        g_mfg.dfgProbeReadySinceTick = 0;
+        g_mfg.dfgLightSceneSinceTick = 0;
+        g_mfg.dfgSwitchGraceUntilTick = nowTick + 2000ULL;
+        g_mfg.dfgBlockedDownMult = 0;
+        g_mfg.dfgProbeFailUtil = 0.0;
+        saveSettingsToIni(cfg, curMult, multChanged);
+    } else if (g_mfg.iniDirtyAtomic.load(std::memory_order_relaxed)) {
+        flushPendingIniSave(false);
+    }
+    if (toggleBench) {
+        bool nowRec = g_mfg.tele.toggleManualBenchmark();
+        g_mfg.overlay.m_benchRecVisual = nowRec;
+        g_mfg.overlay.notifyBenchState(nowRec);
+    }
+
+    // 3. Compute VRR ceiling & target output FPS (consumed by game-thread VRR limiter in dispatchFrameGenMfg)
+    const int effHz = (cfg.vrrMode == VRR_AUTO) ? (monHz >= 30 ? monHz : 144) : cfg.vrrManualHz;
+    if (collectLog) {
+        g_mfg.tele.triggerCollectLogSnapshot(
+            cfg.selectedMode, curMult, fgOn,
+            cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps);
+    }
+    const double vrrMaxOutFps = (cfg.vrrMode == VRR_OFF)
+        ? ((syncInterval > 0) && monHz >= 30 ? ((double)monHz * 0.990) : 0.0)
+        : ((double)effHz * 0.965);
+    const double monFallbackOutFps = (monHz >= 30) ? ((double)monHz * 0.965) : (double)cfg.dfgTargetFps;
+    const double dfgGoalOutFps = (cfg.selectedMode == MODE_DFG)
+        ? (cfg.dfgAuto ? ((vrrMaxOutFps >= 40.0) ? vrrMaxOutFps : monFallbackOutFps) : (double)cfg.dfgTargetFps)
+        : vrrMaxOutFps;
+    const double targetOutFps = (cfg.selectedMode == MODE_DFG)
+        ? (cfg.dfgAuto ? vrrMaxOutFps : (double)cfg.dfgTargetFps)
+        : vrrMaxOutFps;
+    g_mfg.activeTargetOutFps.store(targetOutFps, std::memory_order_relaxed);
+
+    // 4. Measure true base frame time (R_{n-1} -> R_n) & hardware GPU utilization (D3DKMT)
+    pollGpuUtil(enterQpc);
+    double dtMs = 0.0;
+    if (g_mfg.directPrevRealTickQpc > 0 && qpcMs > 0.0) {
+        dtMs = double(enterQpc - g_mfg.directPrevRealTickQpc) / qpcMs;
+        if (dtMs >= 100.0) g_mfg.dfgLastStallTick = nowTick;
+        if (dtMs > 2.0 && dtMs < 100.0) {
+            double oldEma = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
+            g_mfg.emaGameBaseDtMs.store(oldEma * 0.85 + dtMs * 0.15, std::memory_order_relaxed);
+        }
+        if (dtMs > 0.25 && dtMs < 1000.0) {
+            double dispAlpha = (dtMs > 45.0) ? 0.30 : 0.15;
+            g_mfg.dispEmaBaseDtMs = g_mfg.dispEmaBaseDtMs * (1.0 - dispAlpha) + dtMs * dispAlpha;
+            if (g_mfg.prevGameDtMs > 0.0) {
+                float jit = (float)fabs(dtMs - g_mfg.prevGameDtMs);
+                float oldJ = g_mfg.liveJitterMs.load(std::memory_order_relaxed);
+                g_mfg.liveJitterMs.store(oldJ * 0.90f + jit * 0.10f, std::memory_order_relaxed);
+            }
+            g_mfg.prevGameDtMs = dtMs;
+            const int mShow = fgOn ? curMult : 1;
+            float baseFps = (float)(1000.0 / g_mfg.dispEmaBaseDtMs);
+            g_mfg.liveBaseMs.store((float)g_mfg.dispEmaBaseDtMs, std::memory_order_relaxed);
+            g_mfg.liveBaseFps.store(baseFps, std::memory_order_relaxed);
+            g_mfg.liveOutFps.store(baseFps * (float)mShow, std::memory_order_relaxed);
+            g_mfg.liveOutMs.store((float)(g_mfg.dispEmaBaseDtMs / (double)mShow), std::memory_order_relaxed);
+
+            const float vrrWait = g_mfg.directEmaVrrWaitMs.load(std::memory_order_relaxed);
+            g_mfg.tele.recordBaseFrame(
+                fgOn, cfg.selectedMode, curMult,
+                (float)dtMs, (float)std::max(1.0, dtMs - (double)vrrWait),
+                g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed),
+                vrrWait, syncInterval);
+        }
+    }
+    g_mfg.directPrevRealTickQpc = enterQpc;
+
+    // 5. Fixed-Multiplier Tier Auto-MFG (DFG 2x <-> 3x <-> 4x <-> 5x <-> 6x)
+    const double vrrWaitEma = (double)g_mfg.directEmaVrrWaitMs.load(std::memory_order_relaxed);
+    if (cfg.selectedMode == MODE_DFG && fgOn && dfgGoalOutFps >= 40.0 &&
+        (nowTick >= g_mfg.dfgSwitchGraceUntilTick))
+    {
+        const double curBaseFps = 1000.0 / std::max(2.0, g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed));
+        double rawBaseFps = curBaseFps;
+        const bool haveGpu = g_mfg.gpuProbeReady && (g_mfg.gpuProbeSamples >= 2);
+        const double gpuUtilNow = g_mfg.emaGpuUtil;
+        if (haveGpu) {
+            if (vrrWaitEma < 0.5 && gpuUtilNow >= 0.78) {
+                double obsPeak = std::clamp(gpuUtilNow, 0.86, 1.0);
+                g_mfg.dfgPeakBusyGpuUtil = g_mfg.dfgPeakBusyGpuUtil * 0.90 + obsPeak * 0.10;
+            }
+            const double normUtil = (vrrWaitEma >= 0.5)
+                ? (gpuUtilNow / std::clamp(g_mfg.dfgPeakBusyGpuUtil, 0.86, 1.0))
+                : gpuUtilNow;
+            const double effGpuUtil = std::clamp(normUtil, 0.12, 1.0);
+            rawBaseFps = curBaseFps / effGpuUtil;
+        }
+        if (vrrWaitEma < 0.5 && (!haveGpu || gpuUtilNow >= 0.78)) {
+            rawBaseFps = std::min(rawBaseFps, curBaseFps * 1.03);
+        }
+        // In direct mode (e.g. larp.exe with frame_rate=60 cap), never overestimate beyond actual sustained base when not VRR-capped!
+        if (vrrWaitEma < 0.5) {
+            rawBaseFps = std::min(rawBaseFps, curBaseFps * 1.03);
+        }
+        const double maxOutCur = rawBaseFps * (double)curMult;
+        const double prevMultGoalRatio = (rawBaseFps * (double)(curMult - 1)) / dfgGoalOutFps;
+        const bool recentStall = (g_mfg.dfgLastStallTick > 0) && ((nowTick - g_mfg.dfgLastStallTick) < 2000ULL);
+        const bool baseFloorOk = ((dfgGoalOutFps / (double)(curMult + 1)) >= 25.0);
+        const bool vrrOffAlreadyFull = (cfg.vrrMode == VRR_OFF) && (curBaseFps * (double)curMult >= dfgGoalOutFps * 0.96);
+
+        if (curMult < 6 && !recentStall && maxOutCur < dfgGoalOutFps * 0.96 && baseFloorOk && !vrrOffAlreadyFull) {
+            if (g_mfg.dfgUpSinceTick == 0) g_mfg.dfgUpSinceTick = nowTick;
+            g_mfg.dfgDownSinceTick = 0;
+            if ((nowTick - g_mfg.dfgUpSinceTick >= 850ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 1200ULL)) {
+                int idealMult = std::clamp((int)std::ceil((dfgGoalOutFps * 0.98) / std::max(20.0, rawBaseFps)), curMult + 1, 6);
+                while (idealMult > curMult + 1 && ((dfgGoalOutFps / (double)idealMult) < 25.0)) idealMult--;
+                int newMult = (maxOutCur < dfgGoalOutFps * 0.75) ? idealMult : std::min(curMult + 1, 6);
+                if (g_mfg.log) {
+                    g_mfg.log("[RDNA-MLFG] DFG(Direct): Step UP %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, gpu=%.0f%%, goalOut=%.1f FPS)\n",
+                        curMult, newMult, rawBaseFps, curBaseFps, haveGpu ? (gpuUtilNow * 100.0) : -1.0, dfgGoalOutFps);
+                }
+                curMult = newMult;
+                g_mfg.multiplier.store(curMult, std::memory_order_release);
+                g_mfg.directHaveRealTarget = false;
+                g_mfg.dfgLastSwitchTick = nowTick;
+                g_mfg.dfgUpSinceTick = 0;
+            }
+        } else if (curMult > 2 && prevMultGoalRatio >= 1.03) {
+            if (g_mfg.dfgDownSinceTick == 0) g_mfg.dfgDownSinceTick = nowTick;
+            g_mfg.dfgUpSinceTick = 0;
+            if ((nowTick - g_mfg.dfgDownSinceTick >= g_mfg.dfgDownBackoffMs) &&
+                (nowTick - g_mfg.dfgLastSwitchTick >= g_mfg.dfgDownBackoffMs)) {
+                int newMult = curMult - 1;
+                if (g_mfg.log) {
+                    g_mfg.log("[RDNA-MLFG] DFG(Direct): Step DOWN %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, gpu=%.0f%%, goalOut=%.1f FPS)\n",
+                        curMult, newMult, rawBaseFps, curBaseFps, haveGpu ? (gpuUtilNow * 100.0) : -1.0, dfgGoalOutFps);
+                }
+                curMult = newMult;
+                g_mfg.multiplier.store(curMult, std::memory_order_release);
+                g_mfg.directHaveRealTarget = false;
+                g_mfg.dfgLastSwitchTick = nowTick;
+                g_mfg.dfgLastDownTick = nowTick;
+                g_mfg.dfgDownSinceTick = 0;
+            }
+        } else {
+            g_mfg.dfgUpSinceTick = 0;
+            g_mfg.dfgDownSinceTick = 0;
+        }
+    }
+}
+
+// ============================================================================
 // Real DXGI SwapChain Present / Present1 / ResizeBuffers hooks (Present Thread)
 // ============================================================================
 static HRESULT handleRealPresent(
@@ -4938,10 +5647,72 @@ static HRESULT handleRealPresent(
     const uint64_t nowTick = GetTickCount64();
     const bool fgActive = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire) &&
                           (nowTick - g_mfg.lastFgDispatchTick.load(std::memory_order_acquire) < 500ULL);
+    const bool directMode = g_mfg.directSwapChainMode.load(std::memory_order_acquire);
+    IDXGISwapChain4* sc4 = g_mfg.realSC ? g_mfg.realSC : (IDXGISwapChain4*)sc;
+    if (directMode && !g_mfg.directProxySC) {
+        syncDirectGameToPresentQueue();
+    }
 
     PresentQueueEntry ent = {false, 2, -1, 0};
     size_t fifoLeft = 0;
-    {
+    if (directMode) {
+        if (!fgActive) {
+            {
+                std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+                g_mfg.presentQueueFifo.clear();
+                g_mfg.phaseSkipNextGen = false;
+                g_mfg.phaseInvertStreak = 0;
+            }
+            g_mfg.directPendingGenBb.store(nullptr, std::memory_order_release);
+            g_mfg.directHaveRealTarget = false;
+            ent = {false, 1, -1, 0};
+        } else if (g_mfg.directCopyTrackerActive.load(std::memory_order_acquire) && sc4) {
+            // 100% hardware-locked G0 vs R_n classification (immune to larp.exe dropping late G0s on hitches!)
+            UINT chkIdx = sc4->GetCurrentBackBufferIndex();
+            ID3D12Resource* chkBb = nullptr;
+            bool isHwGen = false;
+            if (SUCCEEDED(sc4->GetBuffer(chkIdx, IID_PPV_ARGS(&chkBb))) && chkBb) {
+                ID3D12Resource* pendBb = g_mfg.directPendingGenBb.load(std::memory_order_acquire);
+                if (pendBb != nullptr && chkBb == pendBb) {
+                    g_mfg.directPendingGenBb.compare_exchange_strong(pendBb, nullptr, std::memory_order_acq_rel);
+                    isHwGen = true;
+                }
+                chkBb->Release();
+            }
+            std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+            if (isHwGen) {
+                g_mfg.directG0MatchedCount.fetch_add(1, std::memory_order_relaxed);
+                // Pop the NEWEST generated entry (discarding any stale older pairs skipped by host)
+                int newestGenIdx = -1;
+                for (int i = (int)g_mfg.presentQueueFifo.size() - 1; i >= 0; --i) {
+                    if (g_mfg.presentQueueFifo[i].isGenerated) { newestGenIdx = i; break; }
+                }
+                if (newestGenIdx >= 0) {
+                    ent = g_mfg.presentQueueFifo[newestGenIdx];
+                    g_mfg.presentQueueFifo.erase(g_mfg.presentQueueFifo.begin(), g_mfg.presentQueueFifo.begin() + newestGenIdx + 1);
+                } else {
+                    ent = {true, 2, -1, 0};
+                }
+            } else {
+                // Hardware-verified real frame R_n: consume matching {false} if at front, never consume a pending {true}!
+                if (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated) {
+                    ent = g_mfg.presentQueueFifo.front();
+                    g_mfg.presentQueueFifo.pop_front();
+                } else {
+                    ent = {false, g_mfg.multiplier.load(std::memory_order_relaxed), -1, 0};
+                }
+            }
+            fifoLeft = g_mfg.presentQueueFifo.size();
+        } else {
+            // Fallback when host uses shader-blit instead of CopyResource (or frame 1 before presenter CL observed)
+            std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+            if (!g_mfg.presentQueueFifo.empty()) {
+                ent = g_mfg.presentQueueFifo.front();
+                g_mfg.presentQueueFifo.pop_front();
+            }
+            fifoLeft = g_mfg.presentQueueFifo.size();
+        }
+    } else {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         if (!g_mfg.presentQueueFifo.empty()) {
             if (g_mfg.phaseSkipNextGen && g_mfg.presentQueueFifo.front().isGenerated) {
@@ -4980,17 +5751,41 @@ static HRESULT handleRealPresent(
     const bool doDiag = (g_mfg.diagPresentLogsLeft.load(std::memory_order_relaxed) > 0) &&
                         (g_mfg.diagPresentLogsLeft.fetch_sub(1, std::memory_order_relaxed) > 0);
 
-    const bool needOverlay = g_mfg.overlay.shouldDraw();
-    IDXGISwapChain4* sc4 = g_mfg.realSC ? g_mfg.realSC : (IDXGISwapChain4*)sc;
+    bool needOverlay = g_mfg.overlay.shouldDraw();
+
+    // Format compatibility guard for direct-mode CopyResource extra-frame blits (avoids blank backbuffers on format mismatch)
+    bool directCanCopyExtra = true;
+    if (directMode && ent.isGenerated && ent.extraCnt > 0 && sc4 && g_mfg.extraFmt != DXGI_FORMAT_UNKNOWN) {
+        if (!g_mfg.cachedBbValid) {
+            UINT bIdx = sc4->GetCurrentBackBufferIndex();
+            ID3D12Resource* tmpBb = nullptr;
+            if (SUCCEEDED(sc4->GetBuffer(bIdx, IID_PPV_ARGS(&tmpBb))) && tmpBb) {
+                D3D12_RESOURCE_DESC bd = tmpBb->GetDesc();
+                g_mfg.cachedBbW = (UINT)bd.Width;
+                g_mfg.cachedBbH = bd.Height;
+                g_mfg.cachedBbFmt = bd.Format;
+                g_mfg.cachedBbValid = true;
+                tmpBb->Release();
+            }
+        }
+        if (g_mfg.cachedBbValid && hudFixStripSrgb(g_mfg.extraFmt) != hudFixStripSrgb(g_mfg.cachedBbFmt)) {
+            directCanCopyExtra = false;
+            if (!g_mfg.directFmtWarnLogged && g_mfg.log) {
+                g_mfg.directFmtWarnLogged = true;
+                g_mfg.log("[RDNA-MLFG] MFG WARN: Direct-mode format mismatch (extraFmt=%d != bbFmt=%d) -> skipping extra sub-frame copies\n",
+                    (int)g_mfg.extraFmt, (int)g_mfg.cachedBbFmt);
+            }
+        }
+    }
 
     // CASE 1 (edi = 0): Generated Sub-frame G0_n in 3x..6x mode!
     // AMD's Presenter Thread already slept *outDelay0 = 1/N * baseTicks and tagged G0_n INTERPOLATED (0x0C),
     // and will sleep *outDelay1 = (N-1)/N * baseTicks between CASE 1 exit and CASE 2 (R_n).
-    // Present G0_n + G1..G_{N-2} at uniform subTicks intervals here and return immediately with ZERO CASE 2 sleep
-    // so Game Frame N+1 runs in full pipeline overlap (fifo=2, max GPU utilization)!
+    // In Direct-SwapChain mode (no AMD pacer), measure true G0->G0 base period T_base and space G0..G_{N-2}
+    // at 0, 1/N .. (N-2)/N * 0.975*T_base, then align R_n to (N-1)/N * 0.975*T_base in CASE 2!
     if (ent.isGenerated && ent.extraCnt > 0 && ent.extraCnt <= MAX_EXTRA_FRAMES &&
         ent.ringSlot >= 0 && ent.ringSlot < RING_SLOTS &&
-        g_mfg.presentQueue && sc4 && g_mfg.extraRing[ent.ringSlot][0])
+        g_mfg.presentQueue && sc4 && g_mfg.extraRing[ent.ringSlot][0] && directCanCopyExtra)
     {
         const int mult = ent.mult; // 3, 4, 5, or 6
         const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
@@ -5000,7 +5795,38 @@ static HRESULT handleRealPresent(
         const int64_t prevR   = g_mfg.lastRealFramePresentQpc.load(std::memory_order_acquire);
 
         int64_t subTicks = 0;
-        if (g_mfg.pacerHookActive && amdStep > 0 && amdD1 > 0) {
+        int64_t directAnchorQpc = enterQpc.QuadPart;
+        if (directMode) {
+            const int64_t loTicks = (int64_t)(3.0 * qpcMs);
+            const int64_t hiTicks = (int64_t)(125.0 * qpcMs);
+            int64_t baseT = 0;
+            const int rCnt = std::clamp(g_mfg.directG0RingCount, 0, 10);
+            if (rCnt >= 6) {
+                int64_t sum = 0, mn = g_mfg.directG0PeriodRing[0], mx = g_mfg.directG0PeriodRing[0];
+                for (int i = 0; i < rCnt; ++i) {
+                    int64_t v = g_mfg.directG0PeriodRing[i];
+                    sum += v; if (v < mn) mn = v; if (v > mx) mx = v;
+                }
+                baseT = (sum - mn - mx) / (int64_t)(rCnt - 2);
+            } else if (rCnt >= 2) {
+                int64_t sum = 0;
+                for (int i = 0; i < rCnt; ++i) sum += g_mfg.directG0PeriodRing[i];
+                baseT = sum / (int64_t)rCnt;
+            } else {
+                const double seedMs = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 4.0, 60.0);
+                baseT = (int64_t)(seedMs * qpcMs);
+            }
+            baseT = std::clamp(baseT, loTicks, hiTicks);
+            // 0.960x safety factor leaves ~0.8-1.0 ms margin before larp.exe's next R_n so we NEVER overrun!
+            subTicks = std::max<int64_t>(1, ((baseT * 960LL) / 1000LL) / (int64_t)mult);
+            // larp.exe delivers G0 immediately (~0.6ms) after R_{n-1} and sleeps until T_base before R_n!
+            // Anchor G0..G_{N-2} directly to R_{n-1} so G0 lands at 1/N, G1 at 2/N .. G_{N-2} at (N-1)/N, R_n at N/N!
+            if (prevR > 0 && enterQpc.QuadPart >= prevR && (enterQpc.QuadPart - prevR) < subTicks * 2) {
+                directAnchorQpc = prevR;
+            } else {
+                directAnchorQpc = enterQpc.QuadPart - subTicks;
+            }
+        } else if (g_mfg.pacerHookActive && amdStep > 0 && amdD1 > 0) {
             const int64_t marginTicks   = (int64_t)(0.35 * qpcMs);
             const int64_t maxTotalTicks = (amdD1 > marginTicks) ? (amdD1 - marginTicks) : (amdD1 / 2);
             const int64_t maxSubTicks   = maxTotalTicks / (int64_t)std::max(1, ent.extraCnt);
@@ -5058,6 +5884,10 @@ static HRESULT handleRealPresent(
                 QueryPerformanceCounter(&sq);
                 g0SigQpc = sq.QuadPart;
             }
+            if (directMode && subTicks > 0) {
+                // Place G0 cleanly at tAnchor + 1/N * T_base (eliminates 0.6ms R->G0 clump & gives GPU subDtMs head start!)
+                hybridWaitUntil(directAnchorQpc + subTicks, std::clamp(subDtMs * 1.10, 0.5, 25.0));
+            }
             LARGE_INTEGER c0{}, c1{};
             QueryPerformanceCounter(&c0);
             HRESULT hr = presentSubFrame(subFlags);
@@ -5074,7 +5904,7 @@ static HRESULT handleRealPresent(
             void* al2Ext = resolveAmdAntiLag2Ext(sc);
             UINT64 g1PaceFv = 0;
             int64_t g1SigQpc = 0;
-            int64_t effAnchorQpc = tG0.QuadPart;
+            int64_t effAnchorQpc = directMode ? (directAnchorQpc + subTicks) : tG0.QuadPart;
             int64_t effSubTicks  = subTicks;
             double  effSubDtMs   = subDtMs;
             int64_t leadBiasTicks = 0;
@@ -5094,13 +5924,15 @@ static HRESULT handleRealPresent(
                 bbE->Release();
 
                 const int64_t exitMarginTicks = (int64_t)(0.45 * qpcMs);
-                const int64_t exitLimitQpc    = (g_mfg.pacerHookActive && amdD1 > 0 && qpcMs > 0.0)
-                    ? (tG0.QuadPart + std::max<int64_t>(0, amdD1 - exitMarginTicks)) : 0;
+                const int64_t exitLimitQpc    = (!directMode && g_mfg.pacerHookActive && amdD1 > 0 && qpcMs > 0.0)
+                    ? (tG0.QuadPart + std::max<int64_t>(0, amdD1 - exitMarginTicks))
+                    : ((directMode && qpcMs > 0.0) ? (directAnchorQpc + (int64_t)mult * subTicks - exitMarginTicks) : 0);
                 if (e == 0 && g0PaceFv > 0 && g_mfg.paceFence && g_mfg.paceFenceG0Evt && exitLimitQpc > 0) {
                     // GPU-Anchored Sub-Frame Pacing:
-                    // Wait (0% CPU spin, strictly bounded before amdD1!) for G0 to finish on GPU before scheduling G1..G_{N-2}.
+                    // Wait (0% CPU spin, strictly bounded before exitLimitQpc!) for G0 to finish on GPU before scheduling G1..G_{N-2}.
+                    const int64_t g0BaseAnchor = directMode ? (directAnchorQpc + subTicks) : tG0.QuadPart;
                     const int64_t minTailTicks    = (int64_t)((0.85 * (double)ent.extraCnt + 0.55) * qpcMs);
-                    const int64_t maxAnchorQpc    = std::max(tG0.QuadPart + subTicks, exitLimitQpc - minTailTicks);
+                    const int64_t maxAnchorQpc    = std::max(g0BaseAnchor + subTicks, exitLimitQpc - minTailTicks);
                     const int64_t clampedAnchorLimit = std::min(maxAnchorQpc, exitLimitQpc);
                     const bool g0AlreadyDoneOnEntry = (g_mfg.paceFence->GetCompletedValue() >= g0PaceFv);
                     int64_t g0DoneQpc = 0;
@@ -5164,7 +5996,9 @@ static HRESULT handleRealPresent(
                     if (!g0TimedOut && !g0AlreadyDoneOnEntry && g0DoneQpc > 0 && measMs > refLagMs + 0.50 && g0DoneQpc < exitLimitQpc) {
                         // G0 finished late on GPU: anchor G1..G_{N-2} evenly across [G0_gpu_done, R_n_gpu_est]
                         // while strictly staying <= exitLimitQpc so R_n is NEVER delayed!
-                        const int64_t rGpuEstQpc = tG0.QuadPart + amdD1 + (int64_t)(refLagMs * qpcMs);
+                        const int64_t rGpuEstQpc = directMode
+                            ? (directAnchorQpc + (int64_t)mult * subTicks + (int64_t)(refLagMs * qpcMs))
+                            : (tG0.QuadPart + amdD1 + (int64_t)(refLagMs * qpcMs));
                         const int64_t remGpuTicks = std::max<int64_t>(0, rGpuEstQpc - g0DoneQpc);
                         const int64_t idealStep = remGpuTicks / (int64_t)(ent.extraCnt + 1);
                         const int64_t leadBias  = (int64_t)(std::min(0.45, refLagMs * 0.45) * qpcMs);
@@ -5226,8 +6060,14 @@ static HRESULT handleRealPresent(
                 }
             }
 
-            // ZERO sleep in CASE 2: AMD sleeps the remaining 1*subTicks cleanly outside the R_n lock!
+            // ZERO sleep in CASE 2 for AMD FFX-SwapChain (AMD sleeps remaining 1*subTicks outside R_n lock);
+            // in Direct-SwapChain mode, align R_n cleanly to directAnchorQpc + mult * subTicks (= N/N * T_base)!
             g_mfg.haveRealTarget = false;
+            if (directMode) {
+                g_mfg.directRealTargetQpc  = directAnchorQpc + (int64_t)mult * subTicks;
+                g_mfg.directRealMaxWaitMs  = std::clamp(subDtMs * 1.05, 0.5, 20.0);
+                g_mfg.directHaveRealTarget = true;
+            }
 
             const double remMs    = (qpcMs > 0.0) ? ((double)amdD1 / qpcMs) : 0.0;
             const double baseMs   = (qpcMs > 0.0) ? ((double)amdBase / qpcMs) : 0.0;
@@ -5262,6 +6102,45 @@ static HRESULT handleRealPresent(
 
     // CASE 2 (edi = 1): Real Frame R_n arriving after AMD's *outDelay1 sleep (ZERO Presenter sleep here!).
     g_mfg.haveRealTarget = false;
+    if (directMode) {
+        if (!ent.isGenerated) {
+            // Measure true base frame period R_{n-1} -> R_n for uniform 1/N direct pacing
+            if (fgActive && g_mfg.qpcFreq.QuadPart > 0) {
+                const double qpcMs = (double)g_mfg.qpcFreq.QuadPart / 1000.0;
+                const int64_t loTicks = (int64_t)(3.0 * qpcMs);
+                const int64_t hiTicks = (int64_t)(125.0 * qpcMs);
+                if (g_mfg.directPrevRealBaseQpc > 0) {
+                    int64_t dtR = enterQpc.QuadPart - g_mfg.directPrevRealBaseQpc;
+                    if (dtR >= loTicks && dtR <= hiTicks) {
+                        g_mfg.directG0PeriodRing[g_mfg.directG0RingIdx] = dtR;
+                        g_mfg.directG0RingIdx = (g_mfg.directG0RingIdx + 1) % 10;
+                        if (g_mfg.directG0RingCount < 10) g_mfg.directG0RingCount++;
+                    } else if (dtR > hiTicks) {
+                        g_mfg.directG0RingCount = 0;
+                        g_mfg.directG0RingIdx = 0;
+                    }
+                }
+                g_mfg.directPrevRealBaseQpc = enterQpc.QuadPart;
+            } else {
+                g_mfg.directPrevRealBaseQpc = 0;
+            }
+            tickDirectModeBaseFrame(syncInterval, fgActive, enterQpc.QuadPart);
+            needOverlay = g_mfg.overlay.shouldDraw();
+            if (g_mfg.directHaveRealTarget) {
+                g_mfg.directHaveRealTarget = false;
+                hybridWaitUntil(g_mfg.directRealTargetQpc, g_mfg.directRealMaxWaitMs);
+            }
+        } else if (fgActive && ent.mult == 2 && g_mfg.qpcFreq.QuadPart > 0) {
+            // Direct-mode 2X pacing: place G0 cleanly at R_{n-1} + 0.5 * T_base (eliminates 0.6ms R->G0 clump at 2X too!)
+            const double qpcMs = (double)g_mfg.qpcFreq.QuadPart / 1000.0;
+            const int64_t prevR = g_mfg.lastRealFramePresentQpc.load(std::memory_order_acquire);
+            const double baseMs = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 4.0, 60.0);
+            const int64_t halfTicks = (int64_t)(baseMs * 0.48 * qpcMs);
+            if (prevR > 0 && enterQpc.QuadPart >= prevR && (enterQpc.QuadPart - prevR) < halfTicks) {
+                hybridWaitUntil(prevR + halfTicks, std::clamp(baseMs * 0.52, 0.5, 32.0));
+            }
+        }
+    }
 
     // Draw overlay if open (Home menu / F8 badge / toast) — non-blocking!
     if ((needOverlay || g_mfg.pacingDiagEnabled) && g_mfg.presentQueue && sc4) {
@@ -5342,7 +6221,7 @@ static HRESULT handleRealPresent(
     QueryPerformanceCounter(&r1);
     const double gapLastToRealMs = (!ent.isGenerated && ent.mult >= 3 && g_mfg.lastGenLastPresentQpc > 0 && g_mfg.qpcFreq.QuadPart > 0)
         ? (1000.0 * double(r0.QuadPart - g_mfg.lastGenLastPresentQpc) / double(g_mfg.qpcFreq.QuadPart)) : -1.0;
-    if (!ent.isGenerated && ent.mult >= 3 && gapLastToRealMs >= 0.0 && g_mfg.pacerHookActive) {
+    if (!directMode && !ent.isGenerated && ent.mult >= 3 && gapLastToRealMs >= 0.0 && g_mfg.pacerHookActive) {
         // Presenter-thread-local inverted-phase detector:
         // If G0/R ever invert (e.g. after a loading stall or reset frame), CASE 1 mistakenly runs on R after AMD's
         // full *outDelay1 sleep (dtR2G0 >= 0.72 * rem) and AMD's next G0 arrives immediately (< 0.90ms -> gapG2R < 0.90ms).
@@ -5387,12 +6266,17 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers(
     if (sc != (IDXGISwapChain*)g_mfg.realSC) {
         return g_mfg.origResizeBuffers(sc, bufCount, w, h, fmt, flags);
     }
-    UINT adjBufCount = (bufCount > 0 && bufCount < MIN_REAL_SWAPCHAIN_BUFFERS) ? MIN_REAL_SWAPCHAIN_BUFFERS : bufCount;
+    const bool allowBufBump = !g_mfg.directSwapChainMode.load(std::memory_order_acquire) || isSafeDirectBufBumpHost();
+    UINT adjBufCount = (allowBufBump && bufCount > 0 && bufCount < MIN_REAL_SWAPCHAIN_BUFFERS) ? MIN_REAL_SWAPCHAIN_BUFFERS : bufCount;
+    if (g_mfg.directSwapChainMode.load(std::memory_order_acquire) && g_mfg.directAddedWaitableFlag) {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
     g_mfg.scResizing.store(true, std::memory_order_seq_cst);
     waitForActivePresentsZero(500);
     HRESULT hr = S_OK;
     {
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
+        drainDirectGameQueueGpu();
         releasePresentGpuResources();
         if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
         hr = g_mfg.origResizeBuffers(sc, adjBufCount, w, h, fmt, flags);
@@ -5429,6 +6313,9 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
     if ((IDXGISwapChain*)sc != (IDXGISwapChain*)g_mfg.realSC) {
         return g_mfg.origResizeBuffers1(sc, bufCount, w, h, fmt, flags, nodeMask, presentQueues);
     }
+    if (g_mfg.directSwapChainMode.load(std::memory_order_acquire) && g_mfg.directAddedWaitableFlag) {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
     UINT adjBufCount = bufCount;
     UINT extMasks[16] = {};
     IUnknown* extQueues[16] = {};
@@ -5444,26 +6331,38 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
         if (curCnt > 16u) curCnt = 16u;
         for (UINT i = 0; i < curCnt; i++) {
             extMasks[i]  = nodeMask[0];
-            extQueues[i] = presentQueues[0];
+            extQueues[i] = (g_mfg.directSwapChainMode.load(std::memory_order_acquire) && g_mfg.directGameQueue && g_mfg.presentQueue)
+                ? (IUnknown*)g_mfg.presentQueue : presentQueues[0];
         }
         passMasks  = extMasks;
         passQueues = extQueues;
-    } else if (bufCount > 0 && bufCount < MIN_REAL_SWAPCHAIN_BUFFERS) {
+    } else if ((!g_mfg.directSwapChainMode.load(std::memory_order_acquire) || isSafeDirectBufBumpHost()) &&
+               bufCount > 0 && bufCount < MIN_REAL_SWAPCHAIN_BUFFERS) {
         adjBufCount = MIN_REAL_SWAPCHAIN_BUFFERS;
         if (nodeMask && presentQueues) {
             for (UINT i = 0; i < MIN_REAL_SWAPCHAIN_BUFFERS; i++) {
                 extMasks[i]  = nodeMask[i < bufCount ? i : 0];
-                extQueues[i] = presentQueues[i < bufCount ? i : 0];
+                extQueues[i] = (g_mfg.directSwapChainMode.load(std::memory_order_acquire) && g_mfg.directGameQueue && g_mfg.presentQueue)
+                    ? (IUnknown*)g_mfg.presentQueue : presentQueues[i < bufCount ? i : 0];
             }
             passMasks  = extMasks;
             passQueues = extQueues;
         }
+    } else if (g_mfg.directSwapChainMode.load(std::memory_order_acquire) && g_mfg.directGameQueue && g_mfg.presentQueue &&
+               bufCount > 0 && bufCount <= 16u && nodeMask && presentQueues) {
+        for (UINT i = 0; i < bufCount; i++) {
+            extMasks[i]  = nodeMask[i];
+            extQueues[i] = (IUnknown*)g_mfg.presentQueue;
+        }
+        passMasks  = extMasks;
+        passQueues = extQueues;
     }
     g_mfg.scResizing.store(true, std::memory_order_seq_cst);
     waitForActivePresentsZero(500);
     HRESULT hr = S_OK;
     {
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
+        drainDirectGameQueueGpu();
         releasePresentGpuResources();
         if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers1(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
         hr = g_mfg.origResizeBuffers1(sc, adjBufCount, w, h, fmt, flags, passMasks, passQueues);
@@ -5529,7 +6428,19 @@ static void hookProxySwapChain(IDXGISwapChain4* proxySC) {
 static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* presentQueue, HWND hwnd) {
     if (!realSC) return;
     std::lock_guard<std::mutex> lk(g_mfg.mtx);
-    if (g_mfg.realSC == realSC && g_mfg.hookedRealVt != nullptr) return;
+    if (g_mfg.realSC == realSC && g_mfg.hookedRealVt != nullptr) {
+        if (presentQueue && !g_mfg.presentQueue) {
+            g_mfg.presentQueue = presentQueue;
+            g_mfg.presentQueue->AddRef();
+            if (g_mfg.directSwapChainMode.load(std::memory_order_acquire)) {
+                hookDirectQueueLocked(presentQueue);
+            }
+        }
+        return;
+    }
+    if (g_mfg.realSC && g_mfg.realSC != realSC) {
+        releasePresentGpuResources();
+    }
 
     g_mfg.scShuttingDown.store(false, std::memory_order_release);
     g_mfg.scResizing.store(false, std::memory_order_release);
@@ -5540,9 +6451,14 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
     g_mfg.al2NegProbeTick = 0;
     g_mfg.realSC = realSC;
     if (g_mfg.presentQueue != presentQueue) {
+        unhookDirectQueueLocked();
         if (g_mfg.presentQueue) g_mfg.presentQueue->Release();
         g_mfg.presentQueue = presentQueue;
         if (g_mfg.presentQueue) g_mfg.presentQueue->AddRef();
+    }
+    if (g_mfg.directSwapChainMode.load(std::memory_order_acquire)) {
+        ID3D12CommandQueue* watchQ = g_mfg.directGameQueue ? g_mfg.directGameQueue : g_mfg.presentQueue;
+        if (watchQ) hookDirectQueueLocked(watchQ);
     }
     if (hwnd) {
         g_mfg.gameHwnd = hwnd;
@@ -5613,64 +6529,1069 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
     }
 }
 
+static thread_local bool tls_inScCreate = false;
+
+// Lightweight COM IDXGISwapChain4 proxy for standalone / direct-SwapChain hosts (e.g. larp.exe).
+// 1. Exposes ordinary D3D12 Texture2D proxy backbuffers to the host (100% legal cross-queue access, ZERO 0x887A002B!).
+// 2. Runs the real 12-buffer DXGI SwapChain exclusively on our dedicated HIGH-priority presentQueue.
+// 3. Uses a dedicated HIGHEST-priority Async GPU-Anchored Pacer Thread so larp.exe's thread returns in ~0.1 ms
+//    (ZERO Base FPS loss, 98% GPU busy!) while EVERY output frame (G0, G1..G4, R_n) flips on GPU completion
+//    at exact 1/N * T_gpu spacing with ~0.2 ms gpuLag across ALL multipliers (2x..6x)!
+struct DirectProxySwapChain final : public IDXGISwapChain4 {
+    static constexpr UINT MAX_PROXY_BUFS = 16;
+
+    struct AsyncPresentJob {
+        bool            isGen = false;
+        int             mult = 2;
+        int             ringSlot = -1;
+        int             extraCnt = 0;
+        ID3D12Resource* stageTex = nullptr;
+        UINT64          readyFenceVal = 0;
+        UINT            syncInterval = 0;
+        UINT            flags = 0;
+        bool            hasPresent1 = false;
+        DXGI_PRESENT_PARAMETERS present1{};
+    };
+
+    std::atomic<ULONG> refCnt{1};
+    IDXGISwapChain4*   realSC = nullptr;
+    ID3D12Device*      dev = nullptr;
+    ID3D12Resource*    proxyBufs[MAX_PROXY_BUFS] = {};
+    ID3D12Resource*    g0Stage[RING_SLOTS] = {};
+    ID3D12Resource*    realStage[RING_SLOTS] = {};
+    UINT               proxyCount = 0;
+    UINT               proxyIdx = 0;
+    uint32_t           g0StageFallbackIdx = 0;
+    uint32_t           realStageIdx = 0;
+    DXGI_USAGE         origUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    bool               injectedWaitable = false;
+    bool               proxyReady = false;
+
+    // Dedicated Async GPU-Anchored Pacer Thread state
+    std::mutex                  asyncMtx;
+    std::deque<AsyncPresentJob> asyncQueue;
+    HANDLE                      asyncWakeEvt = nullptr;
+    HANDLE                      asyncSpaceEvt = nullptr;
+    HANDLE                      asyncIdleEvt = nullptr;
+    HANDLE                      asyncFenceEvt = nullptr;
+    HANDLE                      asyncThread = nullptr;
+    std::atomic<bool>           asyncStop{false};
+    std::atomic<bool>           asyncPaused{false};
+    std::atomic<bool>           asyncBusy{false};
+    int64_t                     asyncPrevG0GpuQpc = 0;
+    int64_t                     asyncGpuPeriodRing[10] = {};
+    int                         asyncGpuRingIdx = 0;
+    int                         asyncGpuRingCount = 0;
+    int64_t                     asyncNextRealTargetQpc = 0;
+    double                      asyncNextRealMaxWaitMs = 0.0;
+    bool                        asyncHaveRealTarget = false;
+
+    DirectProxySwapChain(IDXGISwapChain4* sc, ID3D12Device* d, UINT wantCount, DXGI_USAGE usage, bool addedWaitable)
+        : realSC(sc), dev(d), origUsage(usage), injectedWaitable(addedWaitable)
+    {
+        if (realSC) realSC->AddRef();
+        if (dev) dev->AddRef();
+        asyncWakeEvt  = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        asyncSpaceEvt = CreateEventA(nullptr, TRUE,  TRUE,  nullptr);
+        asyncIdleEvt  = CreateEventA(nullptr, TRUE,  TRUE,  nullptr);
+        asyncFenceEvt = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        DXGI_SWAP_CHAIN_DESC1 sd{};
+        if (realSC && SUCCEEDED(realSC->GetDesc1(&sd)) && sd.Width > 0 && sd.Height > 0) {
+            proxyReady = createProxyBuffers(wantCount, sd.Width, sd.Height, sd.Format, usage);
+        }
+        if (proxyReady && asyncWakeEvt && asyncSpaceEvt && asyncIdleEvt && asyncFenceEvt) {
+            asyncThread = CreateThread(nullptr, 0, &asyncPacerEntry, this, 0, nullptr);
+            if (asyncThread) {
+                SetThreadPriority(asyncThread, THREAD_PRIORITY_HIGHEST);
+            } else {
+                proxyReady = false;
+            }
+        } else {
+            proxyReady = false;
+        }
+    }
+
+    ~DirectProxySwapChain() {
+        stopAsyncThread();
+        drainDirectGameQueueGpu();
+        drainDirectStagingQueueGpu();
+        drainPresentQueueGpu();
+        {
+            std::lock_guard<std::mutex> lk(g_mfg.mtx);
+            if (g_mfg.directProxySC == static_cast<IDXGISwapChain4*>(this)) {
+                g_mfg.directProxySC = nullptr;
+            }
+        }
+        clearProxyBufTable();
+        releaseProxyBuffers();
+        if (asyncWakeEvt)  { CloseHandle(asyncWakeEvt);  asyncWakeEvt = nullptr; }
+        if (asyncSpaceEvt) { CloseHandle(asyncSpaceEvt); asyncSpaceEvt = nullptr; }
+        if (asyncIdleEvt)  { CloseHandle(asyncIdleEvt);  asyncIdleEvt = nullptr; }
+        if (asyncFenceEvt) { CloseHandle(asyncFenceEvt); asyncFenceEvt = nullptr; }
+        if (realSC) { realSC->Release(); realSC = nullptr; }
+        if (dev) { dev->Release(); dev = nullptr; }
+    }
+
+    void publishProxyBufTable() {
+        for (UINT i = 0; i < MAX_PROXY_BUFS; ++i) {
+            g_mfg.directProxyBufTable[i].store(i < proxyCount ? proxyBufs[i] : nullptr, std::memory_order_release);
+        }
+        g_mfg.directProxyBufCount.store(proxyCount, std::memory_order_release);
+    }
+
+    void clearProxyBufTable() {
+        g_mfg.directProxyBufCount.store(0, std::memory_order_release);
+        for (UINT i = 0; i < MAX_PROXY_BUFS; ++i) {
+            g_mfg.directProxyBufTable[i].store(nullptr, std::memory_order_release);
+        }
+    }
+
+    void stopAsyncThread() {
+        asyncStop.store(true, std::memory_order_release);
+        asyncPaused.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(asyncMtx);
+            asyncQueue.clear();
+            if (asyncSpaceEvt) SetEvent(asyncSpaceEvt);
+        }
+        if (asyncWakeEvt) SetEvent(asyncWakeEvt);
+        if (asyncFenceEvt) SetEvent(asyncFenceEvt);
+        if (asyncThread) {
+            WaitForSingleObject(asyncThread, 1500);
+            CloseHandle(asyncThread);
+            asyncThread = nullptr;
+        }
+    }
+
+    void pauseAndDrainAsyncPacer(bool dropPending) {
+        asyncPaused.store(true, std::memory_order_release);
+        if (dropPending) {
+            std::lock_guard<std::mutex> lk(asyncMtx);
+            asyncQueue.clear();
+            if (asyncSpaceEvt) SetEvent(asyncSpaceEvt);
+        }
+        if (asyncWakeEvt) SetEvent(asyncWakeEvt);
+        if (dropPending && asyncFenceEvt) SetEvent(asyncFenceEvt);
+        if (asyncIdleEvt) WaitForSingleObject(asyncIdleEvt, 500);
+        asyncPrevG0GpuQpc = 0;
+        asyncGpuRingCount = 0;
+        asyncGpuRingIdx = 0;
+        asyncHaveRealTarget = false;
+    }
+
+    void resumeAsyncPacer() {
+        asyncPaused.store(false, std::memory_order_release);
+        if (asyncWakeEvt) SetEvent(asyncWakeEvt);
+    }
+
+    void releaseProxyBuffers() {
+        clearProxyBufTable();
+        for (UINT i = 0; i < MAX_PROXY_BUFS; ++i) {
+            if (proxyBufs[i]) { proxyBufs[i]->Release(); proxyBufs[i] = nullptr; }
+        }
+        for (int i = 0; i < RING_SLOTS; ++i) {
+            if (g0Stage[i])   { g0Stage[i]->Release();   g0Stage[i] = nullptr; }
+            if (realStage[i]) { realStage[i]->Release(); realStage[i] = nullptr; }
+        }
+        proxyCount = 0;
+        proxyIdx = 0;
+        g0StageFallbackIdx = 0;
+        realStageIdx = 0;
+    }
+
+    bool createProxyBuffers(UINT cnt, UINT w, UINT h, DXGI_FORMAT fmt, DXGI_USAGE usage) {
+        releaseProxyBuffers();
+        if (!dev || w == 0 || h == 0) return false;
+        cnt = std::clamp<UINT>(cnt, 2u, MAX_PROXY_BUFS);
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w;
+        rd.Height = h;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = fmt;
+        rd.SampleDesc.Count = 1;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (usage & DXGI_USAGE_UNORDERED_ACCESS) {
+            rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        }
+        for (UINT i = 0; i < cnt; ++i) {
+            HRESULT hr = dev->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(&proxyBufs[i]));
+            if (FAILED(hr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+                rd.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                hr = dev->CreateCommittedResource(
+                    &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+                    nullptr, IID_PPV_ARGS(&proxyBufs[i]));
+            }
+            if (FAILED(hr) || !proxyBufs[i]) {
+                releaseProxyBuffers();
+                return false;
+            }
+        }
+        // Staging rings for Async GPU-Anchored Pacer Thread (copy-only DEFAULT Texture2Ds, minimal footprint)
+        D3D12_RESOURCE_DESC sd = rd;
+        sd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        for (int i = 0; i < RING_SLOTS; ++i) {
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &sd,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g0Stage[i]))) || !g0Stage[i] ||
+                FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &sd,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&realStage[i]))) || !realStage[i])
+            {
+                releaseProxyBuffers();
+                return false;
+            }
+        }
+        proxyCount = cnt;
+        proxyIdx = 0;
+        publishProxyBufTable();
+        return true;
+    }
+
+    HRESULT callRawOrigPresentLocked(UINT si, UINT flags, const DXGI_PRESENT_PARAMETERS* p1, bool fgNow) {
+        g_mfg.totalRealPresents.fetch_add(1, std::memory_order_relaxed);
+        HRESULT hrP = (p1 && g_mfg.origPresent1)
+            ? g_mfg.origPresent1((IDXGISwapChain1*)realSC, si, flags, p1)
+            : (g_mfg.origPresent ? g_mfg.origPresent(realSC, si, flags) : realSC->Present(si, flags));
+        if (SUCCEEDED(hrP) && !(flags & DXGI_PRESENT_TEST) && g_mfg.qpcFreq.QuadPart > 0) {
+            LARGE_INTEGER pq{};
+            QueryPerformanceCounter(&pq);
+            if (g_mfg.lastOutPresentQpc > 0) {
+                float outDtMs = (float)(1000.0 * double(pq.QuadPart - g_mfg.lastOutPresentQpc) / double(g_mfg.qpcFreq.QuadPart));
+                int selM = g_mfg.atomicSelectedMode.load(std::memory_order_relaxed);
+                g_mfg.tele.recordOutputPresent(fgNow, selM, g_mfg.multiplier.load(std::memory_order_relaxed), outDtMs);
+            }
+            g_mfg.lastOutPresentQpc = pq.QuadPart;
+        }
+        return hrP;
+    }
+
+    HRESULT presentStagedFrame(
+        ID3D12Resource* srcTex, int diagKind, int mult, UINT syncInterval, UINT flags,
+        const DXGI_PRESENT_PARAMETERS* p1, bool fgNow)
+    {
+        if (!realSC || !srcTex || !g_mfg.presentQueue) return S_OK;
+        const bool wantTearFree = g_mfg.tearFreeMailbox.load(std::memory_order_acquire) ||
+                                  (syncInterval > 0) ||
+                                  g_mfg.gameRequestedVsync.load(std::memory_order_acquire);
+        const bool canInjectTearing = !wantTearFree &&
+                                      g_mfg.realScCanTear.load(std::memory_order_acquire) &&
+                                      !g_mfg.realScIsFullscreen.load(std::memory_order_acquire) &&
+                                      !g_mfg.tearingOverrideBlocked.load(std::memory_order_acquire);
+        const UINT baseFlags = wantTearFree ? (flags & ~DXGI_PRESENT_ALLOW_TEARING) : (flags & DXGI_PRESENT_ALLOW_TEARING);
+        UINT useFlags = (!wantTearFree && baseFlags == 0 && canInjectTearing) ? DXGI_PRESENT_ALLOW_TEARING : baseFlags;
+        const UINT useSi = fgNow ? 0u : syncInterval;
+        const bool needOverlay = g_mfg.overlay.shouldDraw();
+
+        std::lock_guard<std::mutex> qlk(g_mfg.presentQueueMtx);
+        if (g_mfg.scShuttingDown.load(std::memory_order_acquire) ||
+            g_mfg.scResizing.load(std::memory_order_acquire)) {
+            return S_OK;
+        }
+        if (g_mfg.pacingDiagEnabled) diagMaybeFlushPixDiff();
+        UINT idx = realSC->GetCurrentBackBufferIndex();
+        ID3D12Resource* bb = nullptr;
+        if (SUCCEEDED(realSC->GetBuffer(idx, IID_PPV_ARGS(&bb))) && bb) {
+            if (ensurePresentCmd(bb)) {
+                submitSubFrameBlitAsync(bb, srcTex, D3D12_RESOURCE_STATE_COMMON, needOverlay, fgNow);
+                if (g_mfg.pacingDiagEnabled && fgNow) {
+                    if (diagKind == 0) {
+                        g_mfg.diagPixCounter++;
+                        if (g_mfg.diagPixPhase == 2) {
+                            g_mfg.diagPixPhase = diagCaptureCenterPatch(bb, 3) ? 3 : 0;
+                        } else if (g_mfg.diagPixPhase == 0 && g_mfg.diagPixCounter >= g_mfg.diagPixNextBurst) {
+                            g_mfg.diagPixNextBurst = g_mfg.diagPixCounter + 120ULL;
+                            if (diagCaptureCenterPatch(bb, 0)) {
+                                g_mfg.diagPixPhase = 1;
+                                g_mfg.diagPixHaveG1 = false;
+                                g_mfg.diagPixMult = mult;
+                            }
+                        }
+                    } else if (diagKind == 1 && g_mfg.diagPixPhase == 1) {
+                        if (diagCaptureCenterPatch(bb, 1)) {
+                            g_mfg.diagPixPhase = 2;
+                            g_mfg.diagPixHaveG1 = false;
+                            g_mfg.diagPixMult = mult;
+                        }
+                    } else if (diagKind == 2 && g_mfg.diagPixPhase == 2) {
+                        if (diagCaptureCenterPatch(bb, 2)) {
+                            g_mfg.diagPixHaveG1 = true;
+                        }
+                    }
+                }
+            }
+            bb->Release();
+        }
+        if (g_mfg.pacingDiagEnabled && fgNow) {
+            diagRecordPresent(realSC, diagKind, mult);
+        }
+        HRESULT hr = callRawOrigPresentLocked(useSi, useFlags, p1, fgNow);
+        if (hr == DXGI_ERROR_INVALID_CALL && (useFlags & DXGI_PRESENT_ALLOW_TEARING) && baseFlags == 0) {
+            g_mfg.tearingOverrideBlocked.store(true, std::memory_order_release);
+            hr = callRawOrigPresentLocked(useSi, 0, p1, fgNow);
+        }
+        return hr;
+    }
+
+    static DWORD WINAPI asyncPacerEntry(LPVOID param) {
+        static_cast<DirectProxySwapChain*>(param)->asyncPacerLoop();
+        return 0;
+    }
+
+    void waitFenceGpuDone(UINT64 fv) {
+        if (fv == 0 || !g_mfg.directSyncFence || !asyncFenceEvt) return;
+        if (g_mfg.directSyncFence->GetCompletedValue() >= fv) return;
+        ResetEvent(asyncFenceEvt);
+        if (SUCCEEDED(g_mfg.directSyncFence->SetEventOnCompletion(fv, asyncFenceEvt))) {
+            WaitForSingleObject(asyncFenceEvt, 250);
+        }
+    }
+
+    void asyncPacerLoop() {
+        while (!asyncStop.load(std::memory_order_acquire)) {
+            AsyncPresentJob job{};
+            bool haveJob = false;
+            {
+                std::lock_guard<std::mutex> lk(asyncMtx);
+                if (!asyncPaused.load(std::memory_order_acquire) && !asyncQueue.empty()) {
+                    job = asyncQueue.front();
+                    asyncQueue.pop_front();
+                    haveJob = true;
+                    asyncBusy.store(true, std::memory_order_release);
+                    if (asyncIdleEvt) ResetEvent(asyncIdleEvt);
+                    if (asyncSpaceEvt && asyncQueue.size() < 4) SetEvent(asyncSpaceEvt);
+                } else {
+                    asyncBusy.store(false, std::memory_order_release);
+                    if (asyncIdleEvt && asyncQueue.empty()) SetEvent(asyncIdleEvt);
+                }
+            }
+            if (!haveJob) {
+                WaitForSingleObject(asyncWakeEvt, 50);
+                continue;
+            }
+            if (asyncStop.load(std::memory_order_acquire) ||
+                asyncPaused.load(std::memory_order_acquire) ||
+                g_mfg.scShuttingDown.load(std::memory_order_acquire) ||
+                g_mfg.scResizing.load(std::memory_order_acquire))
+            {
+                continue;
+            }
+
+            const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
+            const DXGI_PRESENT_PARAMETERS* p1 = job.hasPresent1 ? &job.present1 : nullptr;
+
+            if (job.isGen) {
+                // 1. Wait (0% CPU) for exact hardware GPU completion of Frame N (3D + MLFG + HUD-FIX)!
+                waitFenceGpuDone(job.readyFenceVal);
+                if (asyncStop.load(std::memory_order_acquire) ||
+                    asyncPaused.load(std::memory_order_acquire) ||
+                    g_mfg.scResizing.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                LARGE_INTEGER t0{};
+                QueryPerformanceCounter(&t0);
+
+                // 2. Measure true hardware GPU base period T_gpu (10-sample trimmed mean)
+                const int64_t loTicks = (int64_t)(3.0 * qpcMs);
+                const int64_t hiTicks = (int64_t)(125.0 * qpcMs);
+                if (asyncPrevG0GpuQpc > 0) {
+                    int64_t dtG = t0.QuadPart - asyncPrevG0GpuQpc;
+                    if (dtG >= loTicks && dtG <= hiTicks) {
+                        asyncGpuPeriodRing[asyncGpuRingIdx] = dtG;
+                        asyncGpuRingIdx = (asyncGpuRingIdx + 1) % 10;
+                        if (asyncGpuRingCount < 10) asyncGpuRingCount++;
+                    } else if (dtG > hiTicks) {
+                        asyncGpuRingCount = 0;
+                        asyncGpuRingIdx = 0;
+                    }
+                }
+                asyncPrevG0GpuQpc = t0.QuadPart;
+
+                int64_t baseGpuT = 0;
+                const int rCnt = std::clamp(asyncGpuRingCount, 0, 10);
+                if (rCnt >= 6) {
+                    int64_t sum = 0, mn = asyncGpuPeriodRing[0], mx = asyncGpuPeriodRing[0];
+                    for (int i = 0; i < rCnt; ++i) {
+                        int64_t v = asyncGpuPeriodRing[i];
+                        sum += v; if (v < mn) mn = v; if (v > mx) mx = v;
+                    }
+                    baseGpuT = (sum - mn - mx) / (int64_t)(rCnt - 2);
+                } else if (rCnt >= 2) {
+                    int64_t sum = 0;
+                    for (int i = 0; i < rCnt; ++i) sum += asyncGpuPeriodRing[i];
+                    baseGpuT = sum / (int64_t)rCnt;
+                } else {
+                    const double seedMs = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 4.0, 60.0);
+                    baseGpuT = (int64_t)(seedMs * qpcMs);
+                }
+                baseGpuT = std::clamp(baseGpuT, loTicks, hiTicks);
+                const int mult = std::clamp(job.mult, 2, 6);
+                // 0.970x safety factor guarantees R_n completes just before G0_{N+1} finishes on GPU!
+                const int64_t subTicks = std::max<int64_t>(1, ((baseGpuT * 970LL) / 1000LL) / (int64_t)mult);
+                const double subDtMs = (qpcMs > 0.0) ? ((double)subTicks / qpcMs) : 0.0;
+
+                // 3. Flip G0 IMMEDIATELY at t0 on EMPTY HIGH-priority dedicatedPresentQ (gpuLag ~0.2ms!)
+                presentStagedFrame(job.stageTex, 1, mult, job.syncInterval, job.flags, p1, true);
+
+                // 3b. Run 1-dispatch HUD-FIX (0.18ms) right after G0 flip, during the 6-10ms gap before G1!
+                const int extraCnt = std::clamp(job.extraCnt, 0, MAX_EXTRA_FRAMES);
+                if (extraCnt > 0 && job.ringSlot >= 0 && job.ringSlot < RING_SLOTS && job.stageTex) {
+                    std::lock_guard<std::mutex> qlk(g_mfg.presentQueueMtx);
+                    if (ensurePresentCmd(job.stageTex)) {
+                        submitHudFix(job.stageTex, job.ringSlot, extraCnt);
+                    }
+                }
+
+                // 4. Flip extra generated sub-frames G1..G_{N-2} at t0 + 1/N .. (N-2)/N * T_gpu
+                for (int e = 0; e < extraCnt; ++e) {
+                    if (asyncStop.load(std::memory_order_acquire) ||
+                        asyncPaused.load(std::memory_order_acquire) ||
+                        g_mfg.scShuttingDown.load(std::memory_order_acquire) ||
+                        g_mfg.scResizing.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    if (job.ringSlot < 0 || job.ringSlot >= RING_SLOTS || !g_mfg.extraRing[job.ringSlot][e]) break;
+                    hybridWaitUntil(t0.QuadPart + (int64_t)(e + 1) * subTicks, std::clamp(subDtMs * 1.15, 0.5, 40.0));
+                    if (asyncStop.load(std::memory_order_acquire) ||
+                        asyncPaused.load(std::memory_order_acquire) ||
+                        g_mfg.scResizing.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    presentStagedFrame(g_mfg.extraRing[job.ringSlot][e], 2 + e, mult, job.syncInterval, job.flags, p1, true);
+                }
+
+                // 5. Schedule R_n at t0 + (N-1)/N * T_gpu (works identically for 2x, 3x, 4x, 5x, 6x!)
+                asyncNextRealTargetQpc = t0.QuadPart + (int64_t)(mult - 1) * subTicks;
+                asyncNextRealMaxWaitMs = std::clamp(subDtMs * 1.15, 0.5, 45.0);
+                asyncHaveRealTarget = true;
+
+                if (extraCnt > 0) {
+                    uint64_t burst = g_mfg.totalMfgBursts.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (burst == 1 || burst == 10 || (burst % 300) == 0) {
+                        if (g_mfg.log) {
+                            g_mfg.log("[RDNA-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB)\n",
+                                mult, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
+                                g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), subDtMs,
+                                g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
+                                g_mfg.liveGpuUtilPct.load(),
+                                g_mfg.tele.liveVramUsedMB.load(std::memory_order_relaxed),
+                                g_mfg.tele.liveVramBudgetMB.load(std::memory_order_relaxed));
+                        }
+                    }
+                }
+            } else {
+                // Real frame R_n: already completed on GPU (bypassed Frame N+1!), wait until (N-1)/N * T_gpu and flip!
+                waitFenceGpuDone(job.readyFenceVal);
+                if (asyncHaveRealTarget) {
+                    asyncHaveRealTarget = false;
+                    hybridWaitUntil(asyncNextRealTargetQpc, asyncNextRealMaxWaitMs);
+                }
+                if (asyncStop.load(std::memory_order_acquire) ||
+                    asyncPaused.load(std::memory_order_acquire) ||
+                    g_mfg.scResizing.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                LARGE_INTEGER r0{};
+                QueryPerformanceCounter(&r0);
+                g_mfg.lastRealFramePresentQpc.store(r0.QuadPart, std::memory_order_release);
+                presentStagedFrame(job.stageTex, 0, job.mult, job.syncInterval, job.flags, p1, true);
+            }
+        }
+        asyncBusy.store(false, std::memory_order_release);
+        if (asyncIdleEvt) SetEvent(asyncIdleEvt);
+    }
+
+    HRESULT presentCommon(UINT si, UINT flags, const DXGI_PRESENT_PARAMETERS* p1) {
+        if (!realSC) return DXGI_ERROR_INVALID_CALL;
+        if (flags & DXGI_PRESENT_TEST) {
+            std::lock_guard<std::mutex> qlk(g_mfg.presentQueueMtx);
+            return callRawOrigPresentLocked(si, flags, p1, false);
+        }
+        if (g_mfg.scShuttingDown.load(std::memory_order_acquire) ||
+            g_mfg.scResizing.load(std::memory_order_acquire))
+        {
+            return S_OK;
+        }
+        ID3D12Resource* srcProxy = (proxyIdx < proxyCount) ? proxyBufs[proxyIdx] : nullptr;
+        const uint64_t nowTick = GetTickCount64();
+        const bool fgActive = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire) &&
+                              (nowTick - g_mfg.lastFgDispatchTick.load(std::memory_order_acquire) < 500ULL);
+        LARGE_INTEGER enterQpc{};
+        QueryPerformanceCounter(&enterQpc);
+
+        // FG=OFF (menus / loading): zero async delay, present directly on dedicatedPresentQ!
+        if (!fgActive) {
+            pauseAndDrainAsyncPacer(false);
+            {
+                std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+                g_mfg.presentQueueFifo.clear();
+            }
+            g_mfg.directPendingGenBb.store(nullptr, std::memory_order_release);
+            g_mfg.directHaveGenFenceForReal.store(false, std::memory_order_release);
+            tickDirectModeBaseFrame(si, false, enterQpc.QuadPart);
+            HRESULT hr = S_OK;
+            if (srcProxy && g_mfg.presentQueue) {
+                const bool needOverlay = g_mfg.overlay.shouldDraw();
+                std::lock_guard<std::mutex> qlk(g_mfg.presentQueueMtx);
+                if (g_mfg.directPresClRedirected.exchange(false, std::memory_order_acq_rel)) {
+                    if (g_mfg.directStagingQueue && g_mfg.directSyncFence) {
+                        UINT64 sv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+                        g_mfg.directStagingQueue->Signal(g_mfg.directSyncFence, sv);
+                        g_mfg.presentQueue->Wait(g_mfg.directSyncFence, sv);
+                    }
+                } else {
+                    syncDirectGameToPresentQueue();
+                }
+                UINT rIdx = realSC->GetCurrentBackBufferIndex();
+                ID3D12Resource* realBb = nullptr;
+                if (SUCCEEDED(realSC->GetBuffer(rIdx, IID_PPV_ARGS(&realBb))) && realBb) {
+                    if (ensurePresentCmd(realBb)) {
+                        submitSubFrameBlitAsync(realBb, srcProxy, D3D12_RESOURCE_STATE_COMMON, needOverlay, false);
+                        syncPresentToDirectGameQueue();
+                    }
+                    realBb->Release();
+                }
+                hr = callRawOrigPresentLocked(si, flags, p1, false);
+            }
+            if (proxyCount > 0) proxyIdx = (proxyIdx + 1u) % proxyCount;
+            return hr;
+        }
+
+        // FG=ON: Hardware-locked G0 vs R_n classification, zero-CPU-wait staging on HIGH-priority queue,
+        // and non-blocking enqueue onto DirectAsyncPacerThread (returns in ~0.1 ms -> ZERO Base FPS loss!)
+        if (asyncPaused.load(std::memory_order_acquire)) resumeAsyncPacer();
+
+        PresentQueueEntry ent = {false, g_mfg.multiplier.load(std::memory_order_relaxed), -1, 0};
+        if (g_mfg.directCopyTrackerActive.load(std::memory_order_acquire) && srcProxy) {
+            ID3D12Resource* pendBb = g_mfg.directPendingGenBb.load(std::memory_order_acquire);
+            bool isHwGen = false;
+            if (pendBb != nullptr && srcProxy == pendBb) {
+                g_mfg.directPendingGenBb.compare_exchange_strong(pendBb, nullptr, std::memory_order_acq_rel);
+                isHwGen = true;
+            }
+            std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+            if (isHwGen) {
+                g_mfg.directG0MatchedCount.fetch_add(1, std::memory_order_relaxed);
+                int newestGenIdx = -1;
+                for (int i = (int)g_mfg.presentQueueFifo.size() - 1; i >= 0; --i) {
+                    if (g_mfg.presentQueueFifo[i].isGenerated) { newestGenIdx = i; break; }
+                }
+                if (newestGenIdx >= 0) {
+                    ent = g_mfg.presentQueueFifo[newestGenIdx];
+                    g_mfg.presentQueueFifo.erase(g_mfg.presentQueueFifo.begin(), g_mfg.presentQueueFifo.begin() + newestGenIdx + 1);
+                } else {
+                    ent = {true, 2, -1, 0};
+                }
+            } else {
+                if (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated) {
+                    ent = g_mfg.presentQueueFifo.front();
+                    g_mfg.presentQueueFifo.pop_front();
+                }
+            }
+        } else {
+            std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+            if (!g_mfg.presentQueueFifo.empty()) {
+                ent = g_mfg.presentQueueFifo.front();
+                g_mfg.presentQueueFifo.pop_front();
+            }
+        }
+
+        if (!ent.isGenerated) {
+            tickDirectModeBaseFrame(si, true, enterQpc.QuadPart);
+        }
+
+        // Backpressure guard (only waits if >= 4 jobs = 2 full base frames are already queued)
+        {
+            bool needWait = false;
+            {
+                std::lock_guard<std::mutex> lk(asyncMtx);
+                if (asyncQueue.size() >= 4) {
+                    if (asyncSpaceEvt) ResetEvent(asyncSpaceEvt);
+                    needWait = true;
+                }
+            }
+            if (needWait && asyncSpaceEvt) {
+                WaitForSingleObject(asyncSpaceEvt, 60);
+            }
+        }
+
+        // Stage srcProxy into g0Stage[slot] or realStage[rSlot] + fuse HUD-FIX on HIGH-priority queue (0ms CPU wait!)
+        ID3D12Resource* dstStage = nullptr;
+        if (ent.isGenerated) {
+            int s = (ent.ringSlot >= 0 && ent.ringSlot < RING_SLOTS) ? ent.ringSlot : (int)((g0StageFallbackIdx++) % RING_SLOTS);
+            dstStage = g0Stage[s];
+        } else {
+            dstStage = realStage[(realStageIdx++) % RING_SLOTS];
+        }
+
+        // Stage srcProxy into g0Stage[slot] or realStage[rSlot] on ISOLATED directStagingQueue!
+        // dedicatedPresentQ NEVER calls Wait() on directGameQueue or directStagingQueue -> ZERO 28ms FIFO stalls!
+        UINT64 readyFv = 0;
+        if (srcProxy && dstStage && g_mfg.directSyncFence) {
+            if (g_mfg.directStagingQueue) {
+                std::lock_guard<std::mutex> slk(g_mfg.stagingQueueMtx);
+                if (!g_mfg.directPresClRedirected.exchange(false, std::memory_order_acq_rel) && g_mfg.directGameQueue) {
+                    UINT64 sv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    g_mfg.directGameQueue->Signal(g_mfg.directSyncFence, sv);
+                    g_mfg.directStagingQueue->Wait(g_mfg.directSyncFence, sv);
+                }
+                copyTexOnStagingQueueAsync(dstStage, srcProxy);
+                readyFv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+                g_mfg.directStagingQueue->Signal(g_mfg.directSyncFence, readyFv);
+                if (g_mfg.directGameQueue) {
+                    g_mfg.directGameQueue->Wait(g_mfg.directSyncFence, readyFv);
+                }
+            } else if (g_mfg.presentQueue) {
+                std::lock_guard<std::mutex> qlk(g_mfg.presentQueueMtx);
+                if (!g_mfg.directPresClRedirected.exchange(false, std::memory_order_acq_rel)) {
+                    syncDirectGameToPresentQueue();
+                }
+                copyTexToTexAsync(dstStage, srcProxy);
+                syncPresentToDirectGameQueue();
+                readyFv = g_mfg.directSyncFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+                g_mfg.presentQueue->Signal(g_mfg.directSyncFence, readyFv);
+            }
+        }
+
+        if (proxyCount > 0) proxyIdx = (proxyIdx + 1u) % proxyCount;
+
+        AsyncPresentJob job{};
+        job.isGen = ent.isGenerated;
+        job.mult = std::clamp(ent.mult, 2, 6);
+        job.ringSlot = ent.ringSlot;
+        job.extraCnt = (ent.isGenerated && ent.ringSlot >= 0 && ent.ringSlot < RING_SLOTS && g_mfg.extraRing[ent.ringSlot][0])
+            ? std::clamp(ent.extraCnt, 0, MAX_EXTRA_FRAMES) : 0;
+        job.stageTex = dstStage;
+        job.readyFenceVal = readyFv;
+        job.syncInterval = si;
+        job.flags = flags;
+        if (p1) { job.hasPresent1 = true; job.present1 = *p1; }
+
+        {
+            std::lock_guard<std::mutex> lk(asyncMtx);
+            if (asyncIdleEvt) ResetEvent(asyncIdleEvt);
+            asyncQueue.push_back(job);
+            if (asyncQueue.size() >= 4 && asyncSpaceEvt) ResetEvent(asyncSpaceEvt);
+        }
+        if (asyncWakeEvt) SetEvent(asyncWakeEvt);
+        return S_OK;
+    }
+
+    // IUnknown
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == __uuidof(IUnknown) ||
+            riid == __uuidof(IDXGIObject) ||
+            riid == __uuidof(IDXGIDeviceSubObject) ||
+            riid == __uuidof(IDXGISwapChain) ||
+            riid == __uuidof(IDXGISwapChain1) ||
+            riid == __uuidof(IDXGISwapChain2) ||
+            riid == __uuidof(IDXGISwapChain3) ||
+            riid == __uuidof(IDXGISwapChain4))
+        {
+            AddRef();
+            *ppv = static_cast<IDXGISwapChain4*>(this);
+            return S_OK;
+        }
+        return realSC ? realSC->QueryInterface(riid, ppv) : E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refCnt.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = refCnt.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (n == 0) delete this;
+        return n;
+    }
+
+    // IDXGIObject
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT sz, const void* d) override { return realSC->SetPrivateData(g, sz, d); }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* o) override { return realSC->SetPrivateDataInterface(g, o); }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* sz, void* d) override { return realSC->GetPrivateData(g, sz, d); }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void** p) override { return realSC->GetParent(riid, p); }
+
+    // IDXGIDeviceSubObject
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** d) override { return realSC->GetDevice(riid, d); }
+
+    // IDXGISwapChain
+    HRESULT STDMETHODCALLTYPE Present(UINT si, UINT flags) override { return presentCommon(si, flags, nullptr); }
+    HRESULT STDMETHODCALLTYPE GetBuffer(UINT idx, REFIID riid, void** surf) override {
+        if (!surf) return E_POINTER;
+        *surf = nullptr;
+        if (idx >= proxyCount || !proxyBufs[idx]) return DXGI_ERROR_INVALID_CALL;
+        return proxyBufs[idx]->QueryInterface(riid, surf);
+    }
+    HRESULT STDMETHODCALLTYPE SetFullscreenState(WINBOOL fs, IDXGIOutput* tgt) override { return realSC->SetFullscreenState(fs, tgt); }
+    HRESULT STDMETHODCALLTYPE GetFullscreenState(WINBOOL* fs, IDXGIOutput** tgt) override { return realSC->GetFullscreenState(fs, tgt); }
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* d) override {
+        HRESULT hr = realSC->GetDesc(d);
+        if (SUCCEEDED(hr) && d) {
+            d->BufferCount = proxyCount;
+            if (injectedWaitable) d->Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        }
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT bufCount, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) override {
+        const UINT keepProxyCnt = (bufCount > 0) ? bufCount : proxyCount;
+        g_mfg.scResizing.store(true, std::memory_order_seq_cst);
+        pauseAndDrainAsyncPacer(true);
+        drainDirectGameQueueGpu();
+        drainDirectStagingQueueGpu();
+        drainPresentQueueGpu();
+        releaseProxyBuffers();
+        g_mfg.directHaveGenFenceForReal.store(false, std::memory_order_release);
+        g_mfg.directPresClRedirected.store(false, std::memory_order_release);
+        HRESULT hr = realSC->ResizeBuffers(bufCount, w, h, fmt, flags);
+        if (SUCCEEDED(hr)) {
+            DXGI_SWAP_CHAIN_DESC1 sd{};
+            if (SUCCEEDED(realSC->GetDesc1(&sd)) && sd.Width > 0 && sd.Height > 0) {
+                createProxyBuffers(keepProxyCnt, sd.Width, sd.Height, sd.Format, origUsage);
+            }
+        }
+        g_mfg.scResizing.store(false, std::memory_order_seq_cst);
+        resumeAsyncPacer();
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* m) override { return realSC->ResizeTarget(m); }
+    HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** o) override { return realSC->GetContainingOutput(o); }
+    HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* s) override { return realSC->GetFrameStatistics(s); }
+    HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* c) override { return realSC->GetLastPresentCount(c); }
+
+    // IDXGISwapChain1
+    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1* d) override {
+        HRESULT hr = realSC->GetDesc1(d);
+        if (SUCCEEDED(hr) && d) {
+            d->BufferCount = proxyCount;
+            if (injectedWaitable) d->Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        }
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* d) override { return realSC->GetFullscreenDesc(d); }
+    HRESULT STDMETHODCALLTYPE GetHwnd(HWND* h) override { return realSC->GetHwnd(h); }
+    HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID r, void** u) override { return realSC->GetCoreWindow(r, u); }
+    HRESULT STDMETHODCALLTYPE Present1(UINT si, UINT flags, const DXGI_PRESENT_PARAMETERS* p) override { return presentCommon(si, flags, p); }
+    WINBOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override { return realSC->IsTemporaryMonoSupported(); }
+    HRESULT STDMETHODCALLTYPE GetRestrictToOutput(IDXGIOutput** o) override { return realSC->GetRestrictToOutput(o); }
+    HRESULT STDMETHODCALLTYPE SetBackgroundColor(const DXGI_RGBA* c) override { return realSC->SetBackgroundColor(c); }
+    HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA* c) override { return realSC->GetBackgroundColor(c); }
+    HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION r) override { return realSC->SetRotation(r); }
+    HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION* r) override { return realSC->GetRotation(r); }
+
+    // IDXGISwapChain2
+    HRESULT STDMETHODCALLTYPE SetSourceSize(UINT w, UINT h) override { return realSC->SetSourceSize(w, h); }
+    HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* w, UINT* h) override { return realSC->GetSourceSize(w, h); }
+    HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT l) override { return realSC->SetMaximumFrameLatency(l); }
+    HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* l) override { return realSC->GetMaximumFrameLatency(l); }
+    HANDLE  STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override { return realSC->GetFrameLatencyWaitableObject(); }
+    HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F* m) override { return realSC->SetMatrixTransform(m); }
+    HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F* m) override { return realSC->GetMatrixTransform(m); }
+
+    // IDXGISwapChain3
+    UINT    STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return proxyIdx; }
+    HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE cs, UINT* s) override { return realSC->CheckColorSpaceSupport(cs, s); }
+    HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE cs) override { return realSC->SetColorSpace1(cs); }
+    HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT bufCount, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags, const UINT* nm, IUnknown* const* pq) override {
+        const UINT keepProxyCnt = (bufCount > 0) ? bufCount : proxyCount;
+        g_mfg.scResizing.store(true, std::memory_order_seq_cst);
+        pauseAndDrainAsyncPacer(true);
+        drainDirectGameQueueGpu();
+        drainDirectStagingQueueGpu();
+        drainPresentQueueGpu();
+        releaseProxyBuffers();
+        g_mfg.directHaveGenFenceForReal.store(false, std::memory_order_release);
+        g_mfg.directPresClRedirected.store(false, std::memory_order_release);
+        HRESULT hr = realSC->ResizeBuffers1(bufCount, w, h, fmt, flags, nm, pq);
+        if (SUCCEEDED(hr)) {
+            DXGI_SWAP_CHAIN_DESC1 sd{};
+            if (SUCCEEDED(realSC->GetDesc1(&sd)) && sd.Width > 0 && sd.Height > 0) {
+                createProxyBuffers(keepProxyCnt, sd.Width, sd.Height, sd.Format, origUsage);
+            }
+        }
+        g_mfg.scResizing.store(false, std::memory_order_seq_cst);
+        resumeAsyncPacer();
+        return hr;
+    }
+
+    // IDXGISwapChain4
+    HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE t, UINT sz, void* m) override { return realSC->SetHDRMetaData(t, sz, m); }
+};
+
 static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(
     IDXGIFactory2* fac, IUnknown* pDevice, HWND hWnd,
     const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFsDesc,
     IDXGIOutput* pRestrict, IDXGISwapChain1** ppSc)
 {
-    // CRITICAL FOR 4x MFG:
-    // AMD's FrameInterpolationSwapChainDX12 already saved the game's BufferCount (3) into m_proxyBufferCount,
-    // and bumped realDesc.BufferCount to >= 3 (2x = 2 presents + 1 free buffer).
-    // For 4x MFG (3 presents in GEN + 1 in REAL = 4 presents/frame), realSC MUST have >= 6 buffers so
-    // AMD's Presenter Thread NEVER stalls on CompositionFence waiting for an unretired flip-discard buffer!
+    const bool inFfxScCreate = tls_inScCreate;
+    // If an AMD FFX SwapChain already owns this process and this call is outside tryHandleSwapChainCreate, pass straight through.
+    if (!inFfxScCreate && g_mfg.scContext != nullptr) {
+        return g_mfg.origCreateScForHwnd(fac, pDevice, hWnd, pDesc, pFsDesc, pRestrict, ppSc);
+    }
+
+    ID3D12CommandQueue* probeQ = nullptr;
+    if (pDevice) pDevice->QueryInterface(IID_PPV_ARGS(&probeQ));
+    const bool isD3d12Flip = (probeQ != nullptr) && pDesc &&
+        (pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD ||
+         pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+    const bool isTinyDummy = pDesc && ((pDesc->Width > 0 && pDesc->Width < 64u) || (pDesc->Height > 0 && pDesc->Height < 64u));
+    const bool shouldAttachDirect = !inFfxScCreate && isD3d12Flip && hWnd != nullptr && !isTinyDummy && isSafeDirectBufBumpHost();
+    const bool shouldBumpBufs = isD3d12Flip && pDesc->BufferCount < MIN_REAL_SWAPCHAIN_BUFFERS &&
+        (inFfxScCreate || shouldAttachDirect);
+
+    // CRITICAL FOR 3x..6x MFG:
+    // For AMD FFX SwapChain (inFfxScCreate) or whitelisted direct hosts (e.g. larp.exe, which creates BufferCount=2 without waitable latency),
+    // inflate BufferCount to MIN_REAL_SWAPCHAIN_BUFFERS (12, fallback 8 -> orig) AND enable FRAME_LATENCY_WAITABLE_OBJECT
+    // on direct hosts so SetMaximumFrameLatency(12) lifts DXGI's default 3-frame flip-queue stall ceiling!
     DXGI_SWAP_CHAIN_DESC1 modDesc{};
     const DXGI_SWAP_CHAIN_DESC1* passDesc = pDesc;
     UINT origBufs = pDesc ? pDesc->BufferCount : 0;
-    if (pDesc &&
-        (pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD ||
-         pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) &&
-        pDesc->BufferCount < MIN_REAL_SWAPCHAIN_BUFFERS)
-    {
+    bool triedWaitable = false;
+    if (shouldBumpBufs) {
         modDesc = *pDesc;
         modDesc.BufferCount = MIN_REAL_SWAPCHAIN_BUFFERS;
+        if (shouldAttachDirect && (modDesc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) {
+            modDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            triedWaitable = true;
+        }
         passDesc = &modDesc;
     }
-    if (passDesc && g_mfg.log) {
-        g_mfg.log("[RDNA-MLFG] MFG: CreateSwapChainForHwnd %ux%u fmt=%d bufCount=%u->%u swapEffect=%u flags=0x%X\n",
-            passDesc->Width, passDesc->Height, (int)passDesc->Format, origBufs, passDesc->BufferCount,
-            (unsigned)passDesc->SwapEffect, passDesc->Flags);
+    // On whitelisted direct hosts (e.g. larp.exe), create a dedicated HIGH-priority DIRECT command queue
+    // exclusively for DXGI SwapChain presentation + G1..G4 blits! This isolates G1..G4 from the host's
+    // 100%-busy 3D game queue (eliminating 28ms GPU FIFO clumping / sawtooth scanout!).
+    IUnknown* passDevice = pDevice;
+    ID3D12CommandQueue* dedicatedPresentQ = nullptr;
+    ID3D12CommandQueue* dedicatedStagingQ = nullptr;
+    ID3D12Fence* dedicatedSyncFence = nullptr;
+    if (shouldAttachDirect && isSafeDirectBufBumpHost() && g_mfg.highPrioPresentQueue && probeQ) {
+        ID3D12Device* qDev = nullptr;
+        if (SUCCEEDED(probeQ->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
+            D3D12_COMMAND_QUEUE_DESC pqd = {};
+            pqd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            pqd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+            HRESULT hrQ = qDev->CreateCommandQueue(&pqd, IID_PPV_ARGS(&dedicatedPresentQ));
+            if (FAILED(hrQ)) {
+                pqd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+                hrQ = qDev->CreateCommandQueue(&pqd, IID_PPV_ARGS(&dedicatedPresentQ));
+            }
+            if (SUCCEEDED(hrQ) && dedicatedPresentQ) {
+                D3D12_COMMAND_QUEUE_DESC sqd = pqd;
+                if (FAILED(qDev->CreateCommandQueue(&sqd, IID_PPV_ARGS(&dedicatedStagingQ)))) {
+                    sqd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+                    qDev->CreateCommandQueue(&sqd, IID_PPV_ARGS(&dedicatedStagingQ));
+                }
+                if (SUCCEEDED(qDev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&dedicatedSyncFence))) && dedicatedSyncFence) {
+                    passDevice = dedicatedPresentQ;
+                    if (g_mfg.log) {
+                        g_mfg.log("[RDNA-MLFG] MFG: Created dedicated HIGH-priority direct present queue=%p (prio=%d, stagingQueue=%p, gameQueue=%p) for GPU preemption!\n",
+                            dedicatedPresentQ, (int)pqd.Priority, dedicatedStagingQ, probeQ);
+                    }
+                } else {
+                    if (dedicatedStagingQ) { dedicatedStagingQ->Release(); dedicatedStagingQ = nullptr; }
+                    dedicatedPresentQ->Release();
+                    dedicatedPresentQ = nullptr;
+                }
+            }
+            qDev->Release();
+        }
     }
-    HRESULT hr = g_mfg.origCreateScForHwnd(fac, pDevice, hWnd, passDesc, pFsDesc, pRestrict, ppSc);
+
+    if ((inFfxScCreate || shouldAttachDirect) && passDesc && g_mfg.log) {
+        g_mfg.log("[RDNA-MLFG] MFG: CreateSwapChainForHwnd (%s) %ux%u fmt=%d bufCount=%u->%u swapEffect=%u flags=0x%X->0x%X\n",
+            inFfxScCreate ? "FFX-SC" : "DIRECT-SC",
+            passDesc->Width, passDesc->Height, (int)passDesc->Format, origBufs, passDesc->BufferCount,
+            (unsigned)passDesc->SwapEffect, pDesc ? pDesc->Flags : 0u, passDesc->Flags);
+    }
+    HRESULT hr = g_mfg.origCreateScForHwnd(fac, passDevice, hWnd, passDesc, pFsDesc, pRestrict, ppSc);
+    if (FAILED(hr) && triedWaitable && pDesc) {
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] MFG: CreateSwapChainForHwnd with WAITABLE_OBJECT failed (hr=0x%08lX), retrying without waitable flag\n", hr);
+        }
+        modDesc.Flags = pDesc->Flags;
+        triedWaitable = false;
+        hr = g_mfg.origCreateScForHwnd(fac, passDevice, hWnd, &modDesc, pFsDesc, pRestrict, ppSc);
+    }
     if (FAILED(hr) && passDesc != pDesc && pDesc && modDesc.BufferCount > 8) {
         if (g_mfg.log) {
             g_mfg.log("[RDNA-MLFG] MFG: CreateSwapChainForHwnd with bufCount=%u failed (hr=0x%08lX), retrying with bufCount=8\n",
                 modDesc.BufferCount, hr);
         }
         modDesc.BufferCount = 8;
-        hr = g_mfg.origCreateScForHwnd(fac, pDevice, hWnd, &modDesc, pFsDesc, pRestrict, ppSc);
+        hr = g_mfg.origCreateScForHwnd(fac, passDevice, hWnd, &modDesc, pFsDesc, pRestrict, ppSc);
+    }
+    if (FAILED(hr) && passDevice != pDevice) {
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] MFG: CreateSwapChainForHwnd with dedicated present queue failed (hr=0x%08lX), falling back to host queue\n", hr);
+        }
+        passDevice = pDevice;
+        hr = g_mfg.origCreateScForHwnd(fac, passDevice, hWnd, passDesc, pFsDesc, pRestrict, ppSc);
     }
     if (FAILED(hr) && passDesc != pDesc && pDesc) {
         if (g_mfg.log) {
             g_mfg.log("[RDNA-MLFG] MFG: CreateSwapChainForHwnd with bufCount=%u failed (hr=0x%08lX), retrying with original bufCount=%u\n",
                 modDesc.BufferCount, hr, pDesc->BufferCount);
         }
+        triedWaitable = false;
         hr = g_mfg.origCreateScForHwnd(fac, pDevice, hWnd, pDesc, pFsDesc, pRestrict, ppSc);
     }
-    if (SUCCEEDED(hr) && ppSc && *ppSc) {
+    if (SUCCEEDED(hr) && ppSc && *ppSc && (inFfxScCreate || shouldAttachDirect)) {
         IDXGISwapChain4* sc4 = nullptr;
-        ID3D12CommandQueue* pq = nullptr;
         if (SUCCEEDED((*ppSc)->QueryInterface(IID_PPV_ARGS(&sc4))) && sc4) {
-            if (pDevice) pDevice->QueryInterface(IID_PPV_ARGS(&pq));
-            hookRealSwapChain(sc4, pq, hWnd);
-            if (pq) pq->Release();
-            sc4->Release();
+            if (inFfxScCreate) {
+                g_mfg.directSwapChainMode.store(false, std::memory_order_release);
+                g_mfg.directAddedWaitableFlag = false;
+                hookRealSwapChain(sc4, probeQ, hWnd);
+            } else {
+                bool useDedicated = (passDevice == dedicatedPresentQ && dedicatedPresentQ && dedicatedSyncFence);
+                DirectProxySwapChain* proxy = nullptr;
+                if (useDedicated) {
+                    ID3D12Device* pDev = nullptr;
+                    if (SUCCEEDED(probeQ->GetDevice(IID_PPV_ARGS(&pDev))) && pDev) {
+                        proxy = new DirectProxySwapChain(sc4, pDev, origBufs,
+                            pDesc ? pDesc->BufferUsage : DXGI_USAGE_RENDER_TARGET_OUTPUT, triedWaitable);
+                        pDev->Release();
+                        if (!proxy->proxyReady) {
+                            proxy->Release();
+                            proxy = nullptr;
+                            useDedicated = false;
+                        }
+                    } else {
+                        useDedicated = false;
+                    }
+                }
+                if (passDevice == dedicatedPresentQ && !useDedicated) {
+                    // Proxy buffer allocation failed -> cleanly fall back to host's own queue
+                    sc4->Release();
+                    sc4 = nullptr;
+                    (*ppSc)->Release();
+                    *ppSc = nullptr;
+                    hr = g_mfg.origCreateScForHwnd(fac, pDevice, hWnd, passDesc, pFsDesc, pRestrict, ppSc);
+                    if (SUCCEEDED(hr) && *ppSc) {
+                        (*ppSc)->QueryInterface(IID_PPV_ARGS(&sc4));
+                    }
+                }
+                if (SUCCEEDED(hr) && sc4) {
+                    {
+                        std::lock_guard<std::mutex> lk(g_mfg.mtx);
+                        if (g_mfg.directGameQueue) { g_mfg.directGameQueue->Release(); g_mfg.directGameQueue = nullptr; }
+                        if (g_mfg.directStagingQueue) { g_mfg.directStagingQueue->Release(); g_mfg.directStagingQueue = nullptr; }
+                        if (g_mfg.directSyncFence) { g_mfg.directSyncFence->Release(); g_mfg.directSyncFence = nullptr; }
+                        g_mfg.directSyncFenceVal.store(0, std::memory_order_release);
+                        g_mfg.directLastGenFrameFence.store(0, std::memory_order_release);
+                        g_mfg.directHaveGenFenceForReal.store(false, std::memory_order_release);
+                        g_mfg.directPresClRedirected.store(false, std::memory_order_release);
+                        g_mfg.directPresClBypassLogged.store(false, std::memory_order_release);
+                        g_mfg.directProxySC = proxy;
+                        if (useDedicated && dedicatedPresentQ && dedicatedSyncFence) {
+                            g_mfg.directGameQueue = probeQ;
+                            if (g_mfg.directGameQueue) g_mfg.directGameQueue->AddRef();
+                            g_mfg.directStagingQueue = dedicatedStagingQ;
+                            dedicatedStagingQ = nullptr; // ownership transferred
+                            g_mfg.directSyncFence = dedicatedSyncFence;
+                            dedicatedSyncFence = nullptr; // ownership transferred
+                        }
+                    }
+                    g_mfg.directSwapChainMode.store(true, std::memory_order_release);
+                    g_mfg.directAddedWaitableFlag = triedWaitable;
+                    hookRealSwapChain(sc4, useDedicated ? dedicatedPresentQ : probeQ, hWnd);
+                    if (proxy) {
+                        (*ppSc)->Release();
+                        *ppSc = static_cast<IDXGISwapChain1*>(proxy);
+                        if (g_mfg.log) {
+                            g_mfg.log("[RDNA-MLFG] MFG: Attached DirectProxySwapChain=%p (proxyBufs=%u -> realBufs=%u on HIGH-priority queue=%p)\n",
+                                proxy, proxy->proxyCount, g_mfg.actualRealBufCount.load(std::memory_order_relaxed), dedicatedPresentQ);
+                        }
+                    }
+                }
+            }
+            if (sc4) sc4->Release();
         }
     }
+    if (dedicatedSyncFence) dedicatedSyncFence->Release();
+    if (dedicatedStagingQ)  dedicatedStagingQ->Release();
+    if (dedicatedPresentQ)  dedicatedPresentQ->Release();
+    if (probeQ) probeQ->Release();
     return hr;
 }
 
-static thread_local bool tls_inScCreate = false;
+static void installDirectDxgiFactoryHook() {
+    // Strictly isolated to whitelisted standalone-dispatch hosts (e.g. larp.exe) or explicit DirectSwapChainBuffers=1 opt-in.
+    // Standard AMD FFX SwapChain games (v1.5.6 stable path) MUST NOT receive a persistent dxgi.dll vtable hook!
+    if (!isSafeDirectBufBumpHost()) return;
+    if (g_mfg.directFactoryHookInstalled.load(std::memory_order_acquire)) return;
+    HMODULE hDxgi = GetModuleHandleA("dxgi.dll");
+    if (!hDxgi) hDxgi = LoadLibraryA("dxgi.dll");
+    if (!hDxgi) return;
+
+    IDXGIFactory2* fac2 = nullptr;
+    using PfnCreateFac2 = HRESULT (WINAPI *)(UINT, REFIID, void**);
+    using PfnCreateFac1 = HRESULT (WINAPI *)(REFIID, void**);
+    auto pfn2 = (PfnCreateFac2)GetProcAddress(hDxgi, "CreateDXGIFactory2");
+    if (pfn2) {
+        pfn2(0, IID_PPV_ARGS(&fac2));
+    }
+    if (!fac2) {
+        auto pfn1 = (PfnCreateFac1)GetProcAddress(hDxgi, "CreateDXGIFactory1");
+        if (pfn1) pfn1(IID_PPV_ARGS(&fac2));
+    }
+    if (!fac2) return;
+
+    std::lock_guard<std::mutex> lk(g_mfg.mtx);
+    if (!g_mfg.directFactoryHookInstalled.load(std::memory_order_acquire)) {
+        void** vt = *(void***)fac2;
+        if (vt && vt[15] && vt[15] != (void*)hook_CreateSwapChainForHwnd) {
+            DWORD oldP = 0;
+            if (VirtualProtect(&vt[15], sizeof(void*), PAGE_READWRITE, &oldP)) {
+                g_mfg.origCreateScForHwnd = (decltype(g_mfg.origCreateScForHwnd))vt[15];
+                InterlockedExchangePointer(&vt[15], (void*)hook_CreateSwapChainForHwnd);
+                VirtualProtect(&vt[15], sizeof(void*), oldP, &oldP);
+                g_mfg.directFactoryVt = vt;
+                g_mfg.directFactoryHookInstalled.store(true, std::memory_order_release);
+                if (g_mfg.log) {
+                    g_mfg.log("[RDNA-MLFG] MFG: Installed persistent IDXGIFactory2::CreateSwapChainForHwnd hook (vt=%p) for standalone/direct hosts\n", vt);
+                }
+            }
+        }
+    }
+    fac2->Release();
+}
+
+static void uninstallDirectDxgiFactoryHook() {
+    std::lock_guard<std::mutex> lk(g_mfg.mtx);
+    if (g_mfg.directFactoryVt && g_mfg.origCreateScForHwnd) {
+        DWORD oldP = 0;
+        if (VirtualProtect(&g_mfg.directFactoryVt[15], sizeof(void*), PAGE_READWRITE, &oldP)) {
+            if (g_mfg.directFactoryVt[15] == (void*)hook_CreateSwapChainForHwnd) {
+                InterlockedExchangePointer(&g_mfg.directFactoryVt[15], (void*)g_mfg.origCreateScForHwnd);
+            }
+            VirtualProtect(&g_mfg.directFactoryVt[15], sizeof(void*), oldP, &oldP);
+        }
+        g_mfg.directFactoryVt = nullptr;
+    }
+    g_mfg.directFactoryHookInstalled.store(false, std::memory_order_release);
+}
+
+// Late-attach fallback if a standalone-dispatch host created its IDXGISwapChain before our DLL loaded
+// and passes it in FfxConfigureDescFrameGeneration::swapChain (offset +16).
+static void onConfigureSwapChain(void* scPtr) {
+    if (!isSafeDirectBufBumpHost()) return;
+    if (!scPtr || g_mfg.scContext != nullptr || g_mfg.realSC != nullptr || scPtr == (void*)g_mfg.directProxySC) return;
+    IUnknown* unk = (IUnknown*)scPtr;
+    IDXGISwapChain4* sc4 = nullptr;
+    if (FAILED(unk->QueryInterface(IID_PPV_ARGS(&sc4))) || !sc4) return;
+    HWND hwnd = nullptr;
+    sc4->GetHwnd(&hwnd);
+    g_mfg.directSwapChainMode.store(true, std::memory_order_release);
+    hookRealSwapChain(sc4, nullptr, hwnd);
+    if (g_mfg.log) {
+        g_mfg.log("[RDNA-MLFG] MFG: Late-attached direct SwapChain=%p hwnd=%p from ffxConfigure (presentQueue=%p)\n",
+            sc4, hwnd, g_mfg.presentQueue);
+    }
+    sc4->Release();
+}
 
 static HRESULT STDMETHODCALLTYPE hook_ScCreateCommandQueue(
     ID3D12Device* dev, const D3D12_COMMAND_QUEUE_DESC* pDesc, REFIID riid, void** ppQueue)
@@ -5743,6 +7664,23 @@ static bool tryHandleSwapChainCreate(
 
         if (!matched) continue;
 
+        // Clean handoff if a direct SwapChain was previously hooked (e.g. Cyberpunk 2077 WRAP_DX12 creates a raw
+        // SwapChain first, then wraps it in AMD FfxFrameGenerationSwapChain!). Restore unhooked vtable BEFORE AMD wraps/releases it!
+        if (g_mfg.directSwapChainMode.load(std::memory_order_acquire)) {
+            g_mfg.scShuttingDown.store(true, std::memory_order_seq_cst);
+            waitForActivePresentsZero(500);
+            {
+                std::lock_guard<std::mutex> lk(g_mfg.mtx);
+                unhookSwapChainsLocked();
+                releaseAllPresentObjects();
+                g_mfg.directSwapChainMode.store(false, std::memory_order_release);
+                g_mfg.scShuttingDown.store(false, std::memory_order_release);
+            }
+            if (g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: Handing off from Direct-SwapChain mode -> AMD FFX SwapChain mode\n");
+            }
+        }
+
         g_mfg.scGameQueue = gameQueue;
         ID3D12Device* scDev = nullptr;
         void** devVt = nullptr;
@@ -5771,18 +7709,25 @@ static bool tryHandleSwapChainCreate(
                     fac2 = fac2qi;
                 }
                 void** vt = *(void***)fac2;
-                DWORD oldP = 0;
-                if (VirtualProtect(&vt[15], sizeof(void*), PAGE_READWRITE, &oldP)) {
-                    auto saved = (decltype(g_mfg.origCreateScForHwnd))vt[15];
-                    g_mfg.origCreateScForHwnd = saved;
-                    InterlockedExchangePointer(&vt[15], (void*)hook_CreateSwapChainForHwnd);
-
+                if (vt && vt[15] == (void*)hook_CreateSwapChainForHwnd) {
+                    // Persistent factory hook already active on this exact vtable -> invoke directly without double-hooking!
                     outRc = origCreateContext(context, desc, memCb);
-
-                    InterlockedExchangePointer(&vt[15], (void*)saved);
-                    VirtualProtect(&vt[15], sizeof(void*), oldP, &oldP);
                 } else {
-                    outRc = origCreateContext(context, desc, memCb);
+                    DWORD oldP = 0;
+                    if (vt && VirtualProtect(&vt[15], sizeof(void*), PAGE_READWRITE, &oldP)) {
+                        auto prevOrig = g_mfg.origCreateScForHwnd;
+                        auto saved = (decltype(g_mfg.origCreateScForHwnd))vt[15];
+                        g_mfg.origCreateScForHwnd = saved;
+                        InterlockedExchangePointer(&vt[15], (void*)hook_CreateSwapChainForHwnd);
+
+                        outRc = origCreateContext(context, desc, memCb);
+
+                        InterlockedExchangePointer(&vt[15], (void*)saved);
+                        VirtualProtect(&vt[15], sizeof(void*), oldP, &oldP);
+                        g_mfg.origCreateScForHwnd = prevOrig;
+                    } else {
+                        outRc = origCreateContext(context, desc, memCb);
+                    }
                 }
                 fac2->Release();
             } else {
@@ -6197,6 +8142,46 @@ static uint32_t dispatchFrameGenMfg(
     auto* cl = *(ID3D12GraphicsCommandList* const*)(raw + 16);
     auto* out0 = *(ID3D12Resource* const*)(raw + 72);
 
+    // Direct-SwapChain mode (e.g. larp.exe): register out0 for hardware CopyResource G0 tracking,
+    // and run phase-locked VRR base-FPS pacing here on the Game Thread (NEVER stall the host's async Presenter Thread!).
+    if (g_mfg.directSwapChainMode.load(std::memory_order_acquire)) {
+        if (out0) recordDirectGenOut(out0);
+        const double targetOutFps = g_mfg.activeTargetOutFps.load(std::memory_order_relaxed);
+        double vrrWaitMs = 0.0;
+        if (!isResetFrame && targetOutFps >= 30.0 && mult >= 2 && g_mfg.qpcFreq.QuadPart > 0) {
+            const double qpcMs = (double)g_mfg.qpcFreq.QuadPart / 1000.0;
+            const double minBaseDtMs  = (1000.0 * (double)mult) / targetOutFps;
+            const int64_t minTicks    = (int64_t)(minBaseDtMs * qpcMs);
+            const double maxVrrWaitMs = std::clamp(minBaseDtMs * 1.25, 40.0, 125.0);
+            LARGE_INTEGER curQ{};
+            QueryPerformanceCounter(&curQ);
+            if (g_mfg.directVrrNextQpc > 0) {
+                int64_t targetQ = g_mfg.directVrrNextQpc + minTicks;
+                if (curQ.QuadPart < targetQ) {
+                    double wMs = double(targetQ - curQ.QuadPart) / qpcMs;
+                    if (wMs > 0.05 && wMs < maxVrrWaitMs) {
+                        LARGE_INTEGER vw0 = curQ;
+                        hybridWaitUntil(targetQ, wMs);
+                        QueryPerformanceCounter(&curQ);
+                        vrrWaitMs = double(curQ.QuadPart - vw0.QuadPart) / qpcMs;
+                    } else {
+                        targetQ = curQ.QuadPart;
+                    }
+                }
+                if (targetQ < curQ.QuadPart - (minTicks / 4)) {
+                    targetQ = curQ.QuadPart;
+                }
+                g_mfg.directVrrNextQpc = targetQ;
+            } else {
+                g_mfg.directVrrNextQpc = curQ.QuadPart;
+            }
+        } else {
+            g_mfg.directVrrNextQpc = 0;
+        }
+        const float oldW = g_mfg.directEmaVrrWaitMs.load(std::memory_order_relaxed);
+        g_mfg.directEmaVrrWaitMs.store(oldW * 0.80f + (float)vrrWaitMs * 0.20f, std::memory_order_relaxed);
+    }
+
     const bool needNeuralScale  = g_mfg.hasAnyNeuralScaleCtx.load(std::memory_order_acquire);
     const bool needPsoSwap      = g_mfg.hotSwapPsoOverrideActive.load(std::memory_order_acquire);
     const bool hotSwapRequested = g_mfg.hotSwapPending.load(std::memory_order_acquire);
@@ -6205,7 +8190,8 @@ static uint32_t dispatchFrameGenMfg(
                                   !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
     const bool needNoHudless2x  = (mult <= 2) &&
                                   !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
-                                  !g_mfg.hasPresentCb.load(std::memory_order_acquire);
+                                  !g_mfg.hasPresentCb.load(std::memory_order_acquire) &&
+                                  !g_mfg.larpPostHudActive;
     const bool needDiag         = g_mfg.pacingDiagEnabled;
 
     if ((mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needHudGuard && !needNoHudless2x && !needDiag) ||
@@ -6270,7 +8256,8 @@ static uint32_t dispatchFrameGenMfg(
                                !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
         const bool wantNoHudless2x = (mult <= 2) &&
                                      !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
-                                     !g_mfg.hasPresentCb.load(std::memory_order_acquire);
+                                     !g_mfg.hasPresentCb.load(std::memory_order_acquire) &&
+                                     !g_mfg.larpPostHudActive;
         if (wantMfg || wantScale || wantPsoOv || wantGuard || wantNoHudless2x || g_mfg.pacingDiagEnabled) {
             effMult = wantMfg ? mult : 2;
             slot = wantMfg ? (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS) : -1;
