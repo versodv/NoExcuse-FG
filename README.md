@@ -10,11 +10,11 @@
 **NoExcuse** (`noexcuse-fg`) brings AMD FSR 4.0.2 Machine-Learning Frame Generation and smooth **`Auto` / `2×–6×` Multi-Frame Generation** to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean in-game `[Home]` menu and one-click installer.
 
 > [!NOTE]
-> **What's New in [`v1.5.6`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.6):**
-> - **Smooth `6×` With Anti-Lag 2 (No FPS Cap Needed):** Fixed recurring freezes in uncapped `6×` gameplay with AMD Anti-Lag 2 enabled (verified with zero stalls at `446 FPS` in *The Witcher 3*, `502 FPS` in *Pragmata*, and `267 FPS` in *Cyberpunk 2077*).
-> - **New `Auto` Mode (formerly `DFG`):** Automatically picks and locks the best `2×–6×` multiplier for your monitor or target FPS with zero-jitter pacing — renamed to **`Auto`** across all 5 overlay themes.
-> - **RDNA 2 `FAST` Stability & Cross-Engine Fixes:** Fixed RDNA 2 `FAST` crashes/slowdowns, smoother mode switching with zero hitches, and improved frame pacing in *Cyberpunk 2077*, *Ghost of Tsushima*, and *Pragmata*.
-> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.6` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.6) *(triggers a one-time ~20 s shader refresh on RDNA 2/3; RDNA 4 needs no shader build)*.
+> **What's New in [`v1.5.7`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7):**
+> - **Opt-In Depth-Aware (`Z-Occ`) & Foreground Guard (`FG Guard`) Live Toggles (`3×–6×`):** Both default to **`OFF`** (zero latency overhead) and switch live in **`0.0 ms`** via async background PSO prewarming. Enable **Depth-Aware** in `[Home]` to eliminate weapon/foreground ghosting (`+0.07–0.18 ms`); enable **FG Guard** for extreme 3rd-person whip pans.
+> - **`HUDLess=NO` Crosshair, Cursor, Moving-Weapon & RT Reflection Fixes:** Crisp semi-transparent crosshairs, zero-ghost moving 2D cursors (`410/410`), and optical-flow / 3D-MV continuity guards that eliminate moving-weapon and glossy RT floor-reflection shimmering (`+2.5–3.4 dB`) while running **faster than `v1.5.6`** at `2×` (`-0.066 ms`) and `RDNA 2 75%` (`-0.044 ms`).
+> - **New `Vice Sunset` Overlay Theme & Smart INI Upgrade (`ConfigVersion=157`):** 6 modern themes (`Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, **`Vice Sunset`**), Classic HUD mouse toggles, self-documenting `F7` benchmark reports (`Depth/Guard` tags), RDNA 4 `>4K` 8K `pass190_t50` support, and automatic non-destructive `rdna3_mlfg.ini` upgrades in `install_game.bat`.
+> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.7` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7) *(reuses existing `v1.5.6` local shader packs immediately — zero re-compilation wait!)*.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
@@ -41,7 +41,7 @@
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
 
-1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.6-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
+1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.7-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
 2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
    - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer automatically locates your official AMD FSR 4.0.2 DLL (or guides you to download the official AMD FidelityFX SDK) and prepares your local shader cache once.
    - **Game setup:** Pick your game from the detected list (Steam, Epic, GOG, Xbox, or any folder). Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
@@ -54,7 +54,7 @@
 
 - **Supports RDNA 4, RDNA 3 / 3.5 & RDNA 2:** Works across RX 9000, RX 7000, ROG Ally / handheld RDNA 3/3.5 APUs, and RX 6000 GPUs on Windows 10 & Windows 11.
 - **`Auto` & Fixed `2×–6×` Multi-Frame Generation:** Let **`Auto`** dynamically pick the right multiplier to fill your monitor's refresh rate, or lock **`2×`, `3×`, `4×`, `5×`, or `6×`** manually.
-- **In-Game `[Home]` Menu (5 Modern Themes):** Switch multipliers, VRR cap (`AUTO / OFF / MANUAL`), tear-free mode, UI themes (`Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`), and RDNA 2 speed profiles **live without restarting the game**.
+- **In-Game `[Home]` Menu (6 Modern Themes):** Switch multipliers, VRR cap (`AUTO / OFF / MANUAL`), tear-free mode, opt-in **Depth-Aware** & **FG Guard** (`3×–6×`), UI themes (`Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, `Vice Sunset`), and RDNA 2 speed profiles **live without restarting the game**.
 - **Anti-Lag 2, VRR & HDR Ready:** Works smoothly with AMD Anti-Lag 2 (even uncapped at `6×`), FreeSync / VRR displays, HDR10 / scRGB, and games with or without a HUDLess buffer.
 - **Built-In FPS Counter & Benchmark Tool:** Press **`PageUp`** for a clean 1-line FPS + FG frame-time HUD, or **`F7`** to record a full multi-mode benchmark report.
 
@@ -78,9 +78,9 @@ Only games and GPUs backed by real test logs are listed as **Tested**:
 
 | Game | Tested GPUs | Working Modes | Verified Highlights (`1440p` @ 240 Hz) |
 | :--- | :--- | :---: | :--- |
-| **Cyberpunk 2077** | RX 7800 XT, RX 6800, RX 6700 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `0` in-game stalls, `267 FPS @ 6×` (`0.25 ms` jitter) on RX 7800 XT; `398 FPS @ 6×` (`FAST 50%`) on RX 6800 |
+| **Cyberpunk 2077** | RX 7800 XT, RX 6800, RX 6700 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, RT ON, `0` crashes across `81,427` presents, `283–302 FPS @ 6×` (`1.44–2.30 ms`, `0.15–0.21 ms` jitter) on RX 7800 XT; `398 FPS @ 6×` (`FAST 50%`) on RX 6800 |
 | **The Witcher 3: Wild Hunt** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `VRR=OFF`, `0` stalls across `34,629` presents, `446 FPS @ 6×` (`0.24 ms` jitter) |
-| **Pragmata** | RX 7800 XT | `Auto / 2×–6×` | `0` stalls across `40,195` presents, **`502 FPS @ 6×`** (`0.13 ms` jitter), `Auto 235 FPS` (`0.19 ms`) |
+| **Pragmata** | RX 7800 XT | `Auto / 2×–6×` | HDR10 PQ, `0` crashes across `74,949` presents, **`532–576 FPS @ 6×`** (`0.82–1.64 ms`, `0.08–0.10 ms` jitter) |
 | **Ghost of Tsushima** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `HUDLess=YES`, `5×/6×` pacing verified in `v1.5.6` |
 | **Crimson Desert** | RX 7800 XT | `Auto / 2×–6×` | FSR Quality, Anti-Lag 2 ON, smooth `2×–6×` |
 | **Resident Evil Requiem** | RX 7800 XT (RDNA 3 & RDNA 2 mode) | `Auto / 2×–6×` | HDR10 PQ, `381 FPS @ 6×` (`0.10 ms` jitter) on RDNA 3; `278 FPS @ 5×` in RDNA 2 `FAST 75%` |

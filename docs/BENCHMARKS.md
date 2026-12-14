@@ -1,10 +1,42 @@
-# NoExcuse (`noexcuse-fg`) — Benchmarks, Pacing & Latency Report (`v1.5.6`)
+# NoExcuse (`noexcuse-fg`) — Benchmarks, Pacing & Latency Report (`v1.5.7`)
 
 This report aggregates verified real-game and synthetic measurements across **AMD RDNA 3 (`RX 7800 XT`)** and **AMD RDNA 2 (`RX 6800`)**, alongside the historical FSR 4.0.2 vs. FSR 3.1.6 baseline comparison.
 
 ---
 
-## 1. Live Real-Game Verification — RDNA 3 (`RX 7800 XT`, `v1.5.6`, `1440p @ 240 Hz`)
+## 0. `v1.5.7` Verified Real-Game Benchmarks (`RX 7800 XT`, `2560×1440 @ 240 Hz`)
+
+### A. *Pragmata* (`RE Engine`, `HDR10 PQ`, `Async=OFF`, `HUDLess=YES`, `74,949` presents, `0` crashes)
+| Scale (`Depth=OFF`, `Guard=OFF`) | `2×` Out FPS (`MLFG`) | `3×` Out FPS (`MLFG`) | `4×` Out FPS (`MLFG`) | `5×` Out FPS (`MLFG`) | `6×` Out FPS (`MLFG`) | `6×` Jitter |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`100%` (NATIVE)** | `194.3` (`1.44 ms`) | `285.8` (`1.49 ms`) | `373.8` (`1.55 ms`) | `460.1` (`1.58 ms`) | **`531.8`** (`1.64 ms`) | **`0.08 ms`** |
+| **`75%` (BALANCED)** | `200.9` (`1.06 ms`) | `294.0` (`1.12 ms`) | `388.3` (`1.14 ms`) | `478.3` (`1.17 ms`) | **`564.3`** (`1.23 ms`) | **`0.10 ms`** |
+| **`50%` (FAST)** | `207.7` (`0.82 ms`) | `305.9` (`0.88 ms`) | `400.9` (`0.92 ms`) | `492.6` (`0.94 ms`) | **`576.1`** (`0.97 ms`) | **`0.10 ms`** |
+
+*Moving `6×` `100%` Depth/Guard A/B:* `OFF/OFF = 1.92 ms` (`517.1 FPS`) · `Depth=ON = 2.10 ms` (`+0.18 ms`, `506.6 FPS`) · `Guard=ON = 2.49 ms` (`+0.57 ms`, `490.7 FPS`) · `ON/ON = 2.78 ms` (`+0.86 ms`, `478.3 FPS`).
+
+### B. *Cyberpunk 2077* (`REDengine 4`, `RT=ON`, `Async=ON`, `HUDLess=NO`, `Anti-Lag 2=0x0C`, `81,427` presents, `0` crashes)
+| Moving `6×` (`RDNA3 50%`) | Base FPS (1% Low) | Out FPS (1% Low) | Avg Jitter | **MLFG GPU** | Overhead |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Depth=OFF, Guard=OFF`** | `47.4–50.4` (`40.3–45.3`) | `284.3–302.0` (`215.9`) | `0.19 ms` | **`1.95–2.31 ms`** | Baseline |
+| **`Depth=ON, Guard=OFF`** | `48.1` (`41.2`) | `288.7` (`214.5`) | **`0.17 ms`** | **`2.38 ms`** | **`+0.07 ms`** |
+| **`Depth=OFF, Guard=ON`** | `47.8` (`43.8`) | `286.5` (`212.7`) | `0.19 ms` | `3.00 ms` | `+0.69 ms` |
+| **`Depth=ON, Guard=ON`** | `46.0` (`41.2`) | `275.9` (`190.6`) | `0.22 ms` | `3.21 ms` | `+0.90 ms` |
+
+*213.6 s continuous Night City `6×` session (`Depth=ON`): `55.1 Base → 330.4 Out FPS` (`200.2` 1% Low, **`0.19 ms`** jitter, **`2.30 ms`** avg MLFG GPU).*
+
+### C. `v1.5.6` vs `v1.5.7` Dynamic-Scene Synthetic Latency (`2560×1440`, `Depth=OFF`, `Guard=OFF`, 3-round interleaved median)
+| Mode (`HUDLess=NO`) | `v1.5.6` Stable | **`v1.5.7`** | Delta |
+| :--- | :---: | :---: | :---: |
+| **2× RDNA 3 `100%`** | `1.905 ms` | **`1.839 ms`** | **`-0.066 ms`** *(faster)* |
+| **4× RDNA 3 `100%`** | `2.756 ms` | **`2.810 ms`** | `+0.054 ms` |
+| **6× RDNA 3 `100%`** | `3.477 ms` | **`3.543 ms`** | `+0.066 ms` |
+| **4× RDNA 2 `75%`** | `2.816 ms` | **`2.772 ms`** | **`-0.044 ms`** *(faster)* |
+| **4× RDNA 2 `50%`** | `2.576 ms` | **`2.729 ms`** | `+0.153 ms` |
+
+---
+
+## 1. Live Real-Game Verification — RDNA 3 (`RX 7800 XT`, `v1.5.6` Baseline, `1440p @ 240 Hz`)
 
 Measured on **AMD Radeon RX 7800 XT** (`2560×1440 @ 240 Hz`, RDNA 3 `NATIVE` FP16 WMMA, `54`-pass optimized kernels + Anti-Lag 2 `0x0C + 0x04` keepalive):
 

@@ -12,9 +12,9 @@
 
 ## 1. Hızlı Kurulum (3 Adım — Derleyici Gerekmez)
 
-1. [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) sayfasından **`noexcuse-fg-v1.5.6-release.zip`** dosyasını indirin ve bir klasöre çıkarın (ör. `C:\NoExcuse\`).
+1. [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) sayfasından **`noexcuse-fg-v1.5.7-release.zip`** dosyasını indirin ve bir klasöre çıkarın (ör. `C:\NoExcuse\`).
 2. **`install_game.bat`** dosyasına çift tıklayın (veya oyun klasörünü üzerine sürükleyin):
-   - **İlk kurulum (bilgisayarda 1 kez, otomatik):** RDNA 4 kartlarda shader derlemesini atlar. RDNA 3 ve RDNA 2'de resmi AMD FSR 4.0.2 DLL'ini bilgisayarınızda otomatik bulur (veya tek tıkla resmi AMD FidelityFX SDK'sını indirmenize rehberlik eder) ve yerel shader önbelleğini hazırlar. *(`v1.5.5.x` sürümlerinden yükseltmede güncel RDNA 2 shaderları için tek seferlik ~20 sn yenileme yapar.)*
+   - **İlk kurulum (bilgisayarda 1 kez, otomatik):** RDNA 4 kartlarda shader derlemesini atlar. `v1.5.6` yerel shader paketleri doğrudan yeniden kullanılır (yeniden derleme gerekmez); `v1.5.5.x` ve öncesi tek seferlik ~20 sn yenileme yapar. Mevcut `rdna3_mlfg.ini` dosyanız `ConfigVersion=157` ile kullanıcı ayarlarınız korunarak güvenle güncellenir.
    - **Oyun kurulumu:** Otomatik bulunan listeden oyununuzu seçin (Steam, Epic, GOG, Xbox veya herhangi bir klasör). Orijinal dosyalar yedeklenir; istediğiniz zaman **`uninstall_game.bat`** ile tek tıkla kaldırabilirsiniz.
    - **Adrenalin FSR 4 Upscaler Korunur:** Tek DLL'li FSR 3.1 oyunlarında Zero-Touch modu sayesinde AMD Adrenalin'in doğal FSR 4 Upscaler yükseltmesi bozulmadan çalışmaya devam eder.
 3. Oyunu açın, grafik ayarlarından **FSR Frame Generation**'ı aktif edin ve oyun içinde **`Home`** tuşuna basın!
@@ -34,7 +34,7 @@ RDNA 3 ve RDNA 4 kartlar otomatik **`NATIVE`** modunda çalışır. **RDNA 2** k
 
 | Tuş | İşlev |
 | :--- | :--- |
-| **`Home`** *(INI'den `MenuKey` ile değişebilir)* | Oyun içi menüyü aç / kapat (`Auto / 2×–6×`, VRR Cap, 5 tema, RDNA 2 profili) |
+| **`Home`** *(INI'den `MenuKey` ile değişebilir)* | Oyun içi menüyü aç / kapat (`Auto / 2×–6×`, VRR Cap, Depth-Aware / FG Guard, 6 tema [`Vice Sunset` dahil], RDNA 2 profili) |
 | **`↑` / `↓` / `←` / `→` ve `Enter`** | Menüde gezin, mod/VRR/hedef FPS seç veya RDNA 2 profilini canlı değiştir |
 | **`F12` / `F9` / `F10` / `F11`** | Hızlı mod kısayolları: **`F12`**=`Auto`, **`F9`**=`2×`, **`F10`**=`3×`, **`F11`**=`4×` (`Shift+F10`=`5×`, `Shift+F11`=`6×`) |
 | **`PageUp`** *(veya `F8`)* | Ekranda sürekli kalan tek satırlık FPS + FG gecikme sayacını aç / kapat |

@@ -1,31 +1,34 @@
-# NoExcuse __TAG__ (`noexcuse-fg`) — Anti-Lag 2 6× Uncapped Stall Fix, Zero-Jitter `Auto` Mode & RDNA 2/3 Stability
+# NoExcuse __TAG__ (`noexcuse-fg`) — Opt-In Depth-Aware / FG Guard, `HUDLess=NO` Crosshair & RT Clarity Overhaul & Vice Sunset HUD
 
 > [!NOTE]
-> **Stable Release (`__TAG__`):** Eliminates the **AMD Anti-Lag 2 (`amdxc64.dll` Delag) `100 ms / 200 ms` 6× uncapped stall**, upgrades dynamic scaling to the **zero-gap fixed-multiplier `Auto` mode** (formerly `DFG`), and fixes **RDNA 2 `FAST` (`RDNA2Int8=3`)** crashes/FPS drops alongside cross-engine pacing improvements:
-> - **AMD Anti-Lag 2 (`amdxc64.dll` Delag) 6× Uncapped Stall Fix (`0x0C + 0x04` Keepalive, Zero FPS Cap):**
->   - Root-caused repeated `108 ms / 210 ms` freezes in `6×` uncapped gameplay (`450–690 FPS`, `VRR=OFF`) to `amdxc64.dll`'s 6-frame `Delag::WaitForSlotFence` ring wrapping in 1.2 base frames when extra sub-frames emitted 5× `0x0C` markers.
->   - `markAmdAntiLag2ExtraSubFrame()` now issues `0x0C` (refreshes `g_al2FgActiveCountdown=4`) immediately followed by `0x04` (clears `g_bIsInterpolated=0`), keeping exact stock 2× cadence (1 Delag tick per base frame on `G0`) with **zero FPS cap and zero VRR requirement**.
-> - **New `Auto` Mode (formerly `DFG`) — Zero-Gap Fixed-Multiplier Tier Model:**
->   - Removed the old 10% base-preservation gap in `Auto` mode only; cleanly switches between locked fixed multipliers (`<96%` Step-UP / `≥103%` Step-DOWN with `+7%` hysteresis) for rock-solid pacing (`0.19 ms` jitter in *Pragmata*). Fixed `2×–6×` modes are untouched.
->   - Renamed `DFG` → **`Auto`** across all 5 overlay themes (`fluent`, `tactical`, `minimal`, `compact`, `classic`), benchmark tables (`AUTO MFG`), and INI (`FrameGenMode=AUTO`; `DFG` remains fully backward-compatible).
-> - **RDNA 2 `FAST` (`RDNA2Int8=3`) Stability, Hot-Swap & Shader Pack Fixes:**
->   - Upgraded `patch_rdna2_fast_swm` (Stage-2 even FP8-island passes `158..184` + `SwmLoadA_Scr`) and `gen_rdna2_conv`, fixed live hot-swap async PSO compilation & weight-arena barrier ordering, and hardened `1920×1080 @ 50%` (`slot50.valid == false`) fallback. Verified `0` crashes / `0` stalls / `devRem=0x00000000` on `test_mfg_swapchain` (`ForceRDNA2=1`, `RDNA2Int8=3`, `HOTSWAP=1`) and **`15/15 PASS`** on `test_cross_engine_stress`.
-> - **Cross-Engine Pacing, Zero-Hitch Mode Switching & Shader Cache Fixes:**
->   - **Cyberpunk 2077 `3×–6×` Sawtooth & `AUTO-HUDLESS-GUARD` Fix:** Eliminated `phaseSkipNextGen` stale pair desync (`fifo=1/2` locked across `2×–6×`) and stopped mid-gameplay timed self-heal re-probes on broken all-zero HUDLess.
->   - **Ghost of Tsushima `5×/6×` Pacer Fix:** Resolved `origProxyMs` stalls and `ratchetUnwinds` spikes under `Async=OFF` + `Anti-Lag 2=ACTIVE`.
->   - **Zero-Hitch Mode Switching & Early-Dispatch Queueing:** Added background `pass190` PSO prewarming, lock-free `ensureMultiResources`, cached `diagInspCsBlob`, outlier-guarded soft pacer resets, `pushFgPair` queue cap `>= 6` for early-`ffxDispatch` engines (RE Engine / *Pragmata*), and newer `%LOCALAPPDATA%\RDNA3-MLFG\` shader pack priority.
-> - **Includes All `v1.5.5.7` & `v1.5.5.6` Upgrades:** Zero-Touch Monolithic Multi-Proxy (`version.dll` → `dxgi.dll` → `d3d12.dll` preserving AMD Adrenalin FSR 4 Upscaler), split `pass190_multi` + `pass190_nohud_post` (`u7` `rw_ghostMask`), 4-tap box-filtered `pass0_scaled`/`pass152_scaled`, resolution-scaled dialogue/UI protection, Universal Auto-Discovery in `install_game.bat`, 5-theme TrueType DX12 overlay, and Tear-Free Mailbox (`TearFree=1`).
-> - **Upgrading from `v1.5.5.x`:** Re-run `install_game.bat` (`v1.5.6` triggers a one-time ~20 s shader pack refresh on RDNA 2/3 so the updated RDNA 2 shaders are built into `%LOCALAPPDATA%\RDNA3-MLFG\`; RDNA 4 skips shader compilation).
+> **Stable Release (`__TAG__`):** Introduces opt-in **Depth-Aware (`Z-Occ`)** and **Foreground Guard (`FG Guard`)** live `3×–6×` toggles with `0.0 ms` hot-swap, overhauls **`HUDLess=NO` crosshair, moving-cursor, moving-weapon, and RT reflection quality** while running faster than `v1.5.6` at `2×` and `RDNA 2 75%`, adds the new **`Vice Sunset`** overlay theme, and expands **RDNA 4 (`>4K` 8K)** & **INI auto-migration (`ConfigVersion=157`)** support:
+> - **Opt-In 3-Tier `Depth-Aware` & `FG Guard` Live Toggles (`3×–6×`, Both Default `OFF`):**
+>   - **Default (`OFF + OFF`):** Zero extra latency (`0.00 ms`) across all games.
+>   - **`Depth-Aware` (`DepthAwareMfg=1`):** Binds game Z-buffer (`t8/t9` logZ) into `pass190_multi` to eliminate near-foreground / weapon ghosting in `3×–6×` (`+0.07 ms` in *Cyberpunk 2077*, `+0.18 ms` in *Pragmata*; verified `0/480` bleed in `CASE17`).
+>   - **`FG Guard` (`FgGuardMfg=1`):** Opt-in bidirectional foreground / head protection for extreme 3rd-person whip pans (`+0.57–0.69 ms`).
+>   - **Zero-Hitch Live Toggling (`0.0 ms`):** Background thread prewarms all `zm*` / `dm*` PSOs asynchronously; `[Home]` menu clearly indicates `3X-6X Only` when `2×` is active, and `F7` reports + CSV headers log `Depth=ON/OFF | Guard=ON/OFF`.
+> - **`HUDLess=NO` Crosshair, Moving Cursor, Moving Weapon & RT Reflection Overhaul (`tools/gen_mfg_pass190.cpp`):**
+>   - **Crisp Crosshairs & Moving 2D Cursors:** Exact linear-alpha semi-transparent crosshair lock (`ARMS 99.90 dB`, `0/300` broken), isolated static-camera 2D cursor snap (`410/410`, `STRAY=0`), and lean 2-fetch `!srcMoving` coarse-flow ghost cleanup for `RDNA 2 50%/75%`.
+>   - **Zero Moving-Weapon & RT Floor-Reflection Shimmering (`+2.5–3.4 dB`):** DPI-scaled self-overlap-safe optical-flow motion guards (`7 × resScale`) + 3D MV continuity checks stop `HUDLess=NO` detectors from carving holes in moving weapons (katana/guns), stamping `+v3d` disocclusion ghosts, or speckling glossy RT reflections — without breaking static crosshair brackets.
+>   - **Dynamic-Scene GPU Speedup (`-0.31` to `-0.44 ms`):** Tightened `hasSlowFlow`, `maybeWipe`, `rejectGhostPost`, and `Section B` wave gates cut dynamic Night City `6×` GPU time from `3.98 ms → 3.54 ms` (`1440p` synthetic) and `4.04–4.93 ms → 1.51–2.94 ms` in live *Cyberpunk 2077* gameplay — **faster than `v1.5.6`** at `2×` (`-0.066 ms`) and `RDNA 2 75%` (`-0.044 ms`), and `0.00 ms` on `HUDLess=YES` games.
+> - **New `Vice Sunset` Overlay Theme (`Theme=vice`) + Classic HUD Mouse Toggles + INI Migration (`ConfigVersion=157`):**
+>   - Added a 6th vibrant Vice-inspired theme (`Theme=vice`, large Compact-Pro style top FPS readout) alongside `Fluent`, `Tactical`, `Minimal`, `Compact`, and `Classic`.
+>   - Added Classic HUD mouse click support for `Depth-Aware` and `FG Guard`, plus automatic non-destructive `rdna3_mlfg.ini` schema migration (`ConfigVersion=157`) in `install_game.ps1` so upgrades from `v1.5.2–v1.5.6` preserve user preferences while adding all new settings cleanly.
+> - **RDNA 4 (`RX 9000`) & Cross-Engine Hardening:**
+>   - Added `pass190_8k_t50` for `>4K` `2×` `HUDLess=NO` displays, verified `17/17 PASS` on the expanded Cross-Engine Stress Suite (`CASE16` standalone direct SwapChain + `CASE17` Depth-Aware disocclusion).
+> - **Upgrading from `v1.5.6`:** Re-run `install_game.bat` — existing `v1.5.6` local shader packs are reused automatically with **zero shader recompilation wait** (`v1.5.5.x` and earlier trigger a one-time ~20 s refresh; RDNA 4 skips shader compilation).
 
-## Live 3-Game Verification on RX 7800 XT (`__TAG__`, `2560×1440 @ 240 Hz`)
+## Live Real-Game Verification on RX 7800 XT (`__TAG__`, `2560×1440 @ 240 Hz`)
 
-| Game | Settings (`Async` / `HUDLess` / `Anti-Lag 2`) | Presents | `MFG-STALL` | `2×` Out FPS | `4×` Out FPS | `6×` Out FPS (Uncapped) | Avg Jitter (`2×–6×`) |
+| Game | Settings (`Async` / `HUDLess` / `Anti-Lag 2`) | Presents | Crashes | `2×` Out FPS (`MLFG`) | `4×` Out FPS (`MLFG`) | `6×` Out FPS (`MLFG`) | Avg Jitter (`2×–6×`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **The Witcher 3** | `Async=ON` · `HUDLess=YES` · `AL2=ACTIVE` · `VRR=OFF` | `34,629` | **`0`** *(was 12)* | `184.6 FPS` (`94%` GPU) | `334.9 FPS` (`234.8` 1%L) | **`446.4 FPS`** (`223.4` 1%L) | **`0.24–0.26 ms`** |
-| **Cyberpunk 2077** | `Async=ON` · `HUDLess=NO` · `AL2=ACTIVE` · `Borderless` | `42,696` | **`0`** *(in-game)* | `102.5 FPS` | `152.2 FPS` (`3×`) | **`267.4 FPS`** (`49.1 s` run) | **`0.24–0.28 ms`** |
-| **Pragmata** | `Async=OFF` · `HUDLess=YES` · `AL2=OFF` | `40,195` | **`0`** | `193.7 FPS` (`98%` GPU) | `361.5 FPS` (`0.11 ms`) | **`502.6 FPS`** (`347.1` 1%L, `94%` GPU) | **`0.11–0.19 ms`** |
+| **Pragmata** (`100%`) | `Async=OFF` · `HUDLess=YES` · `HDR10 PQ` | `74,949` | **`0`** | `194.3 FPS` (`1.44 ms`) | `373.8 FPS` (`1.55 ms`) | **`531.8 FPS`** (`1.64 ms`) | **`0.08–0.16 ms`** |
+| **Pragmata** (`75% / 50%`) | `Async=OFF` · `HUDLess=YES` · `HDR10 PQ` | *(same session)* | **`0`** | `207.7 FPS` (`0.82 ms`) | `400.9 FPS` (`0.92 ms`) | **`576.1 FPS`** (`0.97 ms`) | **`0.10–0.15 ms`** |
+| **Cyberpunk 2077** (`RT=ON`, `100%`) | `Async=ON` · `HUDLess=NO` · `AL2=ACTIVE` | `81,427` | **`0`** | `100.0 FPS` (`2.25 ms`) | `195.3 FPS` (`2.40 ms`) | **`283.5 FPS`** (`2.20 ms`) | **`0.15–0.25 ms`** |
+| **Cyberpunk 2077** (`RT=ON`, `50%`) | `Async=ON` · `HUDLess=NO` · `AL2=ACTIVE` | *(same session)* | **`0`** | `101.5 FPS` (`1.58 ms`) | `199.4 FPS` (`1.70 ms`) | **`287.2–302.0 FPS`** (`1.44–2.31 ms`) | **`0.15–0.20 ms`** |
+| **The Witcher 3** (`v1.5.6/1.5.7`) | `Async=ON` · `HUDLess=YES` · `AL2=ACTIVE` | `34,629` | **`0`** | `184.6 FPS` (`94%` GPU) | `334.9 FPS` (`234.8` 1%L) | **`446.4 FPS`** (`223.4` 1%L) | **`0.24–0.26 ms`** |
 
-*Additional `__TAG__` verification: *Pragmata* `Auto` mode locked cleanly (`2× → 3×`, `234.8 FPS`, `0.19 ms` jitter); *Cyberpunk 2077* completed 5× `0.0 ms` live Neural Scale hot-swaps and single-lock `AUTO-HUDLESS-GUARD`; DX12 harness passed RDNA 3 `6×` (`rc=0`, `0` stalls), RDNA 2 `FAST` + HotSwap (`rc=0`, `0` stalls), and `test_cross_engine_stress` (`15/15 PASS`).*
+*Additional `__TAG__` verification: Moving Night City `6×` (`Depth=ON`) averaged **`2.30 ms` MLFG GPU** over `213.6 s` (`0.19 ms` jitter); `Depth=ON` cost measured **`+0.07 ms`** in *Cyberpunk 2077* and **`+0.18 ms`** in *Pragmata*; DX12 synthetic harness passed **RDNA 3 `6×`**, **RDNA 2 `FAST` + HotSwap**, and **`17/17 PASS`** on `test_cross_engine_stress`.*
 
 > [!CAUTION]
 > **Single-Player Only — Anti-Cheat Warning:** Do NOT use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
