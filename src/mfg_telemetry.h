@@ -233,6 +233,8 @@ struct GraphicsProfile {
     bool        allowAsync = false;
     bool        hudlessAttached = false;
     bool        antiLag2Active = false;
+    bool        depthAware = false;
+    bool        fgGuard = false;
 
     // Parsed game graphics settings summary (read-only from known game configs)
     std::string gameConfigSource;
@@ -677,6 +679,12 @@ public:
     void onAntiLag2Detected() {
         std::lock_guard<std::mutex> lk(mtx);
         prof.antiLag2Active = true;
+    }
+
+    void onMfgQualityFlags(bool depthOn, bool guardOn) {
+        std::lock_guard<std::mutex> lk(mtx);
+        prof.depthAware = depthOn;
+        prof.fgGuard = guardOn;
     }
 
     void pollVram(uint64_t nowTick, bool force = false) {
@@ -1668,11 +1676,12 @@ private:
             prof.swapChainBufs, prof.lastSyncInterval, (prof.swapChainFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? "ON" : "OFF",
             formatName(prof.backBufferFmt), hdrStr, prof.maxLumNits);
         out += buf;
-        snprintf(buf, sizeof(buf), "  Render  : %ux%u [%s]%s | Async=%s | HUDLess=%s | Anti-Lag 2=%s | FOV=%.1f deg\n",
+        snprintf(buf, sizeof(buf), "  Render  : %ux%u [%s]%s | Async=%s | HUDLess=%s | Anti-Lag 2=%s | Depth=%s | Guard=%s | FOV=%.1f deg\n",
             prof.renderW, prof.renderH, upStr.c_str(),
             hasDrs ? " (DRS ACTIVE)" : "",
             prof.allowAsync ? "ON" : "OFF", prof.hudlessAttached ? "YES" : "NO",
-            prof.antiLag2Active ? "ACTIVE(0x0C)" : "OFF", prof.fovDeg);
+            prof.antiLag2Active ? "ACTIVE(0x0C)" : "OFF",
+            prof.depthAware ? "ON" : "OFF", prof.fgGuard ? "ON" : "OFF", prof.fovDeg);
         out += buf;
         if (!prof.gameConfigSummary.empty()) {
             snprintf(buf, sizeof(buf), "  Settings: [%s] %s\n", prof.gameConfigSource.c_str(), prof.gameConfigSummary.c_str());
@@ -1750,12 +1759,15 @@ private:
             "# version=%s\n"
             "# gpu=%s (0x%04X:0x%04X)\n"
             "# backend=%s\n"
-            "# resolution=%ux%u (render %ux%u)\n",
+            "# resolution=%ux%u (render %ux%u)\n"
+            "# options=Depth:%s Guard:%s Async:%s HUDLess:%s\n",
             snapProf.versionStr.c_str(),
             snapProf.gpuName.empty() ? "Unknown" : snapProf.gpuName.c_str(),
             snapProf.gpuVendorId, snapProf.gpuDeviceId,
             snapProf.backendPath.c_str(),
-            snapProf.displayW, snapProf.displayH, snapProf.renderW, snapProf.renderH);
+            snapProf.displayW, snapProf.displayH, snapProf.renderW, snapProf.renderH,
+            snapProf.depthAware ? "ON" : "OFF", snapProf.fgGuard ? "ON" : "OFF",
+            snapProf.allowAsync ? "ON" : "OFF", snapProf.hudlessAttached ? "YES" : "NO");
 
         std::string csv(csvHdr);
         csv += "elapsed_ms,mode,mult,scale_pct,base_dt_ms,out_dt_ms,cpu_ms,gpu_est_ms,mlfg_gpu_ms,gpu_util_pct,vram_used_mb,vram_budget_mb,render_w,render_h,display_w,display_h\n";

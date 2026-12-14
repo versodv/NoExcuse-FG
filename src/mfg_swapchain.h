@@ -40,7 +40,7 @@ static constexpr uint64_t DESC_SC_NEW_CREATED_DX12 = 0x0003000AULL;
 static constexpr int  RING_SLOTS                 = 6;
 static constexpr int  MAX_EXTRA_FRAMES           = 4;  // 3x:1, 4x:2, 5x:3, 6x:4 extra sub-frames per base frame
 static constexpr int  CMD_RING_SLOTS             = 48; // 6x = 6 presents/frame x 8 base frames (zero allocator stall!)
-static constexpr UINT MIN_REAL_SWAPCHAIN_BUFFERS = 12; // 6x = 6 presents/frame x 2 full base frames = 12 buffers (<= DXGI_MAX_SWAP_CHAIN_BUFFERS 16)
+static constexpr UINT MIN_REAL_SWAPCHAIN_BUFFERS = 12; // 6x = 6 presents/frame x 2 full base frames = 12 buffers (<= DXGI_MAX_SWAP_CHAIN_BUFFERS 16; avoids 4x extra backbuffer VRAM on 8GB GPUs)
 
 struct FfxSwapChainHeader { uint64_t type; FfxSwapChainHeader* pNext; };
 
@@ -1443,6 +1443,7 @@ static void initEngine(
             fgGuardInit = (GetPrivateProfileIntA("Settings", "FgGuardMfg", initialCfg.fgGuard ? 1 : 0, iniPath.c_str()) != 0);
         }
         g_mfg.fgGuardLive.store(fgGuardInit, std::memory_order_release);
+        g_mfg.tele.onMfgQualityFlags(depthInit, fgGuardInit);
     }
     if (g_mfg.log) {
         const int depthEff   = g_mfg.depthAwareLive.load(std::memory_order_relaxed) ? 1 : 0;
@@ -1794,6 +1795,7 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
         g_mfg.depthValidFrames.store(0, std::memory_order_release);
     }
     g_mfg.fgGuardLive.store(cfg.fgGuard, std::memory_order_release);
+    g_mfg.tele.onMfgQualityFlags(cfg.depthAware, cfg.fgGuard);
     if (multChanged) {
         g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
         upgradePacerReset(1);
@@ -4137,6 +4139,8 @@ static DWORD WINAPI pass190PrewarmProc(LPVOID param) {
     if (!ps) return 0;
 
     const int curM = g_mfg.multiplier.load(std::memory_order_acquire);
+    const bool curDepth = isDepthAwareWanted();
+    const bool curGuard = isFgGuardWanted();
     EngineState::Pass190PsoId order[10] = {
         EngineState::PSO_MULTI_CLEAN6, EngineState::PSO_MULTI_CLEAN5,
         EngineState::PSO_MULTI_CLEAN4, EngineState::PSO_MULTI_CLEAN3,
@@ -4144,24 +4148,57 @@ static DWORD WINAPI pass190PrewarmProc(LPVOID param) {
         EngineState::PSO_MULTI4,       EngineState::PSO_MULTI3,
         EngineState::PSO_NOHUD_POST,   EngineState::PSO_T50_CUSTOM
     };
-    auto prioClean = (curM == 3) ? EngineState::PSO_MULTI_CLEAN3
-                   : (curM == 4) ? EngineState::PSO_MULTI_CLEAN4
-                   : (curM == 5) ? EngineState::PSO_MULTI_CLEAN5 : EngineState::PSO_MULTI_CLEAN6;
-    auto prioFull  = (curM == 3) ? EngineState::PSO_MULTI3
-                   : (curM == 4) ? EngineState::PSO_MULTI4
-                   : (curM == 5) ? EngineState::PSO_MULTI5 : EngineState::PSO_MULTI6;
+    auto prioClean = curGuard
+        ? ((curM == 3) ? EngineState::PSO_MULTI_CLEAN_D3
+         : (curM == 4) ? EngineState::PSO_MULTI_CLEAN_D4
+         : (curM == 5) ? EngineState::PSO_MULTI_CLEAN_D5 : EngineState::PSO_MULTI_CLEAN_D6)
+        : (curDepth
+            ? ((curM == 3) ? EngineState::PSO_MULTI_CLEAN_Z3
+             : (curM == 4) ? EngineState::PSO_MULTI_CLEAN_Z4
+             : (curM == 5) ? EngineState::PSO_MULTI_CLEAN_Z5 : EngineState::PSO_MULTI_CLEAN_Z6)
+            : ((curM == 3) ? EngineState::PSO_MULTI_CLEAN3
+             : (curM == 4) ? EngineState::PSO_MULTI_CLEAN4
+             : (curM == 5) ? EngineState::PSO_MULTI_CLEAN5 : EngineState::PSO_MULTI_CLEAN6));
+    auto prioFull  = curGuard
+        ? ((curM == 3) ? EngineState::PSO_MULTI_D3
+         : (curM == 4) ? EngineState::PSO_MULTI_D4
+         : (curM == 5) ? EngineState::PSO_MULTI_D5 : EngineState::PSO_MULTI_D6)
+        : (curDepth
+            ? ((curM == 3) ? EngineState::PSO_MULTI_Z3
+             : (curM == 4) ? EngineState::PSO_MULTI_Z4
+             : (curM == 5) ? EngineState::PSO_MULTI_Z5 : EngineState::PSO_MULTI_Z6)
+            : ((curM == 3) ? EngineState::PSO_MULTI3
+             : (curM == 4) ? EngineState::PSO_MULTI4
+             : (curM == 5) ? EngineState::PSO_MULTI5 : EngineState::PSO_MULTI6));
 
-    auto warmOne = [&](EngineState::Pass190PsoId id) -> bool {
+    auto warmOne = [&](EngineState::Pass190PsoId id, int pauseMs) -> bool {
         if (InterlockedCompareExchange(&cp->prewarmCancel, 0, 0) != 0) return false;
         if (ps->psos[id].load(std::memory_order_acquire)) return true;
         getOrCreatePso(cp, ps, id);
-        return sleepCancelable(25); // yield between PSOs so UMD shader compiler never starves active frames
+        return sleepCancelable(pauseMs); // yield between PSOs so UMD shader compiler never starves active frames
     };
-    if (!warmOne(prioClean)) return 0;
-    if (!warmOne(prioFull))  return 0;
+    if (!warmOne(prioClean, 25)) return 0;
+    if (!warmOne(prioFull,  25)) return 0;
     for (auto id : order) {
         if (id == prioClean || id == prioFull) continue;
-        if (!warmOne(id)) return 0;
+        if (!warmOne(id, 25)) return 0;
+    }
+    // Gently precompile Depth-Aware (Z) and FG Guard (D) variants in the background so toggling them live
+    // in the HUD menu never triggers a 100-190 ms synchronous UMD compile hitch on the render thread.
+    if (!sleepCancelable(80)) return 0;
+    EngineState::Pass190PsoId optOrder[16] = {
+        EngineState::PSO_MULTI_CLEAN_Z3, EngineState::PSO_MULTI_CLEAN_Z4,
+        EngineState::PSO_MULTI_CLEAN_Z5, EngineState::PSO_MULTI_CLEAN_Z6,
+        EngineState::PSO_MULTI_Z3,       EngineState::PSO_MULTI_Z4,
+        EngineState::PSO_MULTI_Z5,       EngineState::PSO_MULTI_Z6,
+        EngineState::PSO_MULTI_CLEAN_D3, EngineState::PSO_MULTI_CLEAN_D4,
+        EngineState::PSO_MULTI_CLEAN_D5, EngineState::PSO_MULTI_CLEAN_D6,
+        EngineState::PSO_MULTI_D3,       EngineState::PSO_MULTI_D4,
+        EngineState::PSO_MULTI_D5,       EngineState::PSO_MULTI_D6
+    };
+    for (auto id : optOrder) {
+        if (id == prioClean || id == prioFull) continue;
+        if (!warmOne(id, 35)) return 0;
     }
     return 0;
 }
@@ -6805,6 +6842,10 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers(
         releasePresentGpuResources();
         if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
         hr = g_mfg.origResizeBuffers(sc, adjBufCount, w, h, fmt, flags);
+        if (FAILED(hr) && adjBufCount > 12u && bufCount < 12u) {
+            if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers(%u) failed hr=0x%08lX -> retrying with 12 buffers\n", adjBufCount, hr);
+            hr = g_mfg.origResizeBuffers(sc, 12u, w, h, fmt, flags);
+        }
         if (FAILED(hr) && adjBufCount > 8u && bufCount < 8u) {
             if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers(%u) failed hr=0x%08lX -> retrying with 8 buffers\n", adjBufCount, hr);
             hr = g_mfg.origResizeBuffers(sc, 8u, w, h, fmt, flags);
@@ -6891,6 +6932,10 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
         releasePresentGpuResources();
         if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers1(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
         hr = g_mfg.origResizeBuffers1(sc, adjBufCount, w, h, fmt, flags, passMasks, passQueues);
+        if (FAILED(hr) && adjBufCount > 12u && bufCount > 0 && bufCount < 12u) {
+            if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers1(%u) failed hr=0x%08lX -> retrying with 12 buffers\n", adjBufCount, hr);
+            hr = g_mfg.origResizeBuffers1(sc, 12u, w, h, fmt, flags, passMasks, passQueues);
+        }
         if (FAILED(hr) && adjBufCount > 8u && bufCount > 0 && bufCount < 8u) {
             if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers1(%u) failed hr=0x%08lX -> retrying with 8 buffers\n", adjBufCount, hr);
             hr = g_mfg.origResizeBuffers1(sc, 8u, w, h, fmt, flags, passMasks, passQueues);
@@ -7937,6 +7982,14 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(
         }
         modDesc.Flags = pDesc->Flags;
         triedWaitable = false;
+        hr = g_mfg.origCreateScForHwnd(fac, passDevice, hWnd, &modDesc, pFsDesc, pRestrict, ppSc);
+    }
+    if (FAILED(hr) && passDesc != pDesc && pDesc && modDesc.BufferCount > 12) {
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] MFG: CreateSwapChainForHwnd with bufCount=%u failed (hr=0x%08lX), retrying with bufCount=12\n",
+                modDesc.BufferCount, hr);
+        }
+        modDesc.BufferCount = 12;
         hr = g_mfg.origCreateScForHwnd(fac, passDevice, hWnd, &modDesc, pFsDesc, pRestrict, ppSc);
     }
     if (FAILED(hr) && passDesc != pDesc && pDesc && modDesc.BufferCount > 8) {

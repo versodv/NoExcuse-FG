@@ -779,8 +779,8 @@ public:
                 drawText(fSmall, lblX, ry + 7, "Depth", (p.selectedRow == depthRowIdx) ? txtMain : txtMuted, 1.0f);
 
                 drawToggleSwitch(ctrlX + 2, ry + 7, p.depthAware, isVice ? viceCyan : UiColor::rgb(52, 224, 176), trackBg, pillRim);
-                const char* zTxt = p.depthAware ? "On    (Z-Buffer)" : "Off";
-                drawText(fBody, ctrlX + 42, ry + 6, zTxt, p.depthAware ? txtMain : txtMuted, 1.0f);
+                const char* zTxt = p.depthAware ? ((p.activeMult <= 2) ? "On    (3X-6X Only)" : "On    (Z-Buffer)") : "Off";
+                drawText(fBody, ctrlX + 42, ry + 6, zTxt, p.depthAware ? ((p.activeMult <= 2) ? txtMuted : txtMain) : txtMuted, 1.0f);
                 curY += rowH + rowGap;
             }
 
@@ -792,8 +792,8 @@ public:
                 drawText(fSmall, lblX, ry + 7, "FG Guard", (p.selectedRow == fgGuardRowIdx) ? txtMain : txtMuted, 1.0f);
 
                 drawToggleSwitch(ctrlX + 2, ry + 7, p.fgGuard, isVice ? UiColor::rgb(255, 114, 126) : UiColor::rgb(250, 176, 56), trackBg, pillRim);
-                const char* fTxt = p.fgGuard ? "On    (Head + Whip)" : "Off";
-                drawText(fBody, ctrlX + 42, ry + 6, fTxt, p.fgGuard ? txtMain : txtMuted, 1.0f);
+                const char* fTxt = p.fgGuard ? ((p.activeMult <= 2) ? "On    (3X-6X Only)" : "On    (Head + Whip)") : "Off";
+                drawText(fBody, ctrlX + 42, ry + 6, fTxt, p.fgGuard ? ((p.activeMult <= 2) ? txtMuted : txtMain) : txtMuted, 1.0f);
                 curY += rowH + rowGap;
             }
 
