@@ -1368,7 +1368,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.7", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.7.1", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1376,6 +1376,7 @@ static void initEngine(
     g_mfg.pacingDiagEnabled = enablePacingDiag;
     g_mfg.hudFixEnabled = (GetPrivateProfileIntA("Settings", "HudFix", 1, iniPath.c_str()) != 0);
     g_mfg.highPrioPresentQueue = (GetPrivateProfileIntA("Settings", "HighPriorityPresentQueue", 1, iniPath.c_str()) != 0);
+    bool migratedThemeToVice = false;
     g_mfg.tearFreeMailbox.store(GetPrivateProfileIntA("Settings", "TearFree", 0, iniPath.c_str()) != 0, std::memory_order_release);
     {
         g_mfg.isLarpHost = false;
@@ -1401,10 +1402,10 @@ static void initEngine(
         } else {
             g_mfg.directBufBumpCfg = GetPrivateProfileIntA("Settings", "DirectSwapChainBuffers", 0, iniPath.c_str());
         }
-        // Auto-migrate legacy pre-1.5.7 rdna3_mlfg.ini files when users drag-and-drop the new DLL without install_game.bat!
+        // Auto-migrate legacy pre-1.5.7.1 rdna3_mlfg.ini files when users drag-and-drop the new DLL without install_game.bat!
         if (!iniPath.empty() && GetFileAttributesA(iniPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
             const int iniVer = GetPrivateProfileIntA("Settings", "ConfigVersion", 0, iniPath.c_str());
-            if (iniVer < 157) {
+            if (iniVer < 158) {
                 const DWORD attrs = GetFileAttributesA(iniPath.c_str());
                 if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
                     SetFileAttributesA(iniPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
@@ -1413,16 +1414,25 @@ static void initEngine(
                 if (GetFileAttributesA(bakPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
                     CopyFileA(iniPath.c_str(), bakPath.c_str(), TRUE);
                 }
-                WritePrivateProfileStringA("Settings", "ConfigVersion", "157", iniPath.c_str());
-                char tmpCheck[16] = {};
+                WritePrivateProfileStringA("Settings", "ConfigVersion", "158", iniPath.c_str());
+                char tmpCheck[32] = {};
                 if (GetPrivateProfileStringA("Settings", "DepthAwareMfg", "", tmpCheck, sizeof(tmpCheck), iniPath.c_str()) == 0) {
                     WritePrivateProfileStringA("Settings", "DepthAwareMfg", "0", iniPath.c_str());
                 }
                 if (GetPrivateProfileStringA("Settings", "FgGuardMfg", "", tmpCheck, sizeof(tmpCheck), iniPath.c_str()) == 0) {
                     WritePrivateProfileStringA("Settings", "FgGuardMfg", "0", iniPath.c_str());
                 }
+                // Upgrade old default OverlayTheme=fluent (or missing) -> new default Vice Sunset!
+                char envTh[16] = {};
+                if (GetEnvironmentVariableA("MLFG_OVERLAY_THEME", envTh, sizeof(envTh)) == 0) {
+                    DWORD thLen = GetPrivateProfileStringA("Settings", "OverlayTheme", "", tmpCheck, sizeof(tmpCheck), iniPath.c_str());
+                    if (thLen == 0 || _stricmp(tmpCheck, "fluent") == 0 || _stricmp(tmpCheck, "1") == 0) {
+                        WritePrivateProfileStringA("Settings", "OverlayTheme", "vice", iniPath.c_str());
+                        migratedThemeToVice = true;
+                    }
+                }
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA-MLFG] Legacy rdna3_mlfg.ini auto-migrated (ConfigVersion %d -> 157, backup: rdna3_mlfg.ini.bak)\n", iniVer);
+                    g_mfg.log("[RDNA-MLFG] Legacy rdna3_mlfg.ini auto-migrated (ConfigVersion %d -> 158, defaultTheme=vice, backup: rdna3_mlfg.ini.bak)\n", iniVer);
                 }
             }
         }
@@ -1474,6 +1484,7 @@ static void initEngine(
         g_mfg.overlay.setFpsCounterHotkey(fbuf, startFps);
     }
     OverlaySettings cfg = initialCfg;
+    if (migratedThemeToVice) cfg.overlayTheme = THEME_VICE;
     if (cfg.selectedMode != MODE_DFG && (cfg.selectedMode < 2 || cfg.selectedMode > 6)) cfg.selectedMode = 2;
     if (cfg.vrrMode < VRR_MANUAL || cfg.vrrMode > VRR_OFF) cfg.vrrMode = VRR_AUTO;
     cfg.vrrManualHz  = std::clamp(cfg.vrrManualHz, 30, 600);
@@ -1684,7 +1695,7 @@ static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& 
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
         SetFileAttributesA(iniPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
     }
-    WritePrivateProfileStringA("Settings", "ConfigVersion", "157", iniPath.c_str());
+    WritePrivateProfileStringA("Settings", "ConfigVersion", "158", iniPath.c_str());
     char buf[32];
     if (cfg.selectedMode == MODE_DFG) {
         WritePrivateProfileStringA("Settings", "FrameGenMode", "DFG", iniPath.c_str());

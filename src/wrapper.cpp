@@ -212,16 +212,39 @@ static PFN_ffxConfigure      g_hostConfigure      = nullptr;
 static PFN_ffxQuery          g_hostQuery          = nullptr;
 static PFN_ffxDispatch       g_hostDispatch       = nullptr;
 static std::mutex g_routeMtx;
+static std::mutex g_hostResolveMtx;
 static std::unordered_set<ffxContext> g_fgManagedContexts;
 
 static void onZeroTouchHostDiscovered(HMODULE hHost, FARPROC (WINAPI* realGpa)(HMODULE, LPCSTR)) {
     if (!hHost || !realGpa) return;
+    std::lock_guard<std::mutex> lk(g_hostResolveMtx);
     g_hostDll            = hHost;
     g_hostCreateContext  = (PFN_ffxCreateContext) realGpa(hHost, "ffxCreateContext");
     g_hostDestroyContext = (PFN_ffxDestroyContext)realGpa(hHost, "ffxDestroyContext");
     g_hostConfigure      = (PFN_ffxConfigure)     realGpa(hHost, "ffxConfigure");
     g_hostQuery          = (PFN_ffxQuery)         realGpa(hHost, "ffxQuery");
     g_hostDispatch       = (PFN_ffxDispatch)      realGpa(hHost, "ffxDispatch");
+}
+
+static void onZeroTouchHostUnloaded(HMODULE hHost) {
+    std::lock_guard<std::mutex> lk(g_hostResolveMtx);
+    if (hHost && g_hostDll != hHost) return;
+    g_hostDll            = nullptr;
+    g_hostCreateContext  = nullptr;
+    g_hostDestroyContext = nullptr;
+    g_hostConfigure      = nullptr;
+    g_hostQuery          = nullptr;
+    g_hostDispatch       = nullptr;
+}
+
+static void ensureZeroTouchHost() {
+    if (!g_zeroTouchMode) return;
+    if (g_hostDll && g_hostCreateContext && g_hostQuery && g_hostDispatch) return;
+    HMODULE hHost = zero_touch::getHostMod();
+    if (!hHost) hHost = GetModuleHandleW(L"amd_fidelityfx_dx12.dll");
+    if (hHost && hHost != g_selfMod) {
+        onZeroTouchHostDiscovered(hHost, zero_touch::getRealGetProcAddress());
+    }
 }
 
 static bool isFgOrSwapChainType(uint64_t type) {
@@ -601,10 +624,10 @@ static void ensureLoaded() {
         initOverlayCfg.neuralScale  = (g_cfgNeuralScale == 50 || g_cfgNeuralScale == 75) ? g_cfgNeuralScale : 0;
         {
             char thBuf[32] = {};
-            int thVal = mfg::THEME_FLUENT;
+            int thVal = mfg::THEME_VICE;
             if (GetEnvironmentVariableA("MLFG_OVERLAY_THEME", thBuf, sizeof(thBuf)) > 0 ||
                 GetPrivateProfileStringA("Settings", "OverlayTheme", "", thBuf, sizeof(thBuf), iniPath.c_str()) > 0) {
-                thVal = mfg::parseOverlayTheme(thBuf, mfg::THEME_FLUENT);
+                thVal = mfg::parseOverlayTheme(thBuf, mfg::THEME_VICE);
             }
             initOverlayCfg.overlayTheme = thVal;
         }
@@ -634,14 +657,14 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.7 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.7.1 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, modeLabel,
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.7", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.7.1", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
         logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d MenuKey=%s(0x%02X) FpsKey=%s(0x%02X) Theme=%s (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
@@ -660,14 +683,16 @@ static void ensureLoaded() {
                         onZeroTouchHostDiscovered(hUntouched, zero_touch::getRealGetProcAddress());
                     }
                 }
-                logMsg("[RDNA-MLFG] Zero-Touch Monolithic host: Untouched AMD-signed 'amd_fidelityfx_dx12.dll' -> %p (proxy=%s, exports=%d, chained=%d, iatMods=%u, iatSlots=%u, gpa=%u — Adrenalin FSR 4 Upscaler upgrade preserved!)\n",
+                logMsg("[RDNA-MLFG] Zero-Touch Monolithic host: Untouched AMD-signed 'amd_fidelityfx_dx12.dll' -> %p (proxy=%s, exports=%d, chained=%d, k32GpaHook=%d, iatMods=%u, iatSlots=%u, gpa=%u, k32Gpa=%u — Adrenalin FSR 4 Upscaler upgrade preserved!)\n",
                     g_hostDll,
                     zero_touch::proxyKindName(zero_touch::getActiveKind()),
                     (g_hostCreateContext && g_hostDestroyContext && g_hostConfigure && g_hostQuery && g_hostDispatch) ? 1 : 0,
                     zero_touch::isChainedModUsed() ? 1 : 0,
+                    zero_touch::isK32GpaHookActive() ? 1 : 0,
                     zero_touch::g_zt.iatModulesPatched.load(std::memory_order_relaxed),
                     zero_touch::g_zt.iatSlotsPatched.load(std::memory_order_relaxed),
-                    zero_touch::g_zt.gpaIntercepts.load(std::memory_order_relaxed));
+                    zero_touch::g_zt.gpaIntercepts.load(std::memory_order_relaxed),
+                    zero_touch::g_zt.k32GpaIntercepts.load(std::memory_order_relaxed));
             } else {
                 const char* kHostNames[] = {
                     "amd_fidelityfx_dx12.dll.old",
@@ -1528,6 +1553,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     // Lazy Zero-Touch fast-path: forward pure Upscaler/non-FG contexts directly to untouched amd_fidelityfx_dx12.dll
     // WITHOUT initializing fsr402_core.dll or shader packs (0 MB overhead on Upscaler-only games like Split Fiction!)
     if (g_zeroTouchMode && !isFgOrSwapChainChain(desc)) {
+        ensureZeroTouchHost();
         return g_hostCreateContext ? g_hostCreateContext(context, desc, memCb) : 1;
     }
 
@@ -1807,6 +1833,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 
 ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
     if (g_zeroTouchMode && (!context || !*context || !unregisterFgContext(*context))) {
+        ensureZeroTouchHost();
         return g_hostDestroyContext ? g_hostDestroyContext(context, memCb) : 1;
     }
     ensureLoaded();
@@ -1860,14 +1887,17 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
         if (desc && desc->type == 7ULL) { // FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG
             uint64_t effId = *(const uint64_t*)((const uint8_t*)desc + 16);
             if (effId == 0ULL) {
+                ensureZeroTouchHost();
                 ffxReturnCode_t r1 = g_hostConfigure ? g_hostConfigure(context, desc) : 0;
                 if (g_origConfigure && g_origDll != g_hostDll) g_origConfigure(context, desc);
                 return r1;
             }
             if (!isFgOrSwapChainType(effId)) {
+                ensureZeroTouchHost();
                 return g_hostConfigure ? g_hostConfigure(context, desc) : 1;
             }
         } else if (!isFgOrSwapChainChain(desc) && !isFgContext(context)) {
+            ensureZeroTouchHost();
             return g_hostConfigure ? g_hostConfigure(context, desc) : 1;
         }
     }
@@ -1989,6 +2019,7 @@ ffxReturnCode_t ffxQuery(ffxContext* context, ffxApiHeader* desc) {
             routeToFg = isFgOrSwapChainChain(desc) || isFgContext(context);
         }
         if (!routeToFg) {
+            ensureZeroTouchHost();
             return g_hostQuery ? g_hostQuery(context, desc) : 1;
         }
     }
@@ -2004,6 +2035,7 @@ ffxReturnCode_t ffxQuery(ffxContext* context, ffxApiHeader* desc) {
             routeToFg = isFgOrSwapChainChain(desc) || isFgContext(context);
         }
         if (!routeToFg) {
+            ensureZeroTouchHost();
             return g_hostQuery ? g_hostQuery(context, desc) : 1;
         }
     }
@@ -2036,6 +2068,10 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
     // Fast lock-free routing for Monolithic mode non-FG dispatches (e.g. Upscaler 0x0001xxxx)
     if (g_monolithicMode && desc && !isFgOrSwapChainChain(desc) && !isFgContext(context)) {
         if (g_hostDispatch) return g_hostDispatch(context, desc);
+        if (g_zeroTouchMode) {
+            ensureZeroTouchHost();
+            return g_hostDispatch ? g_hostDispatch(context, desc) : 1;
+        }
         ensureLoaded();
         return g_hostDispatch ? g_hostDispatch(context, desc) : 1;
     }
@@ -2158,6 +2194,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
             hooks.fnQuery          = (void*)&ffxQuery;
             hooks.fnDispatch       = (void*)&ffxDispatch;
             hooks.onHostDiscovered = &onZeroTouchHostDiscovered;
+            hooks.onHostUnloaded   = &onZeroTouchHostUnloaded;
             zero_touch::install(hinst, hooks);
         }
     } else if (reason == DLL_PROCESS_DETACH) {

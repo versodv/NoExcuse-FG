@@ -41,9 +41,11 @@ struct FfxHookTable {
     void* fnQuery          = nullptr;
     void* fnDispatch       = nullptr;
     void (*onHostDiscovered)(HMODULE hHost, FARPROC (WINAPI* realGetProcAddr)(HMODULE, LPCSTR)) = nullptr;
+    void (*onHostUnloaded)(HMODULE hHost) = nullptr;
 };
 
-using PfnGetProcAddress = FARPROC (WINAPI*)(HMODULE, LPCSTR);
+using PfnGetProcAddress          = FARPROC (WINAPI*)(HMODULE, LPCSTR);
+using PfnGetProcAddressForCaller = FARPROC (WINAPI*)(HMODULE, LPCSTR, PVOID);
 
 struct State {
     HMODULE selfMod = nullptr;
@@ -61,9 +63,11 @@ struct State {
     std::atomic<bool>     selfPinned{false};
     std::atomic<bool>     hostNotified{false};
     std::atomic<bool>     chainedModUsed{false};
+    std::atomic<bool>     k32GpaHookActive{false};
     std::atomic<uint32_t> iatModulesPatched{0};
     std::atomic<uint32_t> iatSlotsPatched{0};
     std::atomic<uint32_t> gpaIntercepts{0};
+    std::atomic<uint32_t> k32GpaIntercepts{0};
 
     struct PatchedIatEntry {
         HMODULE mod;
@@ -72,7 +76,8 @@ struct State {
         void*   hookVal;
     };
 
-    PfnGetProcAddress realGetProcAddress = nullptr;
+    PfnGetProcAddress          realGetProcAddress          = nullptr;
+    PfnGetProcAddressForCaller realGetProcAddressForCaller = nullptr;
     FfxHookTable      hooks{};
     void*             ldrCookie = nullptr;
     std::vector<HMODULE> trackedGameMods;
@@ -284,8 +289,32 @@ static void* mapFfxExportName(const char* name) {
     return nullptr;
 }
 
+static bool isAmdDriverOrInternalCaller(PVOID pvCaller, HMODULE hTargetFfx) {
+    if (!pvCaller) return false;
+    HMODULE callerMod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)pvCaller, &callerMod) || !callerMod) {
+        return false;
+    }
+    if (callerMod == g_zt.selfMod || callerMod == hTargetFfx) return true;
+    wchar_t buf[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameW(callerMod, buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    size_t start = (size_t)len;
+    while (start > 0 && buf[start - 1] != L'\\' && buf[start - 1] != L'/') --start;
+    std::wstring base = toLowerW(buf + start, (size_t)len - start);
+    static const wchar_t* kAmdDriverMods[] = {
+        L"amdxc64.dll", L"amdxcffx64.dll", L"amdihk64.dll",
+        L"atidxx64.dll", L"atiadlxx.dll", L"amd_ags_x64.dll"
+    };
+    for (const wchar_t* dm : kAmdDriverMods) {
+        if (base == dm) return true;
+    }
+    return false;
+}
+
 static FARPROC WINAPI hook_GetProcAddress(HMODULE hModule, LPCSTR lpProcName) {
-    pinSelfOutsideDllMain();
     PfnGetProcAddress realGpa = g_zt.realGetProcAddress ? g_zt.realGetProcAddress : &::GetProcAddress;
     // Ultra-fast rejection for ordinal lookups & non-ffx symbols (~1 CPU cycle)
     if (!hModule || !lpProcName || ((uintptr_t)lpProcName >> 16) == 0) {
@@ -294,12 +323,37 @@ static FARPROC WINAPI hook_GetProcAddress(HMODULE hModule, LPCSTR lpProcName) {
     if (lpProcName[0] == 'f' && lpProcName[1] == 'f' && lpProcName[2] == 'x') {
         void* repl = mapFfxExportName(lpProcName);
         if (repl && isModuleAmdFfxMonolithic(hModule)) {
-            notifyHostIfReady(hModule);
-            g_zt.gpaIntercepts.fetch_add(1, std::memory_order_relaxed);
-            return (FARPROC)repl;
+            if (!isAmdDriverOrInternalCaller(__builtin_return_address(0), hModule)) {
+                notifyHostIfReady(hModule);
+                g_zt.gpaIntercepts.fetch_add(1, std::memory_order_relaxed);
+                return (FARPROC)repl;
+            }
         }
     }
     return realGpa(hModule, lpProcName);
+}
+
+// Intercepts kernel32!GetProcAddress -> KernelBase!GetProcAddressForCaller via kernel32's own IAT slot!
+// Catches SteamStub / Denuvo EAT-walked GetProcAddress, __delayLoadHelper2, and dynamic loaders
+// across the entire process with ZERO inline code patching and ZERO byte edits to amd_fidelityfx_dx12.dll.
+static FARPROC WINAPI hook_GetProcAddressForCaller(HMODULE hModule, LPCSTR lpProcName, PVOID pvCaller) {
+    PfnGetProcAddressForCaller realCallerGpa = g_zt.realGetProcAddressForCaller;
+    if (!hModule || !lpProcName || ((uintptr_t)lpProcName >> 16) == 0) {
+        return realCallerGpa ? realCallerGpa(hModule, lpProcName, pvCaller)
+                             : (g_zt.realGetProcAddress ? g_zt.realGetProcAddress(hModule, lpProcName) : nullptr);
+    }
+    if (lpProcName[0] == 'f' && lpProcName[1] == 'f' && lpProcName[2] == 'x') {
+        void* repl = mapFfxExportName(lpProcName);
+        if (repl && isModuleAmdFfxMonolithic(hModule)) {
+            if (!isAmdDriverOrInternalCaller(pvCaller, hModule)) {
+                notifyHostIfReady(hModule);
+                g_zt.k32GpaIntercepts.fetch_add(1, std::memory_order_relaxed);
+                return (FARPROC)repl;
+            }
+        }
+    }
+    return realCallerGpa ? realCallerGpa(hModule, lpProcName, pvCaller)
+                         : (g_zt.realGetProcAddress ? g_zt.realGetProcAddress(hModule, lpProcName) : nullptr);
 }
 
 static bool writeIatSlot(HMODULE mod, void** slot, void* newVal) {
@@ -410,6 +464,8 @@ static bool patchModuleIat(HMODULE mod) {
                 void* target = nullptr;
                 if (isKern && strcmp(fnName, "GetProcAddress") == 0) {
                     target = (void*)&hook_GetProcAddress;
+                } else if (isKern && strcmp(fnName, "GetProcAddressForCaller") == 0 && g_zt.realGetProcAddressForCaller) {
+                    target = (void*)&hook_GetProcAddressForCaller;
                 } else if (isFfx) {
                     target = mapFfxExportName(fnName);
                 }
@@ -456,6 +512,8 @@ static bool patchModuleIat(HMODULE mod) {
                 void* target = nullptr;
                 if (isKern && strcmp(fnName, "GetProcAddress") == 0) {
                     target = (void*)&hook_GetProcAddress;
+                } else if (isKern && strcmp(fnName, "GetProcAddressForCaller") == 0 && g_zt.realGetProcAddressForCaller) {
+                    target = (void*)&hook_GetProcAddressForCaller;
                 } else if (isFfx && g_zt.hostFfxMod.load(std::memory_order_acquire) != nullptr) {
                     // Only overwrite delay-load FFX slot once amd_fidelityfx_dx12.dll is already loaded so
                     // the OS delay-load helper still loads the genuine signed DLL first!
@@ -475,6 +533,81 @@ static bool patchModuleIat(HMODULE mod) {
         g_zt.iatModulesPatched.fetch_add(1, std::memory_order_relaxed);
     }
     return anyPatched;
+}
+
+// Patches kernel32.dll's own PE IAT slot for KernelBase!GetProcAddressForCaller (and GetProcAddress).
+// On Windows 10/11 x64, kernel32!GetProcAddress is a thin `mov r8,[rsp]; jmp [__imp_GetProcAddressForCaller]`
+// forwarder — swapping that single 8-byte IAT pointer intercepts ALL direct kernel32!GetProcAddress calls
+// (including SteamStub / Denuvo EAT walks and delay-load helpers) with zero code patching!
+static bool installKernel32GpaHook() {
+    HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+    if (!hK32 || hK32 == g_zt.selfMod) return false;
+
+    uint8_t* base = (uint8_t*)hK32;
+    auto* dos = (const IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x100000) return false;
+    auto* nt = (const IMAGE_NT_HEADERS64*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+
+    const DWORD imgSize = nt->OptionalHeader.SizeOfImage;
+    auto inImage = [&](DWORD rva, size_t sz) -> bool {
+        return (rva > 0) && (sz <= imgSize) && (rva <= imgSize - (DWORD)sz);
+    };
+
+    const auto& impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (impDir.VirtualAddress == 0 || impDir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR) ||
+        !inImage(impDir.VirtualAddress, sizeof(IMAGE_IMPORT_DESCRIPTOR))) {
+        return false;
+    }
+
+    bool hooked = false;
+    auto* desc = (const IMAGE_IMPORT_DESCRIPTOR*)(base + impDir.VirtualAddress);
+    for (; inImage((DWORD)((const uint8_t*)desc - base), sizeof(IMAGE_IMPORT_DESCRIPTOR)) && desc->Name != 0; ++desc) {
+        if (!inImage(desc->Name, 2)) continue;
+        const char* dllName = (const char*)(base + desc->Name);
+        if (!isKernelLoaderDllName(dllName)) continue;
+        if (desc->OriginalFirstThunk == 0 || desc->FirstThunk == 0) continue;
+        if (!inImage(desc->OriginalFirstThunk, sizeof(IMAGE_THUNK_DATA64)) ||
+            !inImage(desc->FirstThunk, sizeof(IMAGE_THUNK_DATA64))) continue;
+
+        auto* origThunk = (const IMAGE_THUNK_DATA64*)(base + desc->OriginalFirstThunk);
+        auto* iatThunk  = (IMAGE_THUNK_DATA64*)(base + desc->FirstThunk);
+        for (; inImage((DWORD)((const uint8_t*)origThunk - base), sizeof(IMAGE_THUNK_DATA64)) &&
+               inImage((DWORD)((uint8_t*)iatThunk - base), sizeof(IMAGE_THUNK_DATA64)) &&
+               origThunk->u1.AddressOfData != 0;
+               ++origThunk, ++iatThunk)
+        {
+            if (IMAGE_SNAP_BY_ORDINAL64(origThunk->u1.Ordinal)) continue;
+            const ULONGLONG ibnRva64 = origThunk->u1.AddressOfData;
+            if (ibnRva64 >= imgSize || !inImage((DWORD)ibnRva64, 4)) continue;
+            auto* ibn = (const IMAGE_IMPORT_BY_NAME*)(base + (DWORD)ibnRva64);
+            const char* fnName = (const char*)ibn->Name;
+            if (strcmp(fnName, "GetProcAddressForCaller") == 0) {
+                void* curSlotVal = (void*)iatThunk->u1.Function;
+                if (curSlotVal && curSlotVal != (void*)&hook_GetProcAddressForCaller) {
+                    if (!g_zt.realGetProcAddressForCaller) {
+                        g_zt.realGetProcAddressForCaller = (PfnGetProcAddressForCaller)curSlotVal;
+                    }
+                    if (writeIatSlot(hK32, (void**)&iatThunk->u1.Function, (void*)&hook_GetProcAddressForCaller)) {
+                        g_zt.iatSlotsPatched.fetch_add(1, std::memory_order_relaxed);
+                        hooked = true;
+                    }
+                }
+            } else if (strcmp(fnName, "GetProcAddress") == 0) {
+                void* curSlotVal = (void*)iatThunk->u1.Function;
+                if (curSlotVal && curSlotVal != (void*)&hook_GetProcAddress) {
+                    if (writeIatSlot(hK32, (void**)&iatThunk->u1.Function, (void*)&hook_GetProcAddress)) {
+                        g_zt.iatSlotsPatched.fetch_add(1, std::memory_order_relaxed);
+                        hooked = true;
+                    }
+                }
+            }
+        }
+    }
+    if (hooked) {
+        g_zt.k32GpaHookActive.store(true, std::memory_order_release);
+    }
+    return hooked;
 }
 
 static bool isPathUnderGameRoot(const wchar_t* fullPath, size_t len) {
@@ -537,6 +670,9 @@ static VOID CALLBACK onLdrDllNotification(ULONG reason, const LDR_DLL_NOTIFICATI
         if (g_zt.hostFfxMod.load(std::memory_order_acquire) == mod) {
             g_zt.hostFfxMod.store(nullptr, std::memory_order_release);
             g_zt.hostNotified.store(false, std::memory_order_release);
+            if (g_zt.hooks.onHostUnloaded) {
+                g_zt.hooks.onHostUnloaded(mod);
+            }
         }
         {
             std::lock_guard<std::mutex> ilk(g_zt.iatMtx);
@@ -624,7 +760,15 @@ static bool install(HMODULE selfMod, const FfxHookTable& hooks) {
         g_zt.activeKind = kind;
         g_zt.hooks = hooks;
         HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
-        g_zt.realGetProcAddress = hK32 ? (PfnGetProcAddress)::GetProcAddress(hK32, "GetProcAddress") : &::GetProcAddress;
+        HMODULE hKb  = GetModuleHandleW(L"kernelbase.dll");
+        // Prefer KernelBase!GetProcAddress so internal lookups NEVER recurse through kernel32's IAT hook!
+        if (hKb) {
+            g_zt.realGetProcAddress = (PfnGetProcAddress)::GetProcAddress(hKb, "GetProcAddress");
+            g_zt.realGetProcAddressForCaller = (PfnGetProcAddressForCaller)::GetProcAddress(hKb, "GetProcAddressForCaller");
+        }
+        if (!g_zt.realGetProcAddress && hK32) {
+            g_zt.realGetProcAddress = (PfnGetProcAddress)::GetProcAddress(hK32, "GetProcAddress");
+        }
         if (!g_zt.realGetProcAddress) g_zt.realGetProcAddress = &::GetProcAddress;
 
         computePaths(selfMod);
@@ -661,6 +805,9 @@ static bool install(HMODULE selfMod, const FfxHookTable& hooks) {
     if (hAlready && hAlready != selfMod) {
         notifyHostIfReady(hAlready);
     }
+
+    // Layer 2: Process-wide kernel32!GetProcAddress IAT hook (catches SteamStub / Denuvo / delay-load helpers)
+    installKernel32GpaHook();
 
     HMODULE hExe = GetModuleHandleW(nullptr);
     if (hExe) patchModuleIat(hExe);
@@ -727,6 +874,7 @@ static void uninstall() {
 static bool isActive() { return g_zt.active.load(std::memory_order_acquire); }
 static ProxyKind getActiveKind() { return g_zt.activeKind; }
 static bool isChainedModUsed() { return g_zt.chainedModUsed.load(std::memory_order_acquire); }
+static bool isK32GpaHookActive() { return g_zt.k32GpaHookActive.load(std::memory_order_acquire); }
 static HMODULE getHostMod() { return g_zt.hostFfxMod.load(std::memory_order_acquire); }
 static PfnGetProcAddress getRealGetProcAddress() {
     return g_zt.realGetProcAddress ? g_zt.realGetProcAddress : &::GetProcAddress;

@@ -15,7 +15,8 @@ param(
     [string]$Fsr402Dll = "",
     [switch]$Uninstall,
     [switch]$NoGui,
-    [switch]$ResetIni
+    [switch]$ResetIni,
+    [switch]$LegacyMonolithic
 )
 
 $ErrorActionPreference = "Stop"
@@ -1229,6 +1230,7 @@ if (!(Test-DirWritable $TargetDir)) {
     if ($Fsr402Dll) { $elevArgs += @("-Fsr402Dll", "`"$($Fsr402Dll.TrimEnd('\'))`"") }
     if ($Uninstall) { $elevArgs += "-Uninstall" }
     if ($ResetIni)  { $elevArgs += "-ResetIni" }
+    if ($LegacyMonolithic) { $elevArgs += "-LegacyMonolithic" }
     if ($NoGui) { $elevArgs += "-NoGui" }
     try {
         $p = Start-Process powershell -Verb RunAs -ArgumentList $elevArgs -Wait -PassThru
@@ -1454,32 +1456,75 @@ if ([System.IO.File]::Exists($fgDll) -and !((Test-IsOurWrapper $fgDll) -and [Sys
     }
 
     $chosenZt = ""
+    $ztReason = ""
     $needChain = $false
-    if ($existingZt) {
+    if ($existingZt -and !$LegacyMonolithic) {
         $chosenZt = $existingZt
+        $ztReason = "existing Zero-Touch proxy"
         Write-Host "  [UPDATE] Existing Zero-Touch proxy ($chosenZt) found -> clean in-place update (.ini auto-upgraded!)" -ForegroundColor Cyan
-    } elseif (!(Test-IsOurWrapper $monoDll)) {
+    } elseif (!$LegacyMonolithic -and !(Test-IsOurWrapper $monoDll)) {
         $mainExe = Find-GameMainExe $TargetDir
-        $imports = Get-PeImportedDllNames $mainExe
+        $imports = @(Get-PeImportedDllNames $mainExe)
         if ($mainExe) {
             Write-Host "  Scanned PE imports of $([IO.Path]::GetFileName($mainExe)) ($($imports.Count) DLLs)" -ForegroundColor Gray
         }
-        # Pass 1: First imported candidate with NO conflicting third-party DLL in folder
+        # Pass 1: First candidate imported directly by main .EXE with NO conflicting third-party DLL
         foreach ($c in $ztCandidates) {
             $cp = Join-Path $TargetDir $c
             if (($imports -contains $c) -and ![System.IO.File]::Exists($cp)) {
                 $chosenZt = $c
+                $ztReason = "main EXE PE import"
                 break
             }
         }
-        # Pass 2: All imported candidates have third-party DLLs -> chain-load first imported one via *_orig.dll
+        # Pass 2: If main .EXE is SteamStub/packed or loads DX12 dynamically, scan sibling game DLLs!
+        $sibImports = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         if (!$chosenZt) {
+            $sibDlls = Get-ChildItem -LiteralPath $TargetDir -Filter "*.dll" -File -ErrorAction SilentlyContinue |
+                Where-Object {
+                    ($_.Name -notmatch "(?i)^(amd_fidelityfx|version|dxgi|d3d12|easyanticheat|beclient|beservice|vgk|vgc|fsr402_core)") -and
+                    !(Test-IsOurWrapper $_.FullName)
+                } | Select-Object -First 40
+            foreach ($sd in $sibDlls) {
+                foreach ($di in (Get-PeImportedDllNames $sd.FullName)) {
+                    [void]$sibImports.Add($di)
+                }
+            }
             foreach ($c in $ztCandidates) {
-                if ($imports -contains $c) {
+                $cp = Join-Path $TargetDir $c
+                if (($sibImports.Contains($c)) -and ![System.IO.File]::Exists($cp)) {
                     $chosenZt = $c
-                    $needChain = $true
+                    $ztReason = "sibling DLL PE import (packed/SteamStub EXE safe)"
                     break
                 }
+            }
+        }
+        # Pass 3: Imported candidate exists in EXE or sibling DLLs, but third-party proxy is present -> chain-load via *_orig.dll
+        if (!$chosenZt) {
+            foreach ($c in $ztCandidates) {
+                if (($imports -contains $c) -or $sibImports.Contains($c)) {
+                    $chosenZt = $c
+                    $needChain = $true
+                    $ztReason = "chain-loaded PE import"
+                    break
+                }
+            }
+        }
+        # Pass 4: Packed / SteamStub / dynamic-LoadLibrary DX12 game -> NEVER overwrite genuine AMD-signed amd_fidelityfx_dx12.dll!
+        # Every DX12 game loads dxgi.dll & d3d12.dll from the game folder before System32 (neither is in KnownDLLs).
+        if (!$chosenZt) {
+            foreach ($c in @("dxgi.dll", "d3d12.dll", "version.dll")) {
+                $cp = Join-Path $TargetDir $c
+                if (![System.IO.File]::Exists($cp)) {
+                    $chosenZt = $c
+                    $ztReason = "packed/SteamStub DX12 Zero-Touch default (keeps amd_fidelityfx_dx12.dll untouched)"
+                    break
+                }
+            }
+            if (!$chosenZt) {
+                $chosenZt = "dxgi.dll"
+                $needChain = $true
+                $ztReason = "packed/SteamStub DX12 Zero-Touch chain-load"
             }
         }
     }
@@ -1495,10 +1540,16 @@ if ([System.IO.File]::Exists($fgDll) -and !((Test-IsOurWrapper $fgDll) -and [Sys
         }
         Copy-FileSafe $ProxyDll $ztDst
         $installedTarget = $ztDst
-        Write-Host "  Zero-Touch Proxy : $chosenZt (amd_fidelityfx_dx12.dll left 100% UNTOUCHED -> Adrenalin FSR 4 Upscaler preserved!)" -ForegroundColor Green
+        Write-Host "  Zero-Touch Proxy : $chosenZt ($ztReason)" -ForegroundColor Green
+        Write-Host "  FidelityFX DLL   : amd_fidelityfx_dx12.dll left 100% UNTOUCHED -> Adrenalin FSR 4 Upscaler preserved!" -ForegroundColor Green
         Write-Host "  FG + 2x-6x/DFG   : Routed automatically to global fsr402_core.dll on FG games (0 MB overhead on Upscaler-only games!)" -ForegroundColor Green
     } else {
-        Write-Host "  [FALLBACK] Game .EXE did not import version.dll / dxgi.dll / d3d12.dll -> using legacy monolithic amd_fidelityfx_dx12.dll mode." -ForegroundColor Yellow
+        if ((Test-IsOurWrapper $monoDll) -and !$LegacyMonolithic) {
+            Write-Host "  [WARNING] amd_fidelityfx_dx12.dll is ALREADY an older NoExcuse copy with NO .dll.old backup!" -ForegroundColor Red
+            Write-Host "  To restore AMD Adrenalin FSR 4 Upscaler, Verify Game Files in Steam/Epic/GOG first, then re-run install_game.bat." -ForegroundColor Yellow
+        } else {
+            Write-Host "  [LEGACY MONOLITHIC] Installing directly as amd_fidelityfx_dx12.dll (-LegacyMonolithic requested)." -ForegroundColor Yellow
+        }
         if (!(Test-IsOurWrapper $monoDll)) {
             $bak = "$monoDll.old"
             if (![System.IO.File]::Exists($bak)) {
@@ -1593,6 +1644,10 @@ if ([System.IO.File]::Exists($iniSrc)) {
             $keepPersonal = @{}
             foreach ($pk in @("menukey", "fpscounterkey", "fpscounter", "overlaytheme", "manualvrrhz", "dfgtargetfps")) {
                 if ($dstMap.ContainsKey($pk) -and $dstMap[$pk] -ne "") {
+                    # When upgrading from pre-1.5.7.1 (ConfigVersion < 158), switch old default 'fluent' -> new default 'vice'!
+                    if ($pk -eq "overlaytheme" -and $dstVer -lt 158 -and ($dstMap[$pk] -match '^(?i)(fluent|1)$')) {
+                        continue
+                    }
                     $keepPersonal[$pk] = $dstMap[$pk]
                 }
             }

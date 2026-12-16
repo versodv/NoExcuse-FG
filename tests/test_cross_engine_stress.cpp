@@ -1682,7 +1682,7 @@ int main(int argc, char** argv) {
         "standalone_direct_sc_larp_4x",
         "depth_aware_disocclusion_4x"
     };
-    printf("=== NoExcuse v1.5.7 Cross-Engine Stress Suite (17 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse v1.5.7.1 Cross-Engine Stress Suite (17 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

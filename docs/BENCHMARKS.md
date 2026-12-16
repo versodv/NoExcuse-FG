@@ -1,10 +1,10 @@
-# NoExcuse (`noexcuse-fg`) — Benchmarks, Pacing & Latency Report (`v1.5.7`)
+# NoExcuse (`noexcuse-fg`) — Benchmarks, Pacing & Latency Report (`v1.5.7.1`)
 
 This report aggregates verified real-game and synthetic measurements across **AMD RDNA 3 (`RX 7800 XT`)** and **AMD RDNA 2 (`RX 6800`)**, alongside the historical FSR 4.0.2 vs. FSR 3.1.6 baseline comparison.
 
 ---
 
-## 0. `v1.5.7` Verified Real-Game Benchmarks (`RX 7800 XT`, `2560×1440 @ 240 Hz`)
+## 0. `v1.5.7 / v1.5.7.1` Verified Real-Game Benchmarks (`RX 7800 XT`, `2560×1440 @ 240 Hz`)
 
 ### A. *Pragmata* (`RE Engine`, `HDR10 PQ`, `Async=OFF`, `HUDLess=YES`, `74,949` presents, `0` crashes)
 | Scale (`Depth=OFF`, `Guard=OFF`) | `2×` Out FPS (`MLFG`) | `3×` Out FPS (`MLFG`) | `4×` Out FPS (`MLFG`) | `5×` Out FPS (`MLFG`) | `6×` Out FPS (`MLFG`) | `6×` Jitter |
@@ -25,8 +25,8 @@ This report aggregates verified real-game and synthetic measurements across **AM
 
 *213.6 s continuous Night City `6×` session (`Depth=ON`): `55.1 Base → 330.4 Out FPS` (`200.2` 1% Low, **`0.19 ms`** jitter, **`2.30 ms`** avg MLFG GPU).*
 
-### C. `v1.5.6` vs `v1.5.7` Dynamic-Scene Synthetic Latency (`2560×1440`, `Depth=OFF`, `Guard=OFF`, 3-round interleaved median)
-| Mode (`HUDLess=NO`) | `v1.5.6` Stable | **`v1.5.7`** | Delta |
+### C. `v1.5.6` vs `v1.5.7.1` Dynamic-Scene Synthetic Latency (`2560×1440`, `Depth=OFF`, `Guard=OFF`, 3-round interleaved median)
+| Mode (`HUDLess=NO`) | `v1.5.6` Stable | **`v1.5.7.1`** | Delta |
 | :--- | :---: | :---: | :---: |
 | **2× RDNA 3 `100%`** | `1.905 ms` | **`1.839 ms`** | **`-0.066 ms`** *(faster)* |
 | **4× RDNA 3 `100%`** | `2.756 ms` | **`2.810 ms`** | `+0.054 ms` |
@@ -122,13 +122,13 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 
 ---
 
-## 4. Synthetic DX12 Verification Suite (`v1.5.6`)
+## 4. Synthetic DX12 & Zero-Touch Verification Suite (`v1.5.7.1`)
 
 | Test Suite | Target Path | Result |
 | :--- | :--- | :--- |
-| `test_mfg_swapchain.exe` (`6×` + Hot-Swap + `ResizeBuffers`) | RDNA 3 (`RX 7800 XT`) | **`ALL_TESTS_PASSED`** (`fgCallbacks=136`, `devRem=0x00000000`, `rc=0`) |
-| `test_mfg_swapchain.exe` (`FAST` + Hot-Swap + `ResizeBuffers`) | RDNA 2 (`ForceRDNA2=1`, `RDNA2Int8=3`) | **`ALL_TESTS_PASSED`** (`fgCallbacks=136`, `devRem=0x00000000`, `rc=0`) |
-| `test_cross_engine_stress.exe` (`15` isolated edge-case suites) | RDNA 3 & RDNA 2 | **`15/15 PASS`** (`0` crashes, `0` D3D12 errors; covers HDR10/scRGB, DRS, odd/ultrawide/>4K, `1080p @ 50%` fallback, broken HUDLess `6×`, GoT `6×`) |
+| `test_mfg_swapchain.exe` (`6×` + `ResizeBuffers`) | RDNA 3 (`RX 7800 XT`) | **`ALL_TESTS_PASSED`** (`fgCallbacks=24`, `devRem=0x00000000`, `rc=0`) |
+| `test_cross_engine_stress.exe` (`17` isolated edge-case suites) | RDNA 3 & RDNA 2 | **`17/17 PASS`** (`0` crashes, `0` D3D12 errors; covers HDR10/scRGB, DRS, odd/ultrawide/>4K, `1080p @ 50%` fallback, broken HUDLess `6×`, GoT `6×`, standalone direct SwapChain `CASE16`, Depth-Aware `0/480` bleed `CASE17`) |
+| Zero-Touch SteamStub & Adrenalin Integrity (`version.dll` & `dxgi.dll`) | Monolithic FFX (`amd_fidelityfx_dx12.dll`) | **`PASS`** (`k32GpaHook=1`, `k32Gpa=5`, `0` bytes altered in host DLL, `0` FG leaks, unload/reload rebind verified, `3/3` installer + `3/3` INI `Vice Sunset` migration cases) |
 
 ---
 

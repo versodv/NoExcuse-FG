@@ -34,7 +34,7 @@ static inline const char* overlayThemeIniName(int id) {
         case THEME_MINIMAL:  return "minimal";
         case THEME_COMPACT:  return "compact";
         case THEME_VICE:     return "vice";
-        default:             return "fluent";
+        default:             return "vice";
     }
 }
 
@@ -46,7 +46,7 @@ static inline const char* overlayThemeTitle(int id) {
         case THEME_MINIMAL:  return "Minimal OLED";
         case THEME_COMPACT:  return "Compact Pro";
         case THEME_VICE:     return "Vice Sunset";
-        default:             return "Fluent Glass";
+        default:             return "Vice Sunset";
     }
 }
 
@@ -58,7 +58,7 @@ static inline const char* overlayThemeDisplay9(int id) {
         case THEME_MINIMAL:  return " MINIMAL ";
         case THEME_COMPACT:  return " COMPACT ";
         case THEME_VICE:     return "  VICE   ";
-        default:             return " FLUENT  ";
+        default:             return "  VICE   ";
     }
 }
 
@@ -70,11 +70,11 @@ static inline const char* overlayThemeTag(int id) {
         case THEME_MINIMAL:  return "OLED";
         case THEME_COMPACT:  return "DECK";
         case THEME_VICE:     return "VI";
-        default:             return "GLASS";
+        default:             return "VI";
     }
 }
 
-static inline int parseOverlayTheme(const char* raw, int defVal = THEME_FLUENT) {
+static inline int parseOverlayTheme(const char* raw, int defVal = THEME_VICE) {
     if (!raw || !raw[0]) return defVal;
     while (*raw == ' ' || *raw == '\t') raw++;
     char buf[32] = {};
@@ -124,7 +124,7 @@ struct UiColor {
 };
 
 struct ModernRenderParams {
-    int   themeId = THEME_FLUENT;
+    int   themeId = THEME_VICE;
     bool  compact = false;
     bool  fgActive = false;
     bool  canLiveScale = false;

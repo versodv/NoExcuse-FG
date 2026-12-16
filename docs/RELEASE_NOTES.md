@@ -1,7 +1,13 @@
-# NoExcuse __TAG__ (`noexcuse-fg`) — Opt-In Depth-Aware / FG Guard, `HUDLess=NO` Crosshair & RT Clarity Overhaul & Vice Sunset HUD
+# NoExcuse __TAG__ (`noexcuse-fg`) — SteamStub Zero-Touch & Adrenalin FSR 4 Fix, Vice Sunset Default HUD & `v1.5.7` Clarity/Depth Engine
 
 > [!NOTE]
-> **Stable Release (`__TAG__`):** Introduces opt-in **Depth-Aware (`Z-Occ`)** and **Foreground Guard (`FG Guard`)** live `3×–6×` toggles with `0.0 ms` hot-swap, overhauls **`HUDLess=NO` crosshair, moving-cursor, moving-weapon, and RT reflection quality** while running faster than `v1.5.6` at `2×` and `RDNA 2 75%`, adds the new **`Vice Sunset`** overlay theme, and expands **RDNA 4 (`>4K` 8K)** & **INI auto-migration (`ConfigVersion=157`)** support:
+> **Stable Release (`__TAG__`):** Fixes Zero-Touch DLL injection and AMD Adrenalin FSR 4 Upscaler preservation on SteamStub / Nixxes monolithic games (e.g. *Marvel's Spider-Man*), promotes **`Vice Sunset`** to the default overlay theme (`ConfigVersion=158`), and includes all `v1.5.7` opt-in Depth-Aware / FG Guard and `HUDLess=NO` clarity & latency upgrades:
+> - **Hardened Zero-Touch Injection for SteamStub / Nixxes Titles (`src/zero_touch_proxy.h`, `src/wrapper.cpp`, `scripts/install_game.ps1`):**
+>   - **Process-Wide `kernel32!GetProcAddressForCaller` IAT Hook:** Single atomic 8-byte pointer swap in `kernel32.dll`'s PE IAT (zero inline code patching, 100% CFG-safe) catches SteamStub / Denuvo EAT-walked `GetProcAddress` calls and delay-load helpers while explicitly bypassing `amd_fidelityfx_dx12.dll`'s own internal calls and AMD driver modules (`amdxc64.dll`, `amdxcffx64.dll`, `amdihk64.dll`, `atidxx64.dll`, `atiadlxx.dll`, `amd_ags_x64.dll`).
+>   - **Never Overwrites Genuine `amd_fidelityfx_dx12.dll`:** `install_game.ps1` now scans both main `.EXE` and sibling game DLL PE imports, and defaults packed/SteamStub DX12 titles to Zero-Touch `dxgi.dll` (or `d3d12.dll` / chain-load) instead of falling back to replacing `amd_fidelityfx_dx12.dll` on disk — preserving AMD's Authenticode signature so Adrenalin's native FSR 4 Upscaler upgrade activates cleanly.
+>   - **Resilient Unload/Reload Host Rebinding:** Added `onZeroTouchHostUnloaded` + `ensureZeroTouchHost()` so early-init or reload probes of `amd_fidelityfx_dx12.dll` never hit dangling host pointers.
+> - **`Vice Sunset` Default Overlay Theme (`ConfigVersion=158`):**
+>   - Fresh installs and upgrades from the old `fluent` default now start directly in **`Vice Sunset`** (`OverlayTheme=vice`); manually chosen themes (`tactical`, `compact`, `minimal`, `classic`) remain untouched.
 > - **Opt-In 3-Tier `Depth-Aware` & `FG Guard` Live Toggles (`3×–6×`, Both Default `OFF`):**
 >   - **Default (`OFF + OFF`):** Zero extra latency (`0.00 ms`) across all games.
 >   - **`Depth-Aware` (`DepthAwareMfg=1`):** Binds game Z-buffer (`t8/t9` logZ) into `pass190_multi` to eliminate near-foreground / weapon ghosting in `3×–6×` (`+0.07 ms` in *Cyberpunk 2077*, `+0.18 ms` in *Pragmata*; verified `0/480` bleed in `CASE17`).
@@ -11,12 +17,9 @@
 >   - **Crisp Crosshairs & Moving 2D Cursors:** Exact linear-alpha semi-transparent crosshair lock (`ARMS 99.90 dB`, `0/300` broken), isolated static-camera 2D cursor snap (`410/410`, `STRAY=0`), and lean 2-fetch `!srcMoving` coarse-flow ghost cleanup for `RDNA 2 50%/75%`.
 >   - **Zero Moving-Weapon & RT Floor-Reflection Shimmering (`+2.5–3.4 dB`):** DPI-scaled self-overlap-safe optical-flow motion guards (`7 × resScale`) + 3D MV continuity checks stop `HUDLess=NO` detectors from carving holes in moving weapons (katana/guns), stamping `+v3d` disocclusion ghosts, or speckling glossy RT reflections — without breaking static crosshair brackets.
 >   - **Dynamic-Scene GPU Speedup (`-0.31` to `-0.44 ms`):** Tightened `hasSlowFlow`, `maybeWipe`, `rejectGhostPost`, and `Section B` wave gates cut dynamic Night City `6×` GPU time from `3.98 ms → 3.54 ms` (`1440p` synthetic) and `4.04–4.93 ms → 1.51–2.94 ms` in live *Cyberpunk 2077* gameplay — **faster than `v1.5.6`** at `2×` (`-0.066 ms`) and `RDNA 2 75%` (`-0.044 ms`), and `0.00 ms` on `HUDLess=YES` games.
-> - **New `Vice Sunset` Overlay Theme (`Theme=vice`) + Classic HUD Mouse Toggles + INI Migration (`ConfigVersion=157`):**
->   - Added a 6th vibrant Vice-inspired theme (`Theme=vice`, large Compact-Pro style top FPS readout) alongside `Fluent`, `Tactical`, `Minimal`, `Compact`, and `Classic`.
->   - Added Classic HUD mouse click support for `Depth-Aware` and `FG Guard`, plus automatic non-destructive `rdna3_mlfg.ini` schema migration (`ConfigVersion=157`) in `install_game.ps1` so upgrades from `v1.5.2–v1.5.6` preserve user preferences while adding all new settings cleanly.
 > - **RDNA 4 (`RX 9000`) & Cross-Engine Hardening:**
->   - Added `pass190_8k_t50` for `>4K` `2×` `HUDLess=NO` displays, verified `17/17 PASS` on the expanded Cross-Engine Stress Suite (`CASE16` standalone direct SwapChain + `CASE17` Depth-Aware disocclusion).
-> - **Upgrading from `v1.5.6`:** Re-run `install_game.bat` — existing `v1.5.6` local shader packs are reused automatically with **zero shader recompilation wait** (`v1.5.5.x` and earlier trigger a one-time ~20 s refresh; RDNA 4 skips shader compilation).
+>   - Added `pass190_8k_t50` for `>4K` `2×` `HUDLess=NO` displays, Classic HUD mouse toggles, and verified **`17/17 PASS`** on the Cross-Engine Stress Suite + **Zero-Touch SteamStub & Adrenalin Integrity** verification (`version.dll` & `dxgi.dll`).
+> - **Upgrading from `v1.5.6 / v1.5.7`:** Re-run `install_game.bat` — existing `v1.5.6` local shader packs are reused automatically with **zero shader recompilation wait** (`v1.5.5.x` and earlier trigger a one-time ~20 s refresh; RDNA 4 skips shader compilation).
 
 ## Live Real-Game Verification on RX 7800 XT (`__TAG__`, `2560×1440 @ 240 Hz`)
 

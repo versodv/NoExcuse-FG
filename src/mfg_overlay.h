@@ -410,7 +410,7 @@ struct OverlaySettings {
     int  dfgTargetFps = 180;           // manual DFG target output FPS (40..600)
     int  rdna2Int8    = 3;             // RDNA 2 profile: 0=NATIVE (FP16), 1=QUALITY (INT8 DYN), 2=BALANCED (INT8 HYB), 3=FAST (SCALED INT8, default)
     int  neuralScale  = 0;             // FAST neural scale: 0=Auto (75% <=1440p, 50% 4K), 75=75%, 50=50%
-    int  overlayTheme = THEME_FLUENT;  // 0=CLASSIC (saved), 1=FLUENT, 2=TACTICAL, 3=MINIMAL, 4=COMPACT
+    int  overlayTheme = THEME_VICE;    // 0=CLASSIC (saved), 1=FLUENT, 2=TACTICAL, 3=MINIMAL, 4=COMPACT, 5=VICE (default)
     bool depthAware   = false;         // false=v1.5.6 default, true=opt-in Z-buffer Depth-Aware (cheap)
     bool fgGuard      = false;         // false=v1.5.6 default, true=opt-in Head/Whip FG Protection
 };

@@ -10,11 +10,11 @@
 **NoExcuse** (`noexcuse-fg`) brings AMD FSR 4.0.2 Machine-Learning Frame Generation and smooth **`Auto` / `2×–6×` Multi-Frame Generation** to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean in-game `[Home]` menu and one-click installer.
 
 > [!NOTE]
-> **What's New in [`v1.5.7`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7):**
-> - **Opt-In Depth-Aware (`Z-Occ`) & Foreground Guard (`FG Guard`) Live Toggles (`3×–6×`):** Both default to **`OFF`** (zero latency overhead) and switch live in **`0.0 ms`** via async background PSO prewarming. Enable **Depth-Aware** in `[Home]` to eliminate weapon/foreground ghosting (`+0.07–0.18 ms`); enable **FG Guard** for extreme 3rd-person whip pans.
-> - **`HUDLess=NO` Crosshair, Cursor, Moving-Weapon & RT Reflection Fixes:** Crisp semi-transparent crosshairs, zero-ghost moving 2D cursors (`410/410`), and optical-flow / 3D-MV continuity guards that eliminate moving-weapon and glossy RT floor-reflection shimmering (`+2.5–3.4 dB`) while running **faster than `v1.5.6`** at `2×` (`-0.066 ms`) and `RDNA 2 75%` (`-0.044 ms`).
-> - **New `Vice Sunset` Overlay Theme & Smart INI Upgrade (`ConfigVersion=157`):** 6 modern themes (`Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, **`Vice Sunset`**), Classic HUD mouse toggles, self-documenting `F7` benchmark reports (`Depth/Guard` tags), RDNA 4 `>4K` 8K `pass190_t50` support, and automatic non-destructive `rdna3_mlfg.ini` upgrades in `install_game.bat`.
-> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.7` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7) *(reuses existing `v1.5.6` local shader packs immediately — zero re-compilation wait!)*.
+> **What's New in [`v1.5.7.1`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.1):**
+> - **Hardened Zero-Touch Injection for SteamStub / Nixxes Titles & Adrenalin FSR 4 Upscaler:** Added a zero-code-patch `kernel32!GetProcAddressForCaller` IAT hook (catches SteamStub / Denuvo EAT-walked `GetProcAddress` while bypassing AMD driver & `amd_fidelityfx_dx12.dll` internal calls), clean unload/reload host rebinding, and sibling-DLL PE scanning in `install_game.ps1` so genuine AMD-signed `amd_fidelityfx_dx12.dll` is **never overwritten** — keeping AMD Adrenalin's native FSR 4 Upscaler upgrade working on *Marvel's Spider-Man* and other monolithic FSR 3.1 games.
+> - **`Vice Sunset` Default Overlay Theme (`ConfigVersion=158`):** Every fresh install (and upgrades from the previous `fluent` default) now starts with the **`Vice Sunset`** theme out of the box (custom theme picks remain preserved; all 6 themes remain live-switchable in `[Home]`).
+> - **Includes All `v1.5.7` Enhancements:** Opt-in `0.0 ms` live **Depth-Aware (`Z-Occ`)** (`+0.07–0.18 ms`) & **FG Guard** (`3×–6×`) toggles, `HUDLess=NO` crosshair/cursor/moving-weapon/RT reflection overhaul (`+2.5–3.4 dB`, faster than `v1.5.6` at `2×` and `RDNA 2 75%`), RDNA 4 `>4K` 8K `pass190_t50`, and `F7` report `Depth/Guard` tags.
+> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.7.1` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.1) *(reuses existing `v1.5.6` local shader packs immediately — zero re-compilation wait!)*.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
@@ -41,7 +41,7 @@
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
 
-1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.7-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
+1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.7.1-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
 2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
    - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer automatically locates your official AMD FSR 4.0.2 DLL (or guides you to download the official AMD FidelityFX SDK) and prepares your local shader cache once.
    - **Game setup:** Pick your game from the detected list (Steam, Epic, GOG, Xbox, or any folder). Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
@@ -54,7 +54,7 @@
 
 - **Supports RDNA 4, RDNA 3 / 3.5 & RDNA 2:** Works across RX 9000, RX 7000, ROG Ally / handheld RDNA 3/3.5 APUs, and RX 6000 GPUs on Windows 10 & Windows 11.
 - **`Auto` & Fixed `2×–6×` Multi-Frame Generation:** Let **`Auto`** dynamically pick the right multiplier to fill your monitor's refresh rate, or lock **`2×`, `3×`, `4×`, `5×`, or `6×`** manually.
-- **In-Game `[Home]` Menu (6 Modern Themes):** Switch multipliers, VRR cap (`AUTO / OFF / MANUAL`), tear-free mode, opt-in **Depth-Aware** & **FG Guard** (`3×–6×`), UI themes (`Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, `Vice Sunset`), and RDNA 2 speed profiles **live without restarting the game**.
+- **In-Game `[Home]` Menu (6 Modern Themes, `Vice Sunset` Default):** Switch multipliers, VRR cap (`AUTO / OFF / MANUAL`), tear-free mode, opt-in **Depth-Aware** & **FG Guard** (`3×–6×`), UI themes (**`Vice Sunset`**, `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`), and RDNA 2 speed profiles **live without restarting the game**.
 - **Anti-Lag 2, VRR & HDR Ready:** Works smoothly with AMD Anti-Lag 2 (even uncapped at `6×`), FreeSync / VRR displays, HDR10 / scRGB, and games with or without a HUDLess buffer.
 - **Built-In FPS Counter & Benchmark Tool:** Press **`PageUp`** for a clean 1-line FPS + FG frame-time HUD, or **`F7`** to record a full multi-mode benchmark report.
 
@@ -72,18 +72,56 @@ On RDNA 2, press `Home` → `↑` to switch between 4 profiles **live in-game wi
 
 ---
 
+## Verified Real-Game & Latency Benchmarks (`v1.5.7.1`)
+
+All figures below come from verified real-game `F7` benchmark sessions and interleaved synthetic GPU timestamp runs at **`2560×1440 @ 240 Hz`** *(full historical & PSNR tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md))*.
+
+### RDNA 3 (`RX 7800 XT`) — *Pragmata* (`HDR10 PQ`, `HUDLess=YES`, `74,949` presents, `0` crashes)
+
+| Neural Scale (`Depth=OFF`, `Guard=OFF`) | `2×` Out FPS (`MLFG`) | `3×` Out FPS (`MLFG`) | `4×` Out FPS (`MLFG`) | `5×` Out FPS (`MLFG`) | `6×` Out FPS (`MLFG`) | `6×` Jitter |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`100%` (NATIVE)** | `194.3` (`1.44 ms`) | `285.8` (`1.49 ms`) | `373.8` (`1.55 ms`) | `460.1` (`1.58 ms`) | **`531.8`** (`1.64 ms`) | **`0.08 ms`** |
+| **`75%` (BALANCED)** | `200.9` (`1.06 ms`) | `294.0` (`1.12 ms`) | `388.3` (`1.14 ms`) | `478.3` (`1.17 ms`) | **`564.3`** (`1.23 ms`) | **`0.10 ms`** |
+| **`50%` (FAST)** | `207.7` (`0.82 ms`) | `305.9` (`0.88 ms`) | `400.9` (`0.92 ms`) | `492.6` (`0.94 ms`) | **`576.1`** (`0.97 ms`) | **`0.10 ms`** |
+
+*Moving `6×` `100%` opt-in overhead: `Depth=ON` = **`+0.18 ms`** (`506.6 FPS`), `Guard=ON` = `+0.57 ms` (`490.7 FPS`).*
+
+### RDNA 3 (`RX 7800 XT`) — *Cyberpunk 2077* (`RT=ON`, `Async=ON`, `HUDLess=NO`, `Anti-Lag 2=ON`, `81,427` presents, `0` crashes)
+
+| Moving Night City `6×` (`RDNA3 50%`) | Base FPS (`1% Low`) | Out FPS (`1% Low`) | Avg Jitter | **MLFG GPU** | Overhead |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Depth=OFF, Guard=OFF`** *(Default)* | `47.4–50.4` (`40.3–45.3`) | `284.3–302.0` (`215.9`) | `0.19 ms` | **`1.95–2.31 ms`** | Baseline |
+| **`Depth=ON, Guard=OFF`** *(Recommended for weapon clarity)* | `48.1` (`41.2`) | `288.7` (`214.5`) | **`0.17 ms`** | **`2.38 ms`** | **`+0.07 ms`** |
+| **`Depth=OFF, Guard=ON`** | `47.8` (`43.8`) | `286.5` (`212.7`) | `0.19 ms` | `3.00 ms` | `+0.69 ms` |
+| **`Depth=ON, Guard=ON`** | `46.0` (`41.2`) | `275.9` (`190.6`) | `0.22 ms` | `3.21 ms` | `+0.90 ms` |
+
+*213.6 s sustained Night City `6×` (`Depth=ON`): `55.1 Base → 330.4 Out FPS` (`200.2` 1% Low, **`0.19 ms`** jitter, **`2.30 ms`** avg MLFG GPU). `100%` scale: `2× = 100.0 FPS (2.25 ms)` · `4× = 195.3 FPS (2.40 ms)` · `6× = 283.5 FPS (2.20 ms)`.*
+
+### `v1.5.6` vs `v1.5.7.1` Dynamic-Scene `HUDLess=NO` Latency (`1440p`, `Depth=OFF`, `Guard=OFF`, 3-round interleaved median)
+
+| Mode (`HUDLess=NO`) | `v1.5.6` Stable | **`v1.5.7.1`** | Delta |
+| :--- | :---: | :---: | :---: |
+| **2× RDNA 3 `100%`** | `1.905 ms` | **`1.839 ms`** | **`-0.066 ms`** *(faster)* |
+| **4× RDNA 3 `100%`** | `2.756 ms` | **`2.810 ms`** | `+0.054 ms` |
+| **6× RDNA 3 `100%`** | `3.477 ms` | **`3.543 ms`** | `+0.066 ms` |
+| **4× RDNA 2 `75%`** | `2.816 ms` | **`2.772 ms`** | **`-0.044 ms`** *(faster)* |
+| **4× RDNA 2 `50%`** | `2.576 ms` | **`2.729 ms`** | `+0.153 ms` |
+
+---
+
 ## Tested Games & Hardware
 
 Only games and GPUs backed by real test logs are listed as **Tested**:
 
 | Game | Tested GPUs | Working Modes | Verified Highlights (`1440p` @ 240 Hz) |
 | :--- | :--- | :---: | :--- |
-| **Cyberpunk 2077** | RX 7800 XT, RX 6800, RX 6700 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, RT ON, `0` crashes across `81,427` presents, `283–302 FPS @ 6×` (`1.44–2.30 ms`, `0.15–0.21 ms` jitter) on RX 7800 XT; `398 FPS @ 6×` (`FAST 50%`) on RX 6800 |
+| **Cyberpunk 2077** | RX 7800 XT, RX 6800, RX 6700 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, RT ON, `0` crashes across `81,427` presents, `283–330 FPS @ 6×` (`1.44–2.30 ms`, `0.15–0.19 ms` jitter) on RX 7800 XT; `398 FPS @ 6×` (`FAST 50%`) on RX 6800 |
 | **The Witcher 3: Wild Hunt** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `VRR=OFF`, `0` stalls across `34,629` presents, `446 FPS @ 6×` (`0.24 ms` jitter) |
 | **Pragmata** | RX 7800 XT | `Auto / 2×–6×` | HDR10 PQ, `0` crashes across `74,949` presents, **`532–576 FPS @ 6×`** (`0.82–1.64 ms`, `0.08–0.10 ms` jitter) |
-| **Ghost of Tsushima** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `HUDLess=YES`, `5×/6×` pacing verified in `v1.5.6` |
+| **Ghost of Tsushima** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `HUDLess=YES`, `5×/6×` pacing verified |
 | **Crimson Desert** | RX 7800 XT | `Auto / 2×–6×` | FSR Quality, Anti-Lag 2 ON, smooth `2×–6×` |
 | **Resident Evil Requiem** | RX 7800 XT (RDNA 3 & RDNA 2 mode) | `Auto / 2×–6×` | HDR10 PQ, `381 FPS @ 6×` (`0.10 ms` jitter) on RDNA 3; `278 FPS @ 5×` in RDNA 2 `FAST 75%` |
+| **Marvel's Spider-Man Remastered** | RX 6800 XT | `Auto / 2×–6×` | Monolithic FFX (`236 FPS @ 3×`, `221 FPS @ 4×` on RX 6800 XT); Zero-Touch SteamStub & Adrenalin FSR 4 Upscaler path hardened in `v1.5.7.1` |
 
 - **RDNA 4 (`RX 9070 XT`):** Confirmed working by community testing; formal telemetry logs welcome via [RDNA 4 Test Report](.github/ISSUE_TEMPLATE/rdna4_test_report.yml).
 - **Other RX 7000 / RX 6000 / Handheld APUs:** Supported — community reports welcome!
@@ -162,7 +200,7 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 ```text
 ├── src/                      # Wrapper DLL, MFG SwapChain engine, overlay, telemetry & zero-touch proxy
 ├── tools/                    # Source shader transpilers, HLSL generators & packers
-├── tests/                    # 720p DX12 SwapChain (2x-6x) & 15-case cross-engine stress harness
+├── tests/                    # 720p DX12 SwapChain (2x-6x) & 17-case cross-engine stress harness
 ├── third_party/ffx_sdk/      # Official MIT-licensed AMD FidelityFX SDK API headers
 ├── config/                   # Documented sample rdna3_mlfg.ini
 ├── scripts/                  # build.ps1, setup_shaders.bat/.ps1, install_game.bat/.ps1
