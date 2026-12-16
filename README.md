@@ -1,4 +1,4 @@
-# NoExcuse
+# NoExcuse-FG
 
 **FSR 4 ML Frame Generation (`Auto` & `2×–6×`) for AMD RDNA 4, RDNA 3, and RDNA 2 — No OptiScaler Required**
 
