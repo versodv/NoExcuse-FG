@@ -16,23 +16,27 @@ This report aggregates verified real-game and synthetic measurements across **AM
 *Moving `6×` `100%` Depth/Guard A/B:* `OFF/OFF = 1.92 ms` (`517.1 FPS`) · `Depth=ON = 2.10 ms` (`+0.18 ms`, `506.6 FPS`) · `Guard=ON = 2.49 ms` (`+0.57 ms`, `490.7 FPS`) · `ON/ON = 2.78 ms` (`+0.86 ms`, `478.3 FPS`).
 
 ### B. *Cyberpunk 2077* (`REDengine 4`, `RT=ON`, `Async=ON`, `HUDLess=NO`, `Anti-Lag 2=0x0C`, `81,427` presents, `0` crashes)
-| Moving `6×` (`RDNA3 50%`) | Base FPS (1% Low) | Out FPS (1% Low) | Avg Jitter | **MLFG GPU** | Overhead |
+*Both `Depth-Aware` and `FG Guard` are **opt-in** and default to **`OFF`** (`0.00 ms` overhead); `FG Guard` is an optional toggle reserved for extreme 3rd-person camera whip pans:*
+
+| Moving `6×` (`RDNA3 50%`) | Base FPS (1% Low) | Out FPS (1% Low) | Avg Jitter | **MLFG GPU** | Opt-In Cost |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Depth=OFF, Guard=OFF`** | `47.4–50.4` (`40.3–45.3`) | `284.3–302.0` (`215.9`) | `0.19 ms` | **`1.95–2.31 ms`** | Baseline |
-| **`Depth=ON, Guard=OFF`** | `48.1` (`41.2`) | `288.7` (`214.5`) | **`0.17 ms`** | **`2.38 ms`** | **`+0.07 ms`** |
-| **`Depth=OFF, Guard=ON`** | `47.8` (`43.8`) | `286.5` (`212.7`) | `0.19 ms` | `3.00 ms` | `+0.69 ms` |
-| **`Depth=ON, Guard=ON`** | `46.0` (`41.2`) | `275.9` (`190.6`) | `0.22 ms` | `3.21 ms` | `+0.90 ms` |
+| **`Depth=OFF, Guard=OFF`** *(Default)* | `47.4–50.4` (`40.3–45.3`) | `284.3–302.0` (`215.9`) | `0.19 ms` | **`1.95–2.31 ms`** | Baseline (`0.00 ms`) |
+| **`Depth=ON, Guard=OFF`** *(Weapon clarity)* | `48.1` (`41.2`) | `288.7` (`214.5`) | **`0.17 ms`** | **`2.38 ms`** | **`+0.07 ms`** |
+| **`Depth=OFF, Guard=ON`** *(Optional 3rd-person whip pan)* | `47.8` (`43.8`) | `286.5` (`212.7`) | `0.19 ms` | `3.00 ms` | `+0.69 ms` |
+| **`Depth=ON, Guard=ON`** *(Optional max protection)* | `46.0` (`41.2`) | `275.9` (`190.6`) | `0.22 ms` | `3.21 ms` | `+0.90 ms` |
 
 *213.6 s continuous Night City `6×` session (`Depth=ON`): `55.1 Base → 330.4 Out FPS` (`200.2` 1% Low, **`0.19 ms`** jitter, **`2.30 ms`** avg MLFG GPU).*
 
 ### C. `v1.5.6` vs `v1.5.7.1` Dynamic-Scene Synthetic Latency (`2560×1440`, `Depth=OFF`, `Guard=OFF`, 3-round interleaved median)
-| Mode (`HUDLess=NO`) | `v1.5.6` Stable | **`v1.5.7.1`** | Delta |
-| :--- | :---: | :---: | :---: |
-| **2× RDNA 3 `100%`** | `1.905 ms` | **`1.839 ms`** | **`-0.066 ms`** *(faster)* |
-| **4× RDNA 3 `100%`** | `2.756 ms` | **`2.810 ms`** | `+0.054 ms` |
-| **6× RDNA 3 `100%`** | `3.477 ms` | **`3.543 ms`** | `+0.066 ms` |
-| **4× RDNA 2 `75%`** | `2.816 ms` | **`2.772 ms`** | **`-0.044 ms`** *(faster)* |
-| **4× RDNA 2 `50%`** | `2.576 ms` | **`2.729 ms`** | `+0.153 ms` |
+| Mode (`HUDLess=NO`) | `v1.5.6` Stable | **`v1.5.7.1`** | Delta | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **2× RDNA 3 `100%`** | `1.905 ms` | **`1.839 ms`** | **`-0.066 ms`** | **Faster than `v1.5.6`** + crosshair/RT fixes |
+| **4× RDNA 3 `100%`** | `2.756 ms` | **`2.810 ms`** | `+0.054 ms` | `+2.5–3.4 dB` RT/weapon clarity & crosshair fix |
+| **6× RDNA 3 `100%`** | `3.477 ms` | **`3.543 ms`** | `+0.066 ms` | `+2.5–3.4 dB` RT/weapon clarity & crosshair fix |
+| **4× RDNA 2 `75%`** | `2.816 ms` | **`2.772 ms`** | **`-0.044 ms`** | **Faster than `v1.5.6`** + crosshair/RT fixes |
+| **4× RDNA 2 `50%`** | `2.576 ms` | **`2.729 ms`** | `+0.153 ms` | Adds 2-fetch coarse-flow ghost & crosshair cleanup |
+
+*Applies **only** to `HUDLess=NO` dynamic scenes; on `HUDLess=YES` games (*Pragmata*, *The Witcher 3*, *Ghost of Tsushima*, *Resident Evil Requiem*) the latency delta vs `v1.5.6` is **`0.00 ms`**.*
 
 ---
 
@@ -48,6 +52,7 @@ Measured on **AMD Radeon RX 7800 XT** (`2560×1440 @ 240 Hz`, RDNA 3 `NATIVE` FP
 | **Cyberpunk 2077** | `Async=ON` · `HUDLess=NO` · `AL2=ACTIVE` · `Borderless` | `42,696` | **`0`** *(in-game)* | `102.5 FPS` | `152.2 FPS` (`3×`) · `233.6` (`5×`) | **`267.4 FPS`** (`49.1 s` sustained) | **`0.24–0.28 ms`** |
 | **Pragmata** | `Async=OFF` · `HUDLess=YES` · `AL2=OFF` | `40,195` | **`0`** | `193.7 FPS` (`98%` GPU) | `361.5 FPS` (`0.11 ms`) | **`502.6 FPS`** (`347.1` 1%L, `94%` GPU) | **`0.11–0.19 ms`** |
 
+- **Comparison vs `v1.5.7 / v1.5.7.1` (Section 0):** Both *Pragmata* `6×` (`502.6 → 531.8–576.1 FPS`, jitter `0.11–0.19 → 0.08–0.10 ms`) and *Cyberpunk 2077* `6×` (`267.4 → 283.5–330.4 FPS`, jitter `0.24–0.28 → 0.15–0.19 ms`) improved markedly in `v1.5.7+` (minor `2×` variance reflects different Night City RT scene load).
 - **New `Auto` Mode (*Pragmata*, `v1.5.6`):** Cleanly locked `2× → 3×` with zero gap/oscillation at **`234.8 FPS`** (`0.19 ms` jitter).
 - **Live Scale Hot-Swap (*Cyberpunk 2077*, `v1.5.6`):** 5× live Neural Scale switches completed in **`0.0 ms`**; `AUTO-HUDLESS-GUARD` latched cleanly once with zero mid-gameplay re-probe flashes.
 - **VRR-Capped Sub-Frame Precision (*Cyberpunk 2077*, `RX 7800 XT` @ 240 Hz):** **`0.03 ms`** measured sub-frame jitter in `4×` (`57.9 Base → 231.6 Out FPS`).
@@ -144,7 +149,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 | **FSR 3.1.6** Uncapped (`Async=ON`, 99% GPU) | `189.2` | `94.6` | `92.0` | `3.83 ms` | `18.06 ms` | `17 / 2` |
 | **FSR 3.1.6 Paced 72 (`Async=ON`, ~85% GPU)** | **`144.0`** | **`72.0`** | **`132.4`** | **`0.06 ms`** | **`0.09 ms`** | **`0 / 0`** |
 
-- **Key Takeaway:** Under 99% GPU saturation, FSR 4.0.2 exhibited `2.25×` lower P95 jitter spikes than FSR 3.1.6 (`8.02 ms` vs. `18.06 ms`), and keeping ~10% GPU headroom (`Async=ON` + VRR/Base cap) eliminated stutters (`0 / 0`) while boosting 1% Low by `+26.7%`.
+- **Key Takeaway:** Because FSR 4.0.2 runs a full neural network rather than optical flow, the early `v1.0.0` (`~2.0 ms`) build traded slightly lower uncapped FPS (`174.3` vs. `189.2`) for much higher visual quality and **`2.25×` lower P95 jitter spikes** (`8.02 ms` vs. `18.06 ms`) under 99% GPU saturation. Keeping ~10% GPU headroom (`Async=ON` + VRR/Base cap) eliminated stutters (`0 / 0`) while boosting 1% Low by `+26.7%`, and the `v1.5.7.1` RDNA 3 core has since cut MLFG GPU cost from `~2.0 ms` down to **`1.36–1.44 ms`**.
 
 ---
 

@@ -88,24 +88,28 @@ All figures below come from verified real-game `F7` benchmark sessions and inter
 
 ### RDNA 3 (`RX 7800 XT`) — *Cyberpunk 2077* (`RT=ON`, `Async=ON`, `HUDLess=NO`, `Anti-Lag 2=ON`, `81,427` presents, `0` crashes)
 
-| Moving Night City `6×` (`RDNA3 50%`) | Base FPS (`1% Low`) | Out FPS (`1% Low`) | Avg Jitter | **MLFG GPU** | Overhead |
+*Both `Depth-Aware` and `FG Guard` are **opt-in** and default to **`OFF`** (`0.00 ms` overhead). Enable `Depth-Aware` (`+0.07 ms`) for weapon clarity; enable `FG Guard` only for extreme 3rd-person camera whip pans:*
+
+| Moving Night City `6×` (`RDNA3 50%`) | Base FPS (`1% Low`) | Out FPS (`1% Low`) | Avg Jitter | **MLFG GPU** | Opt-In Cost |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Depth=OFF, Guard=OFF`** *(Default)* | `47.4–50.4` (`40.3–45.3`) | `284.3–302.0` (`215.9`) | `0.19 ms` | **`1.95–2.31 ms`** | Baseline |
+| **`Depth=OFF, Guard=OFF`** *(Default)* | `47.4–50.4` (`40.3–45.3`) | `284.3–302.0` (`215.9`) | `0.19 ms` | **`1.95–2.31 ms`** | Baseline (`0.00 ms`) |
 | **`Depth=ON, Guard=OFF`** *(Recommended for weapon clarity)* | `48.1` (`41.2`) | `288.7` (`214.5`) | **`0.17 ms`** | **`2.38 ms`** | **`+0.07 ms`** |
-| **`Depth=OFF, Guard=ON`** | `47.8` (`43.8`) | `286.5` (`212.7`) | `0.19 ms` | `3.00 ms` | `+0.69 ms` |
-| **`Depth=ON, Guard=ON`** | `46.0` (`41.2`) | `275.9` (`190.6`) | `0.22 ms` | `3.21 ms` | `+0.90 ms` |
+| **`Depth=OFF, Guard=ON`** *(Optional 3rd-person whip pan)* | `47.8` (`43.8`) | `286.5` (`212.7`) | `0.19 ms` | `3.00 ms` | `+0.69 ms` |
+| **`Depth=ON, Guard=ON`** *(Optional max protection)* | `46.0` (`41.2`) | `275.9` (`190.6`) | `0.22 ms` | `3.21 ms` | `+0.90 ms` |
 
 *213.6 s sustained Night City `6×` (`Depth=ON`): `55.1 Base → 330.4 Out FPS` (`200.2` 1% Low, **`0.19 ms`** jitter, **`2.30 ms`** avg MLFG GPU). `100%` scale: `2× = 100.0 FPS (2.25 ms)` · `4× = 195.3 FPS (2.40 ms)` · `6× = 283.5 FPS (2.20 ms)`.*
 
 ### `v1.5.6` vs `v1.5.7.1` Dynamic-Scene `HUDLess=NO` Latency (`1440p`, `Depth=OFF`, `Guard=OFF`, 3-round interleaved median)
 
-| Mode (`HUDLess=NO`) | `v1.5.6` Stable | **`v1.5.7.1`** | Delta |
-| :--- | :---: | :---: | :---: |
-| **2× RDNA 3 `100%`** | `1.905 ms` | **`1.839 ms`** | **`-0.066 ms`** *(faster)* |
-| **4× RDNA 3 `100%`** | `2.756 ms` | **`2.810 ms`** | `+0.054 ms` |
-| **6× RDNA 3 `100%`** | `3.477 ms` | **`3.543 ms`** | `+0.066 ms` |
-| **4× RDNA 2 `75%`** | `2.816 ms` | **`2.772 ms`** | **`-0.044 ms`** *(faster)* |
-| **4× RDNA 2 `50%`** | `2.576 ms` | **`2.729 ms`** | `+0.153 ms` |
+| Mode (`HUDLess=NO`) | `v1.5.6` Stable | **`v1.5.7.1`** | Delta | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **2× RDNA 3 `100%`** | `1.905 ms` | **`1.839 ms`** | **`-0.066 ms`** | **Faster than `v1.5.6`** + crosshair/RT fixes |
+| **4× RDNA 3 `100%`** | `2.756 ms` | **`2.810 ms`** | `+0.054 ms` | `+2.5–3.4 dB` RT/weapon clarity & crosshair fix |
+| **6× RDNA 3 `100%`** | `3.477 ms` | **`3.543 ms`** | `+0.066 ms` | `+2.5–3.4 dB` RT/weapon clarity & crosshair fix |
+| **4× RDNA 2 `75%`** | `2.816 ms` | **`2.772 ms`** | **`-0.044 ms`** | **Faster than `v1.5.6`** + crosshair/RT fixes |
+| **4× RDNA 2 `50%`** | `2.576 ms` | **`2.729 ms`** | `+0.153 ms` | Adds 2-fetch coarse-flow ghost & crosshair cleanup |
+
+*Applies **only** to `HUDLess=NO` dynamic scenes (e.g. Cyberpunk 2077); on `HUDLess=YES` games (*Pragmata*, *The Witcher 3*, *Ghost of Tsushima*, *Resident Evil Requiem*) the latency delta vs `v1.5.6` is **`0.00 ms`**.*
 
 ---
 
