@@ -112,6 +112,7 @@ struct UiHitMap {
     UiRect themeNext;
     UiRect logBtn;
     UiRect hdrBadge;
+    UiRect multBadge;
 };
 
 struct UiColor {
@@ -129,6 +130,7 @@ struct ModernRenderParams {
     bool  compact = false;
     bool  fgActive = false;
     bool  canLiveScale = false;
+    bool  isRdna4 = false;
     bool  isRdna3 = false;
     bool  isRdna2 = false;
     bool  telemetryEnabled = true;
@@ -147,8 +149,10 @@ struct ModernRenderParams {
     bool  depthAware = false;   // false=v1.5.6 default, true=Z-buffer depth occlusion (cheap)
     bool  fgGuard = false;      // false=v1.5.6 default, true=bidirectional head/whip protection
     bool  srAvailable = false;  // true ONLY when NoExcuse-SR (with Turbo support) is loaded in-process
-    int   srMode = 0;           // 0=FSR4+ (> Stock FP8), 1=FSR4- (Better Performance)
+    int   srMode = 0;           // 0=FSR4+, 1=FSR4-
     int   srHover = -1;         // -1=none, 0=hovering FSR4+, 1=hovering FSR4-
+    bool  multHover = false;    // hovering top-right "Eff / Set" multiplier badge
+    bool  hdrBadgeHover = false;// hovering top-right header backend badge
     bool  isTyping = false;
     int   typingVal = 0;
     int   liveScaleOpt = 0;     // 0=100%, 1=75%, 2=50%, 3=INI
@@ -312,26 +316,28 @@ private:
 class ModernOverlayCanvas {
 public:
     static constexpr int MAX_W = 512;
-    static constexpr int MAX_H = 432;
+    static constexpr int MAX_H = 472;
 
     void ensureFonts() {
         if (m_fontsInit) return;
         m_fontsInit = true;
         // Fluent / Minimal / Compact typography: Segoe UI family
-        m_segoeTitle.init(L"Segoe UI",          L"Arial",    20, FW_BOLD);
-        m_segoeHero.init (L"Segoe UI",          L"Arial",    24, FW_BOLD);
-        m_segoeBody.init (L"Segoe UI Semibold", L"Segoe UI", 14, FW_SEMIBOLD);
-        m_segoeBold.init (L"Segoe UI",          L"Arial",    15, FW_BOLD);
-        m_segoeSmall.init(L"Segoe UI Semibold", L"Segoe UI", 12, FW_SEMIBOLD);
-        m_segoeMicro.init(L"Segoe UI",          L"Arial",    11, FW_SEMIBOLD);
+        m_segoeTitle.init (L"Segoe UI",          L"Arial",    20, FW_BOLD);
+        m_segoeHero.init  (L"Segoe UI",          L"Arial",    24, FW_BOLD);
+        m_segoeBody.init  (L"Segoe UI Semibold", L"Segoe UI", 14, FW_SEMIBOLD);
+        m_segoeBold.init  (L"Segoe UI",          L"Arial",    15, FW_BOLD);
+        m_segoeSmall.init (L"Segoe UI Semibold", L"Segoe UI", 12, FW_SEMIBOLD);
+        m_segoeFooter.init(L"Segoe UI Semibold", L"Segoe UI", 12, FW_SEMIBOLD);
+        m_segoeMicro.init (L"Segoe UI",          L"Arial",    11, FW_SEMIBOLD);
         // Tactical esports typography: Bahnschrift family
-        m_bahnTitle.init (L"Bahnschrift",       L"Segoe UI", 20, FW_BOLD);
-        m_bahnBody.init  (L"Bahnschrift",       L"Segoe UI", 14, FW_SEMIBOLD);
-        m_bahnBold.init  (L"Bahnschrift",       L"Segoe UI", 16, FW_BOLD);
-        m_bahnSmall.init (L"Bahnschrift",       L"Segoe UI", 12, FW_NORMAL);
+        m_bahnTitle.init  (L"Bahnschrift",       L"Segoe UI", 20, FW_BOLD);
+        m_bahnBody.init   (L"Bahnschrift",       L"Segoe UI", 14, FW_SEMIBOLD);
+        m_bahnBold.init   (L"Bahnschrift",       L"Segoe UI", 16, FW_BOLD);
+        m_bahnSmall.init  (L"Bahnschrift",       L"Segoe UI", 12, FW_NORMAL);
+        m_bahnFooter.init (L"Bahnschrift",       L"Segoe UI", 12, FW_SEMIBOLD);
         // Monospace tabular numbers for telemetry alignment
-        m_monoBold.init  (L"Cascadia Mono",     L"Consolas", 16, FW_BOLD);
-        m_monoMed.init   (L"Cascadia Mono",     L"Consolas", 13, FW_BOLD);
+        m_monoBold.init   (L"Cascadia Mono",     L"Consolas", 16, FW_BOLD);
+        m_monoMed.init    (L"Cascadia Mono",     L"Consolas", 13, FW_BOLD);
     }
 
     static UiColor multiplierAccent(int selectedMode) {
@@ -422,15 +428,16 @@ public:
         outW = (UINT)pw;
         outH = (UINT)ph;
 
-        const TrueTypeFont& fTitle = isTact ? m_bahnTitle : m_segoeTitle;
-        const TrueTypeFont& fBody  = isTact ? m_bahnBody  : m_segoeBody;
-        const TrueTypeFont& fBold  = isTact ? m_bahnBold  : m_segoeBold;
-        const TrueTypeFont& fSmall = isTact ? m_bahnSmall : m_segoeSmall;
-        const TrueTypeFont& fMicro = m_segoeMicro;
-        const TrueTypeFont& fNum   = isTact ? m_bahnBold  : m_monoBold;
+        const TrueTypeFont& fTitle  = isTact ? m_bahnTitle  : m_segoeTitle;
+        const TrueTypeFont& fBody   = isTact ? m_bahnBody   : m_segoeBody;
+        const TrueTypeFont& fBold   = isTact ? m_bahnBold   : m_segoeBold;
+        const TrueTypeFont& fSmall  = isTact ? m_bahnSmall  : m_segoeSmall;
+        const TrueTypeFont& fFooter = isTact ? m_bahnFooter : m_segoeFooter;
+        const TrueTypeFont& fMicro  = m_segoeMicro;
+        const TrueTypeFont& fNum    = isTact ? m_bahnBold   : m_monoBold;
 
         // Palette by layout style (all keep multiplier `acc` as live reactive accent!)
-        UiColor bgTop, bgBot, hdrTop, hdrBot, cardBg, cardRim, trackBg, pillBg, pillRim, txtMain, txtMuted, txtDim;
+        UiColor bgTop, bgBot, hdrTop, hdrBot, cardBg, cardRim, trackBg, pillBg, pillRim, txtMain, txtMuted, txtDim, txtFooter, txtFooterSub;
         float bgAlpha = 0.91f;
         float cardRad = 13.0f;
 
@@ -439,80 +446,90 @@ public:
         const UiColor viceGold = UiColor::rgb(255, 174, 72);
 
         if (isVice) {
-            bgTop    = UiColor::rgb(20, 10, 32);
-            bgBot    = UiColor::rgb(36, 13, 42);
-            hdrTop   = UiColor::rgb(56, 17, 60);
-            hdrBot   = UiColor::rgb(27, 11, 39);
-            cardBg   = UiColor::rgb(31, 15, 46);
-            cardRim  = UiColor::rgb(116, 52, 122);
-            trackBg  = UiColor::rgb(15, 7, 25);
-            pillBg   = UiColor::rgb(44, 20, 62);
-            pillRim  = UiColor::rgb(142, 62, 144);
-            txtMain  = UiColor::rgb(255, 248, 254);
-            txtMuted = UiColor::rgb(214, 176, 220);
-            txtDim   = UiColor::rgb(160, 118, 172);
-            bgAlpha  = 0.92f;
-            cardRad  = 14.0f;
+            bgTop        = UiColor::rgb(20, 10, 32);
+            bgBot        = UiColor::rgb(36, 13, 42);
+            hdrTop       = UiColor::rgb(56, 17, 60);
+            hdrBot       = UiColor::rgb(27, 11, 39);
+            cardBg       = UiColor::rgb(31, 15, 46);
+            cardRim      = UiColor::rgb(116, 52, 122);
+            trackBg      = UiColor::rgb(15, 7, 25);
+            pillBg       = UiColor::rgb(44, 20, 62);
+            pillRim      = UiColor::rgb(142, 62, 144);
+            txtMain      = UiColor::rgb(255, 248, 254);
+            txtMuted     = UiColor::rgb(218, 184, 226);
+            txtDim       = UiColor::rgb(180, 142, 194);
+            txtFooter    = UiColor::rgb(236, 214, 244);
+            txtFooterSub = UiColor::rgb(218, 190, 228);
+            bgAlpha      = 0.92f;
+            cardRad      = 14.0f;
         } else if (isTact) {
-            bgTop    = UiColor::rgb(12, 15, 20);
-            bgBot    = UiColor::rgb(17, 21, 29);
-            hdrTop   = UiColor::rgb(20, 26, 36);
-            hdrBot   = UiColor::rgb(14, 18, 25);
-            cardBg   = UiColor::rgb(18, 23, 32);
-            cardRim  = UiColor::rgb(46, 58, 76);
-            trackBg  = UiColor::rgb(10, 13, 18);
-            pillBg   = UiColor::rgb(24, 30, 42);
-            pillRim  = UiColor::rgb(52, 66, 86);
-            txtMain  = UiColor::rgb(244, 248, 255);
-            txtMuted = UiColor::rgb(154, 170, 192);
-            txtDim   = UiColor::rgb(112, 128, 150);
-            bgAlpha  = 0.93f;
-            cardRad  = 10.0f;
+            bgTop        = UiColor::rgb(12, 15, 20);
+            bgBot        = UiColor::rgb(17, 21, 29);
+            hdrTop       = UiColor::rgb(20, 26, 36);
+            hdrBot       = UiColor::rgb(14, 18, 25);
+            cardBg       = UiColor::rgb(18, 23, 32);
+            cardRim      = UiColor::rgb(46, 58, 76);
+            trackBg      = UiColor::rgb(10, 13, 18);
+            pillBg       = UiColor::rgb(24, 30, 42);
+            pillRim      = UiColor::rgb(52, 66, 86);
+            txtMain      = UiColor::rgb(244, 248, 255);
+            txtMuted     = UiColor::rgb(162, 178, 200);
+            txtDim       = UiColor::rgb(126, 142, 164);
+            txtFooter    = UiColor::rgb(206, 218, 234);
+            txtFooterSub = UiColor::rgb(184, 198, 218);
+            bgAlpha      = 0.93f;
+            cardRad      = 10.0f;
         } else if (isMin) {
-            bgTop    = UiColor::rgb(7, 8, 11);
-            bgBot    = UiColor::rgb(10, 11, 15);
-            hdrTop   = UiColor::rgb(7, 8, 11);
-            hdrBot   = UiColor::rgb(9, 10, 14);
-            cardBg   = UiColor::rgb(14, 16, 22);
-            cardRim  = UiColor::rgb(36, 40, 50);
-            trackBg  = UiColor::rgb(12, 14, 19);
-            pillBg   = UiColor::rgb(20, 23, 31);
-            pillRim  = UiColor::rgb(44, 49, 62);
-            txtMain  = UiColor::rgb(248, 249, 252);
-            txtMuted = UiColor::rgb(150, 158, 172);
-            txtDim   = UiColor::rgb(108, 116, 130);
-            bgAlpha  = 0.95f;
-            cardRad  = 12.0f;
+            bgTop        = UiColor::rgb(7, 8, 11);
+            bgBot        = UiColor::rgb(10, 11, 15);
+            hdrTop       = UiColor::rgb(7, 8, 11);
+            hdrBot       = UiColor::rgb(9, 10, 14);
+            cardBg       = UiColor::rgb(14, 16, 22);
+            cardRim      = UiColor::rgb(36, 40, 50);
+            trackBg      = UiColor::rgb(12, 14, 19);
+            pillBg       = UiColor::rgb(20, 23, 31);
+            pillRim      = UiColor::rgb(44, 49, 62);
+            txtMain      = UiColor::rgb(248, 249, 252);
+            txtMuted     = UiColor::rgb(160, 168, 182);
+            txtDim       = UiColor::rgb(124, 132, 148);
+            txtFooter    = UiColor::rgb(204, 212, 224);
+            txtFooterSub = UiColor::rgb(182, 190, 204);
+            bgAlpha      = 0.95f;
+            cardRad      = 12.0f;
         } else if (isCmp) {
-            bgTop    = UiColor::rgb(13, 16, 24);
-            bgBot    = UiColor::rgb(19, 24, 36);
-            hdrTop   = UiColor::rgb(22, 28, 42);
-            hdrBot   = UiColor::rgb(15, 20, 30);
-            cardBg   = UiColor::rgb(20, 26, 39);
-            cardRim  = UiColor::rgb(50, 62, 84);
-            trackBg  = UiColor::rgb(11, 14, 22);
-            pillBg   = UiColor::rgb(25, 32, 47);
-            pillRim  = UiColor::rgb(54, 68, 92);
-            txtMain  = UiColor::rgb(245, 248, 255);
-            txtMuted = UiColor::rgb(156, 172, 196);
-            txtDim   = UiColor::rgb(116, 132, 156);
-            bgAlpha  = 0.92f;
-            cardRad  = 14.0f;
+            bgTop        = UiColor::rgb(13, 16, 24);
+            bgBot        = UiColor::rgb(19, 24, 36);
+            hdrTop       = UiColor::rgb(22, 28, 42);
+            hdrBot       = UiColor::rgb(15, 20, 30);
+            cardBg       = UiColor::rgb(20, 26, 39);
+            cardRim      = UiColor::rgb(50, 62, 84);
+            trackBg      = UiColor::rgb(11, 14, 22);
+            pillBg       = UiColor::rgb(25, 32, 47);
+            pillRim      = UiColor::rgb(54, 68, 92);
+            txtMain      = UiColor::rgb(245, 248, 255);
+            txtMuted     = UiColor::rgb(166, 182, 206);
+            txtDim       = UiColor::rgb(130, 146, 170);
+            txtFooter    = UiColor::rgb(208, 220, 238);
+            txtFooterSub = UiColor::rgb(186, 200, 220);
+            bgAlpha      = 0.92f;
+            cardRad      = 14.0f;
         } else {
-            bgTop    = UiColor::rgb(14, 18, 26);
-            bgBot    = UiColor::rgb(20, 26, 38);
-            hdrTop   = UiColor::rgb(24, 32, 46);
-            hdrBot   = UiColor::rgb(16, 22, 33);
-            cardBg   = UiColor::rgb(22, 29, 43);
-            cardRim  = UiColor::rgb(52, 66, 88);
-            trackBg  = UiColor::rgb(11, 15, 22);
-            pillBg   = UiColor::rgb(26, 34, 50);
-            pillRim  = UiColor::rgb(56, 72, 96);
-            txtMain  = UiColor::rgb(244, 248, 255);
-            txtMuted = UiColor::rgb(158, 174, 198);
-            txtDim   = UiColor::rgb(116, 132, 156);
-            bgAlpha  = 0.91f;
-            cardRad  = 14.0f;
+            bgTop        = UiColor::rgb(14, 18, 26);
+            bgBot        = UiColor::rgb(20, 26, 38);
+            hdrTop       = UiColor::rgb(24, 32, 46);
+            hdrBot       = UiColor::rgb(16, 22, 33);
+            cardBg       = UiColor::rgb(22, 29, 43);
+            cardRim      = UiColor::rgb(52, 66, 88);
+            trackBg      = UiColor::rgb(11, 15, 22);
+            pillBg       = UiColor::rgb(26, 34, 50);
+            pillRim      = UiColor::rgb(56, 72, 96);
+            txtMain      = UiColor::rgb(244, 248, 255);
+            txtMuted     = UiColor::rgb(168, 184, 208);
+            txtDim       = UiColor::rgb(130, 146, 170);
+            txtFooter    = UiColor::rgb(210, 222, 240);
+            txtFooterSub = UiColor::rgb(188, 202, 222);
+            bgAlpha      = 0.91f;
+            cardRad      = 14.0f;
         }
 
         const float pad = 4.0f;
@@ -672,6 +689,7 @@ public:
 
                 static const char* kMfgLabels[6] = {"Auto", "2\x02", "3\x02", "4\x02", "5\x02", "6\x02"};
                 static const int   kMfgVals[6]   = {0, 2, 3, 4, 5, 6};
+                const bool mfgAutoActive = (p.selectedMode == 0);
                 const int innerPad = 2;
                 const float segW = (float)(trackW - innerPad * 2) / 6.0f;
                 for (int i = 0; i < 6; i++) {
@@ -679,6 +697,7 @@ public:
                     int sx1 = ctrlX + innerPad + (int)lroundf((i + 1) * segW) - 1;
                     hitMap.mfgPill[i] = {sx0, py0, sx1, py1};
                     const bool active = (p.selectedMode == kMfgVals[i]);
+                    const bool dimmedManual = (mfgAutoActive && i > 0);
                     if (active) {
                         UiColor fCol = multiplierFill(kMfgVals[i]);
                         UiColor aCol = multiplierAccent(kMfgVals[i]);
@@ -686,7 +705,9 @@ public:
                         strokeRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, 1.0f, UiColor::lerp(aCol, UiColor::rgb(255,255,255), 0.45f), aCol, 0.85f);
                     }
                     int tw = fBody.measureWidth(kMfgLabels[i]);
-                    drawText(fBody, (sx0 + sx1 - tw) / 2, py0 + 3, kMfgLabels[i], active ? UiColor::rgb(255, 255, 255) : txtMuted, 1.0f);
+                    UiColor lblCol = active ? UiColor::rgb(255, 255, 255) : (dimmedManual ? txtDim : txtMuted);
+                    float lblAlpha = active ? 1.0f : (dimmedManual ? 0.44f : 1.0f);
+                    drawText(fBody, (sx0 + sx1 - tw) / 2, py0 + 3, kMfgLabels[i], lblCol, lblAlpha);
                 }
                 curY += rowH + rowGap;
             }
@@ -716,14 +737,20 @@ public:
                 curY += rowH + rowGap;
             }
 
-            // 6. Row 2: DFG Target
+            // 6. Row 2: Auto (DFG) Target — clearly shows active vs dimmed state based on whether MFG=Auto!
             {
                 const int ry = curY;
+                const bool mfgAutoActive = (p.selectedMode == 0);
                 drawRowFocus(2, ry);
                 hitMap.dfgRow = {ctrlX, ry, ctrlRight, ry + rowH};
-                drawText(fSmall, lblX, ry + 7, "Auto", (p.selectedRow == 2) ? txtMain : txtMuted, 1.0f);
+                drawText(fSmall, lblX, ry + 7, "Auto", (p.selectedRow == 2) ? txtMain : (mfgAutoActive ? txtMuted : txtDim), mfgAutoActive || (p.selectedRow == 2) ? 1.0f : 0.72f);
 
-                drawToggleSwitch(ctrlX + 2, ry + 7, p.dfgAuto, isVice ? viceGold : acc, trackBg, pillRim);
+                UiColor autoAcc = isVice ? viceGold : acc;
+                if (mfgAutoActive) {
+                    drawToggleSwitch(ctrlX + 2, ry + 7, p.dfgAuto, autoAcc, trackBg, pillRim);
+                } else {
+                    drawToggleSwitch(ctrlX + 2, ry + 7, p.dfgAuto, UiColor::lerp(trackBg, txtDim, 0.35f), trackBg, cardRim);
+                }
 
                 char dTxt[64];
                 if (p.dfgAuto) {
@@ -738,7 +765,27 @@ public:
                 } else {
                     snprintf(dTxt, sizeof(dTxt), "Target  \x04 %d FPS \x05", p.dfgTargetFps);
                 }
-                drawText(fBody, ctrlX + 42, ry + 6, dTxt, txtMain, 1.0f);
+                UiColor dCol = mfgAutoActive ? txtMain : txtDim;
+                float dAlpha = mfgAutoActive ? 1.0f : ((p.selectedRow == 2) ? 0.72f : 0.48f);
+                drawText(fBody, ctrlX + 42, ry + 6, dTxt, dCol, dAlpha);
+
+                // Compact state pill on right side of Auto row: bright "AUTO" when MFG=Auto, muted "Manual" when fixed 2x-6x
+                const char* stLbl = mfgAutoActive ? "Auto" : "Off";
+                const int stW = fMicro.measureWidth(stLbl) + 14;
+                const int stX1 = ctrlRight - 2;
+                const int stX0 = stX1 - stW;
+                const int stY0 = ry + 6;
+                const int stY1 = ry + rowH - 6;
+                if (mfgAutoActive) {
+                    UiColor stFill = UiColor::lerp(pillBg, autoAcc, 0.32f);
+                    fillRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 5.0f, stFill, stFill.mul(0.84f), 0.96f);
+                    strokeRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 5.0f, 1.0f, autoAcc, autoAcc.mul(0.72f), 0.90f);
+                    drawText(fMicro, stX0 + 7, stY0 + 2, stLbl, txtMain, 1.0f);
+                } else {
+                    fillRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 5.0f, trackBg, trackBg, 0.65f);
+                    strokeRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 5.0f, 1.0f, cardRim, cardRim, 0.45f);
+                    drawText(fMicro, stX0 + 7, stY0 + 2, stLbl, txtDim, 0.65f);
+                }
                 curY += rowH + rowGap;
             }
 
@@ -835,10 +882,6 @@ public:
                     int tw = fBody.measureWidth(kSrLbl[i]);
                     drawText(fBody, (sx0 + sx1 - tw) / 2, py0 + 3, kSrLbl[i], (active || hovered) ? UiColor::rgb(255, 255, 255) : txtMuted, 1.0f);
                 }
-                const char* srTag = (p.srMode == 1) ? "Better Perf" : "> Stock FP8";
-                UiColor srTagCol = (p.srMode == 1) ? (isVice ? viceCyan : UiColor::rgb(42, 226, 255))
-                                                   : (isVice ? vicePink : UiColor::rgb(196, 152, 255));
-                drawText(fBody, ctrlX + segTrackW + 14, ry + 6, srTag, srTagCol, 1.0f);
                 curY += rowH + rowGap;
             }
 
@@ -918,7 +961,7 @@ public:
             curY += 6;
 
             char hint1[112];
-            UiColor hint1Col = txtDim;
+            UiColor hint1Col = txtFooter;
             if (p.showLogToast) {
                 if (p.logFeedResult == 2) {
                     snprintf(hint1, sizeof(hint1), "\x03 Log Saved: %.34s", (p.logFeedFolder && p.logFeedFolder[0]) ? p.logFeedFolder : "Game Dir");
@@ -944,10 +987,23 @@ public:
             } else if (p.collectLogState == 1) {
                 snprintf(hint1, sizeof(hint1), "\x03 Collecting diagnostic log bundle...");
                 hint1Col = acc;
+            } else if (p.multHover) {
+                snprintf(hint1, sizeof(hint1), "EFF / SET: Effective live output multiplier vs set target");
+                hint1Col = isVice ? viceCyan : acc;
+            } else if (p.hdrBadgeHover) {
+                if (p.isRdna4)
+                    snprintf(hint1, sizeof(hint1), "GPU Backend: RDNA 4 native OCP FP8 WMMA (zero shader packs)");
+                else if (p.isRdna3)
+                    snprintf(hint1, sizeof(hint1), "GPU Backend: RDNA 3 FP16 HW WMMA (Mode row sets neural scale)");
+                else if (p.isRdna2)
+                    snprintf(hint1, sizeof(hint1), "GPU Backend: RDNA 2 DP4A/FP16 path (Mode row sets neural scale)");
+                else
+                    snprintf(hint1, sizeof(hint1), "GPU Backend: Active hardware MLFG compute path");
+                hint1Col = isVice ? viceCyan : acc;
             } else if (p.canLiveScale && p.selectedRow == 3) {
                 snprintf(hint1, sizeof(hint1), "%s Mode: 100%% %s  \x03  75%% %s  \x03  50%% Fast",
                     p.isRdna3 ? "RDNA3" : "RDNA2", p.isRdna3 ? "Native" : "Balanced", p.isRdna3 ? "Balanced" : "Fast");
-                hint1Col = acc;
+                hint1Col = isVice ? viceCyan : acc;
             } else if (p.srAvailable && (p.srHover == 0 || p.srHover == 1 || p.selectedRow == srRowIdx)) {
                 const int showSr = (p.srHover == 0 || p.srHover == 1) ? p.srHover : p.srMode;
                 if (showSr == 1) {
@@ -961,13 +1017,13 @@ public:
                 snprintf(hint1, sizeof(hint1), "Theme (1-6 / \x04\x05): Classic \x03 Fluent \x03 Tactical \x03 Minimal \x03 Compact \x03 Vice");
                 hint1Col = isVice ? viceCyan : acc;
             } else {
-                snprintf(hint1, sizeof(hint1), "Arrows: Nav  \x03  Enter: Toggle  \x03  %s: FPS HUD  \x03  %s: Hide", p.fpsKeyLabel, p.menuKeyLabel);
+                snprintf(hint1, sizeof(hint1), "Arrows: Nav \x03 Enter: Toggle \x03 %s: FPS HUD \x03 %s: Hide", p.fpsKeyLabel, p.menuKeyLabel);
             }
-            drawText(fMicro, (int)x0 + 14, curY, hint1, hint1Col, 1.0f);
+            drawText(fFooter, (int)x0 + 14, curY, hint1, hint1Col, 1.0f);
 
             char hint2[112];
-            snprintf(hint2, sizeof(hint2), "F6: Collect Log  \x03  F7: Bench  \x03  F9-11: 2-4\x02  \x03  Sh+F10/11: 5-6\x02  \x03  F12: Auto");
-            drawText(fMicro, (int)x0 + 14, curY + 15, hint2, txtDim, 0.94f);
+            snprintf(hint2, sizeof(hint2), "F6: Log \x03 F7: Bench \x03 F9-11: 2-4\x02 \x03 Sh+F10/11: 5-6\x02 \x03 F12: Auto");
+            drawText(fFooter, (int)x0 + 14, curY + 16, hint2, txtFooterSub, 1.0f);
 
             // Snapshot static backdrop BEFORE drawing dynamic live telemetry numbers!
             m_staticPremul = m_premul;
@@ -1019,6 +1075,7 @@ public:
             }
             drawText(m_segoeHero, hx0 + textOffX, hy0 + heroYOff, heroStr, txtMain, 1.0f);
 
+            hitMap.multBadge = {};
             if (p.fgActive) {
                 char multBadge[24];
                 if (realMult > 0.05f) snprintf(multBadge, sizeof(multBadge), "%.2f\x02 / %d\x02", realMult, p.activeMult);
@@ -1027,10 +1084,23 @@ public:
                 // Multiplier pill ALWAYS reflects dynamic multiplier color (Auto/2x/3x/4x/5x/6x), leaving Vice artwork free!
                 UiColor bTop = multDegraded ? UiColor::rgb(220, 54, 54) : accF.mul(1.18f);
                 UiColor bBot = multDegraded ? UiColor::rgb(164, 34, 34) : accF.mul(0.84f);
-                const int badgeR = isVice ? (hx1 - 44) : (hx1 - 12); // leave clean space on right for Vice palm silhouette!
-                fillRoundedRect((float)(badgeR - mw), (float)(hy0 + heroYOff + 4), (float)badgeR, (float)(hy0 + heroYOff + 26), 6.5f, bTop, bBot, 0.98f);
-                strokeRoundedRect((float)(badgeR - mw), (float)(hy0 + heroYOff + 4), (float)badgeR, (float)(hy0 + heroYOff + 26), 6.5f, 1.0f, UiColor::lerp(acc, UiColor::rgb(255,255,255), 0.40f), acc, 0.85f);
-                drawText(fBold, badgeR - mw + 9, hy0 + heroYOff + 6, multBadge, UiColor::rgb(255, 255, 255), 1.0f);
+                const int badgeR  = isVice ? (hx1 - 44) : (hx1 - 12); // leave clean space on right for Vice palm silhouette!
+                const int badgeY0 = isVice ? (hy0 + 6) : (hy0 + 4);
+                const int badgeY1 = badgeY0 + 22;
+                fillRoundedRect((float)(badgeR - mw), (float)badgeY0, (float)badgeR, (float)badgeY1, 6.5f, bTop, bBot, 0.98f);
+                strokeRoundedRect((float)(badgeR - mw), (float)badgeY0, (float)badgeR, (float)badgeY1, 6.5f, 1.0f, UiColor::lerp(acc, UiColor::rgb(255,255,255), 0.40f), acc, 0.85f);
+                drawText(fBold, badgeR - mw + 9, badgeY0 + 2, multBadge, UiColor::rgb(255, 255, 255), 1.0f);
+                if (realMult > 0.05f) {
+                    const char* effCap = "EFF / SET";
+                    int cw = fMicro.measureWidth(effCap);
+                    int capX = badgeR - mw + (mw - cw) / 2;
+                    int capY = badgeY1 + 1;
+                    if (isVice) drawText(fMicro, capX + 1, capY + 1, effCap, UiColor::rgb(18, 4, 28), 0.82f);
+                    drawText(fMicro, capX, capY, effCap, txtFooter, 0.95f);
+                    hitMap.multBadge = {badgeR - mw, badgeY0, badgeR, capY + 12};
+                } else {
+                    hitMap.multBadge = {badgeR - mw, badgeY0, badgeR, badgeY1};
+                }
             }
 
             char subStats[112];
@@ -1079,9 +1149,10 @@ public:
                 snprintf(s3, sizeof(s3), "%s", p.benchRec ? "REC LIVE" : hudTxt);
             }
             drawCol(0, "BASE FPS", v0, s0, txtMain, txtMuted);
-            drawCol(1, "OUTPUT",   v1, s1, multCol, multDegraded ? multCol : txtMuted);
+            drawCol(1, p.fgActive && realMult > 0.05f ? "OUTPUT (EFF/SET)" : "OUTPUT", v1, s1, multCol, multDegraded ? multCol : txtMuted);
             drawCol(2, "JITTER",   v2, s2, txtMain, txtMuted);
             drawCol(3, "MLFG GPU", v3, s3, txtMain, p.fgActive ? hudCol : txtMuted);
+            hitMap.multBadge = p.fgActive ? UiRect{bx0 + colW, m_teleY0, bx0 + colW * 2, m_teleY0 + 50} : UiRect{};
         } else {
             const int gx0 = (int)x0 + 12, gx1 = (int)x1 - 12;
             const int gap = 8;
@@ -1101,7 +1172,7 @@ public:
                 int w2 = fSmall.measureWidth(b2);
                 drawText(fSmall, c00.x1 - 10 - w2, c00.y0 + 18, b2, txtMuted, 1.0f);
 
-                drawText(fMicro, c10.x0 + 10, c10.y0 + 4, "OUTPUT", txtDim, 1.0f);
+                drawText(fMicro, c10.x0 + 10, c10.y0 + 4, (realMult > 0.05f) ? "OUTPUT (EFF/SET)" : "OUTPUT", txtDim, 1.0f);
                 snprintf(b1, sizeof(b1), "%.1f FPS", p.outFps);
                 drawText(fNum,   c10.x0 + 10, c10.y0 + 16, b1, multCol, 1.0f);
                 if (realMult > 0.05f) snprintf(b2, sizeof(b2), "%.2f\x02/%d\x02", realMult, p.activeMult);
@@ -1110,6 +1181,7 @@ public:
                 UiColor bFill = multDegraded ? UiColor::rgb(196, 48, 48) : accF;
                 fillRoundedRect((float)(c10.x1 - 8 - mw), (float)(c10.y0 + 4), (float)(c10.x1 - 8), (float)(c10.y0 + 18), 4.0f, bFill.mul(1.1f), bFill.mul(0.85f), 0.96f);
                 drawText(fMicro, c10.x1 - 8 - mw + 6, c10.y0 + 5, b2, UiColor::rgb(255,255,255), 1.0f);
+                hitMap.multBadge = {c10.x1 - 8 - mw, c10.y0 + 2, c10.x1 - 6, c10.y0 + 20};
                 snprintf(b2, sizeof(b2), "%.1f ms", p.outMs);
                 w2 = fMicro.measureWidth(b2);
                 drawText(fMicro, c10.x1 - 10 - w2, c10.y0 + 21, b2, txtMuted, 0.95f);
@@ -1134,6 +1206,7 @@ public:
                 w2 = fMicro.measureWidth(hudTxt);
                 drawText(fMicro, c11.x1 - 10 - w2, c11.y0 + 20, hudTxt, hudCol, 1.0f);
             } else {
+                hitMap.multBadge = {};
                 drawText(fMicro, c00.x0 + 10, c00.y0 + 4, "STATUS", txtDim, 1.0f);
                 snprintf(b1, sizeof(b1), "FG OFF  \x03  %.0f FPS", p.baseFps);
                 drawText(fBody,  c00.x0 + 10, c00.y0 + 17, b1, txtMain, 1.0f);
@@ -1197,8 +1270,8 @@ private:
     bool m_fontsInit = false;
     bool m_lutInit   = false;
     uint16_t m_unpremulScale[256] = {}; // fixed-point (255<<8)/a for zero-division straight-alpha unpack
-    TrueTypeFont m_segoeTitle, m_segoeHero, m_segoeBody, m_segoeBold, m_segoeSmall, m_segoeMicro;
-    TrueTypeFont m_bahnTitle, m_bahnBody, m_bahnBold, m_bahnSmall;
+    TrueTypeFont m_segoeTitle, m_segoeHero, m_segoeBody, m_segoeBold, m_segoeSmall, m_segoeFooter, m_segoeMicro;
+    TrueTypeFont m_bahnTitle, m_bahnBody, m_bahnBold, m_bahnSmall, m_bahnFooter;
     TrueTypeFont m_monoBold, m_monoMed;
 
     int m_w = 0, m_h = 0;

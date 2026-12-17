@@ -390,7 +390,9 @@ private:
 };
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 464;
+static constexpr UINT OVERLAY_MAX_H = 472;
+static_assert(ModernOverlayCanvas::MAX_W == (int)OVERLAY_MAX_W && ModernOverlayCanvas::MAX_H == (int)OVERLAY_MAX_H,
+              "ModernOverlayCanvas MAX_W/MAX_H must match OVERLAY_MAX_W/OVERLAY_MAX_H");
 static constexpr UINT OVERLAY_POS_X = 24;
 static constexpr UINT OVERLAY_POS_Y = 24;
 
@@ -784,15 +786,21 @@ public:
             const int themeRowIdx   = srAvail ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
             const int numRowsNav    = themeRowIdx + 1;
 
-            // Live mouse hover tracking for FSR4+ / FSR4- description hint
+            // Live mouse hover tracking for SR pills, multiplier EFF/SET badge, and header backend badge
             m_srHover = -1;
-            if (srAvail && gameHwnd && m_hasModernHitMap) {
+            m_multHover = false;
+            m_hdrBadgeHover = false;
+            if (gameHwnd && m_hasModernHitMap) {
                 POINT hpt{};
                 if (GetCursorPos(&hpt) && ScreenToClient(gameHwnd, &hpt)) {
                     int hlx = hpt.x - (int)OVERLAY_POS_X;
                     int hly = hpt.y - (int)OVERLAY_POS_Y;
-                    if (m_hitMap.srModePill[0].hit(hlx, hly)) m_srHover = 0;
-                    else if (m_hitMap.srModePill[1].hit(hlx, hly)) m_srHover = 1;
+                    if (srAvail) {
+                        if (m_hitMap.srModePill[0].hit(hlx, hly)) m_srHover = 0;
+                        else if (m_hitMap.srModePill[1].hit(hlx, hly)) m_srHover = 1;
+                    }
+                    m_multHover     = m_hitMap.multBadge.hit(hlx, hly);
+                    m_hdrBadgeHover = m_hitMap.hdrBadge.hit(hlx, hly);
                 }
             }
             if (m_selectedRow >= numRowsNav) m_selectedRow = 0;
@@ -1270,16 +1278,23 @@ public:
                 : ((liveScaleOpt == 0u) ? "Native"
                  : ((liveScaleOpt == 1u) ? "Balanced 75%" : "Fast 50%"));
             char modernBadge[40] = {};
-            if (isRdna2)      snprintf(modernBadge, sizeof(modernBadge), "RDNA2 \x03 %s", modernModeTag);
-            else if (isRdna3) snprintf(modernBadge, sizeof(modernBadge), "RDNA3 \x03 %s", modernModeTag);
-            else if (backendArchGen == 4) snprintf(modernBadge, sizeof(modernBadge), "RDNA4 \x03 FP8");
-            else              snprintf(modernBadge, sizeof(modernBadge), "Native");
+            if (isRdna2) {
+                const char* r2Path = (dispInt8 == 0) ? "FP16" : ((dispInt8 == 1) ? "INT8 Dyn" : ((dispInt8 == 2) ? "INT8 Hyb" : "DP4A"));
+                snprintf(modernBadge, sizeof(modernBadge), "RDNA2 \x03 %s", r2Path);
+            } else if (isRdna3) {
+                snprintf(modernBadge, sizeof(modernBadge), "RDNA3 \x03 HW WMMA");
+            } else if (backendArchGen == 4) {
+                snprintf(modernBadge, sizeof(modernBadge), "RDNA4 \x03 FP8 WMMA");
+            } else {
+                snprintf(modernBadge, sizeof(modernBadge), "HW Backend");
+            }
 
             ModernRenderParams mp{};
             mp.themeId = themeIdx;
             mp.compact = compact;
             mp.fgActive = fgActive;
             mp.canLiveScale = canLiveScale;
+            mp.isRdna4 = (backendArchGen == 4);
             mp.isRdna3 = isRdna3;
             mp.isRdna2 = isRdna2;
             mp.telemetryEnabled = telemetryEnabled;
@@ -1300,6 +1315,8 @@ public:
             mp.srAvailable = srAvail;
             mp.srMode = srCurMode;
             mp.srHover = m_menuOpen ? m_srHover : -1;
+            mp.multHover = m_menuOpen && m_multHover;
+            mp.hdrBadgeHover = m_menuOpen && m_hdrBadgeHover;
             mp.isTyping = m_isTyping;
             mp.typingVal = m_typingVal;
             mp.liveScaleOpt = (int)liveScaleOpt;
@@ -1408,11 +1425,18 @@ public:
             }
             writeRow(cb, 0, line);
         } else {
-            // Row 0: Left title + right-aligned architecture/status badge
+            // Row 0: Left title + right-aligned architecture/backend badge (disambiguated from Mode row scale)
             char hdrBtn[32];
-            if (isRdna2)      snprintf(hdrBtn, sizeof(hdrBtn), "RDNA2 %s", profShort);
-            else if (isRdna3) snprintf(hdrBtn, sizeof(hdrBtn), "RDNA3 %s", profShort);
-            else              snprintf(hdrBtn, sizeof(hdrBtn), "%s", profShort);
+            if (isRdna2) {
+                const char* r2Path = (dispInt8 == 0) ? "FP16" : ((dispInt8 == 1) ? "INT8 DYN" : ((dispInt8 == 2) ? "INT8 HYB" : "DP4A"));
+                snprintf(hdrBtn, sizeof(hdrBtn), "RDNA2 %s", r2Path);
+            } else if (isRdna3) {
+                snprintf(hdrBtn, sizeof(hdrBtn), "RDNA3 HW-WMMA");
+            } else if (backendArchGen == 4) {
+                snprintf(hdrBtn, sizeof(hdrBtn), "RDNA4 FP8-WMMA");
+            } else {
+                snprintf(hdrBtn, sizeof(hdrBtn), "HW BACKEND");
+            }
             char hdrLine[81];
             memset(hdrLine, ' ', 80);
             hdrLine[80] = '\0';
@@ -1580,10 +1604,12 @@ public:
 
         // 0. If Modern TrueType canvas changed on CPU, upload ONLY the dirty band(s) into m_uiTex
         if (uploadUiTex && m_uiTex && m_uiUpload && m_uiMapped && m_modernCanvas.rgbaData()) {
-            const UINT dy0 = std::min<UINT>(uploadDirtyY0, ph);
-            const UINT dy1 = std::min<UINT>(uploadDirtyY1, ph);
-            const UINT hy0 = std::min<UINT>(uploadHdrY0, ph);
-            const UINT hy1 = std::min<UINT>(uploadHdrY1, ph);
+            const UINT maxSrcH = (UINT)m_modernCanvas.height();
+            const UINT safePh  = std::min<UINT>(ph, maxSrcH);
+            const UINT dy0 = std::min<UINT>(uploadDirtyY0, safePh);
+            const UINT dy1 = std::min<UINT>(uploadDirtyY1, safePh);
+            const UINT hy0 = std::min<UINT>(uploadHdrY0, safePh);
+            const UINT hy1 = std::min<UINT>(uploadHdrY1, safePh);
             if (dy1 > dy0 || hy1 > hy0) {
                 const UINT slot = (m_uiRingIdx++) % UI_RING_SLOTS;
                 const UINT64 slotOff = (UINT64)slot * m_uiSlotStride;
@@ -1710,6 +1736,8 @@ private:
     uint64_t        m_srLastProbeTick = 0;
     bool            m_srCachedAvail = false;
     int             m_srHover = -1;
+    bool            m_multHover = false;
+    bool            m_hdrBadgeHover = false;
     PFN_SrInt       m_pSrGetMode = nullptr;
     PFN_SrSet       m_pSrSetMode = nullptr;
 
@@ -1751,7 +1779,8 @@ private:
             ((uint64_t)(p.showBenchToast ? 2048 : 0)) | ((uint64_t)(p.showPackMissingToast ? 4096 : 0)) |
             ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)) |
             ((uint64_t)(p.srAvailable ? 32768 : 0)) | ((uint64_t)(p.srMode ? 65536 : 0)) |
-            ((uint64_t)((p.srHover + 2) & 3) << 17));
+            ((uint64_t)((p.srHover + 2) & 3) << 17) | ((uint64_t)(p.multHover ? 1 : 0) << 19) |
+            ((uint64_t)(p.hdrBadgeHover ? 1 : 0) << 20) | ((uint64_t)(p.isRdna4 ? 1 : 0) << 21));
         mix((uint64_t)p.benchFeedState);
         mix((uint64_t)p.selectedMode);
         mix((uint64_t)p.activeMult);

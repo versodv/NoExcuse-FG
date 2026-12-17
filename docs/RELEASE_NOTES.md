@@ -1,21 +1,20 @@
-# NoExcuse-FG __TAG__ — Unified NoExcuse-SR Menu Integration + FSR 4.0.2 MLFG (Auto / 2×–6×)
+# NoExcuse-FG __TAG__ — `[Home]` Overlay UI Polish, Bottom-Clip Fix & Unified NoExcuse-SR Menu
 
 > [!NOTE]
-> **Patch Release (__TAG__ vs v1.5.7.1):** Adds automatic single-menu integration with [NoExcuse-SR v2.1.0+](https://github.com/versodv/noexcuse-sr/releases/latest) (`SR Mode: [FSR4+] [FSR4-]` live toggle inside `[Home]` when both are installed, with zero UI changes when NoExcuse-FG is installed alone). Core MLFG shaders and pacing are unchanged — existing `v1.5.6–v1.5.7.1` local shader packs are reused immediately with zero recompilation wait.
+> **Patch Release (__TAG__ vs v1.5.7.2):** UI/label-only polish for the `[Home]` overlay (`src/mfg_overlay.h`, `src/mfg_overlay_ui.h`) plus a fix for the bottom clipping strip and fast dirty-rect cache when `SR Mode` is shown. Zero changes to the FG engine, shaders, pacer, shader caches, or `ConfigVersion` — existing `v1.5.6–v1.5.7.2` local shader packs are reused immediately with zero recompilation wait and 0.00 ms GPU delta.
 
-## What's New in __TAG__ (vs v1.5.7.1)
+## What's New in __TAG__ (vs v1.5.7.2)
 
-### 1. Unified Menu with NoExcuse-SR v2.1.0+ (`src/mfg_overlay.h`, `src/mfg_overlay_ui.h`, `src/wrapper.cpp`, `src/exports.def`)
-- **Zero Duplicate Menus (`NoExcuseFG_HasMenu`):** Exports `NoExcuseFG_HasMenu()` so NoExcuse-SR v2.1.0+ automatically hides its standalone overlay when running alongside NoExcuse-FG.
-- **Conditional `SR Mode: [FSR4+] [FSR4-]` Control:** Queries `amd_fidelityfx_upscaler_dx12.dll` (`NoExcuseSR_HasTurbo`, `NoExcuseSR_GetMode`, `NoExcuseSR_SetMode`) at runtime:
-  - When NoExcuse-SR v2.1.0+ is loaded: displays a single `SR Mode: [FSR4+] [FSR4-]` row inside `[Home]` (keyboard + mouse + hover descriptions: `FSR4+`: better than Stock FSR 4 + lower GPU time at 1080p–4K; `FSR4-`: −32% to −41% GPU time, flat frametime).
-  - When NoExcuse-SR is not installed: renders zero upscaler controls and adds 0 px to the menu.
-- **Version Clarifications:**
-  - `NoExcuse-FG` `v1.5.7.2` DLL `FileVersion` (`4.0.2.4567`) identifies the **FSR 4.0.2 Frame Generation** wrapper (`amd_fidelityfx_framegeneration_dx12.dll`).
-  - `NoExcuse-SR` `v2.1.0` targets AMD's separate **FSR 4.1.2.4555 Super Resolution** DLL (`amd_fidelityfx_upscaler_dx12.dll`).
+### 1. `[Home]` Overlay UI Polish (`src/mfg_overlay.h`, `src/mfg_overlay_ui.h`)
+- **Fixed Bottom Thin-Strip Clipping & Restored Dirty-Rect Cache:** Raised `ModernOverlayCanvas::MAX_H` (`432 → 472`) to match `OVERLAY_MAX_H` (`472`, enforced via `static_assert`) and clamped dirty-rect uploads to canvas height — eliminating the clipped bottom strip on `Vice Sunset` (442 px) and `Fluent / Tactical` (460 px) when `NoExcuse-SR` is installed and restoring the fast stats-only dirty-rect path (`diffBytes = 0` across all 5 modern themes).
+- **Clear `EFF / SET` Multiplier Label & Hover Description:** Added a centered `EFF / SET` micro-caption beneath the `4.00× / 4×` pill on `Vice Sunset` and `Compact Pro`, `OUTPUT (EFF/SET)` labels on `Fluent / Tactical / Minimal`, and a live hover tooltip (`EFF / SET: Effective live output multiplier vs set target`).
+- **Obvious `Auto` vs Manual State Coupling:** When `MFG = Auto` is enabled, manual `2×–6×` buttons dim and the `Auto` target row highlights with an accented `Auto` badge. When a fixed multiplier (`2×–6×`) is selected, the `Auto` target row dims with a muted `Off` badge. Keyboard and mouse navigation remain unchanged.
+- **Disambiguated Header Backend Badge:** Renamed the top-right hardware backend badge to `RDNA3 • HW WMMA`, `RDNA4 • FP8 WMMA`, or `RDNA2 • DP4A / INT8 Hyb / INT8 Dyn / FP16` (and Classic equivalents) with a hover tooltip, so it is distinct from the `Mode` row's `Native` (100% scale) option.
+- **Cleaner `SR Mode` Row:** Removed the redundant right-side `> Stock FP8` / `Better Perf` text while preserving hover/focus descriptions (`FSR4+` / `FSR4-`) and keeping the row strictly conditional (`0 px` added when `NoExcuse-SR` is not installed).
+- **Higher-Contrast, +1 px Footer Typography:** Added theme-scoped `txtFooter` / `txtFooterSub` palette tones and bumped footer text to 12 px (`m_segoeFooter` / `m_bahnFooter`) for crisp readability across all themes (`Vice Sunset`, `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`) in SDR, HDR10 PQ, and scRGB.
 
-### 2. Combined NoExcuse-SR v2.1.0 + NoExcuse-FG __TAG__ GPU Timings (RX 7800 XT)
-Measured on the same DX12 command list (20 warm + 50 meas median, 2× MLFG 100%, `HUDLess=YES`):
+### 2. Combined NoExcuse-SR v2.1.0 + NoExcuse-FG GPU Timings (RX 7800 XT)
+Measured on the same DX12 command list (20 warm + 50 meas median, 2× MLFG 100%, `HUDLess=YES`, 0.00 ms delta vs v1.5.7.2):
 
 | Resolution & Preset | Configuration | SR Time | MLFG Time | Total (SR + FG) | Combined Delta |
 | :--- | :--- | :---: | :---: | :---: | :---: |
@@ -26,20 +25,14 @@ Measured on the same DX12 command list (20 warm + 50 meas median, 2× MLFG 100%,
 | 4K Perf + 2× MLFG | `FSR4+` + NoExcuse-FG | 2.843 ms | 2.539 ms | 5.397 ms | **−0.590 ms (−9.9%)** |
 | 4K Perf + 2× MLFG | `FSR4-` + NoExcuse-FG | 2.079 ms | 2.540 ms | 4.621 ms | **−1.366 ms (−22.8%)** |
 
-### 3. Includes All v1.5.7.1 & v1.5.7 Enhancements
-- Hardened Zero-Touch `kernel32!GetProcAddressForCaller` IAT hook (SteamStub / Nixxes / Adrenalin FSR 4 Upscaler preservation).
-- `Vice Sunset` default overlay theme (`ConfigVersion=158`).
-- Opt-in `Depth-Aware` (`Z-Occ`) and `FG Guard` (3×–6×) toggles and `HUDLess=NO` crosshair/RT/weapon overhaul.
-
 ---
 
 ## Verification Summary (__TAG__)
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Unified SR + FG Menu Coexistence | Conditional `SR Mode` visibility, live `FSR4+ ↔ FSR4-` toggle, `NoExcuseFG_HasMenu` yield, 0.00 ms MLFG delta | **PASS** |
-| Zero-Touch SteamStub & Adrenalin Integrity | `version.dll` / `dxgi.dll`, host self-probe bypass, Upscaler passthrough, FrameGen routing | **PASS** |
-| Binary Dependency & Version Audit | `objdump -p` zero-MinGW audit (10/10 binaries) + `ProductVersion=1.5.7.2` (`FileVersion=4.0.2.4567`, FSR 4.0.2 FG) | **AUDIT PASS** |
+| Overlay Theme & Dirty-Rect Suite | All 5 modern themes (`Vice`, `Fluent`, `Tactical`, `Minimal`, `Compact`), `SR ON/OFF` (`0 px` delta when absent), `Auto ON/OFF`, width invariance, dirty-rect `diffBytes = 0` | **PASS** |
+| Binary Dependency & Version Audit | `objdump -p` zero-MinGW audit (10/10 binaries) + `ProductVersion=1.5.7.3` (`FileVersion=4.0.2.4568`, FSR 4.0.2 FG wrapper; separate from NoExcuse-SR's FSR `4.1.2.4555` DLL) | **AUDIT PASS** |
 
 ---
 
@@ -52,7 +45,7 @@ Measured on the same DX12 command list (20 warm + 50 meas median, 2× MLFG 100%,
 ## Quick Installation & Upgrading
 1. Extract `__ZIPNAME__` to any folder (e.g. `C:\NoExcuse\`).
 2. Double-click `install_game.bat` (or drag and drop your game folder onto it):
-   - Upgrading from `v1.5.6 / v1.5.7 / v1.5.7.1`: existing local shader packs are reused immediately with zero shader recompilation wait.
+   - Upgrading from `v1.5.6 – v1.5.7.2`: existing local shader packs are reused immediately with zero shader recompilation wait.
    - Pairing with NoExcuse-SR: install [NoExcuse-SR v2.1.0+](https://github.com/versodv/noexcuse-sr/releases/latest) in the same game folder to unlock the unified `SR Mode: [FSR4+] [FSR4-]` toggle inside `[Home]`.
 3. Launch the game, enable FSR Frame Generation, and press `Home` to control Frame Generation and (when installed) Super Resolution live.
 

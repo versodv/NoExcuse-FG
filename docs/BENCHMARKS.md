@@ -1,7 +1,7 @@
-# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Applies to v1.5.7.1 – v1.5.7.2)
+# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Applies to v1.5.7.1 – v1.5.7.3)
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG `v1.5.7.1` and `v1.5.7.2`. Because `v1.5.7.2` adds only optional `NoExcuse-SR` unified `[Home]` menu interop (`NoExcuseFG_HasMenu`), standalone MLFG GPU timings are identical to `v1.5.7.1` (0.00 ms delta).
+> **Applies to:** NoExcuse-FG `v1.5.7.1` through `v1.5.7.3`. Because `v1.5.7.2–v1.5.7.3` touch only the optional `NoExcuse-SR` unified `[Home]` menu interop and overlay UI, standalone MLFG GPU timings are identical to `v1.5.7.1` (0.00 ms delta).
 
 This report aggregates verified real-game and synthetic measurements across AMD RDNA 3 (RX 7800 XT) and AMD RDNA 2 (RX 6800), alongside combined NoExcuse-SR + NoExcuse-FG measurements and historical baselines.
 

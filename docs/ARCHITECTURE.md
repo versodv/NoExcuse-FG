@@ -1,7 +1,7 @@
-# Technical Architecture (Applies to v1.5.6 – v1.5.7.2)
+# Technical Architecture (Applies to v1.5.6 – v1.5.7.3)
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG `v1.5.6` through `v1.5.7.2`. The core MLFG/MFG compute pipeline has remained unchanged since `v1.5.6` (`v1.5.7` added opt-in Depth-Aware / FG Guard, `v1.5.7.1` hardened Zero-Touch IAT hooking, and `v1.5.7.2` added optional `NoExcuse-SR` unified menu interop with 0.00 ms FG overhead).
+> **Applies to:** NoExcuse-FG `v1.5.6` through `v1.5.7.3`. The core MLFG/MFG compute pipeline has remained unchanged since `v1.5.6` (`v1.5.7` added opt-in Depth-Aware / FG Guard, `v1.5.7.1` hardened Zero-Touch IAT hooking, and `v1.5.7.2–v1.5.7.3` added optional `NoExcuse-SR` unified menu interop and overlay UI polish with 0.00 ms FG overhead).
 
 This document explains the core engineering mechanisms behind **NoExcuse-FG** across RDNA 4, RDNA 3 / 3.5, and RDNA 2.
 
