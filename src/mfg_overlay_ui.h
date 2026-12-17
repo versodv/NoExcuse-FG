@@ -107,6 +107,7 @@ struct UiHitMap {
     UiRect modePill[3];  // 0=100%, 1=75%, 2=50%
     UiRect depthRow;     // Depth-Aware Z-Occ toggle (cheap)
     UiRect fgGuardRow;   // FG Guard / Head Protection toggle
+    UiRect srModePill[2];// NoExcuse-SR live mode: 0=Exact, 1=Turbo (only when NoExcuse-SR is loaded!)
     UiRect themePrev;
     UiRect themeNext;
     UiRect logBtn;
@@ -145,6 +146,8 @@ struct ModernRenderParams {
     int   dfgTargetFps = 180;
     bool  depthAware = false;   // false=v1.5.6 default, true=Z-buffer depth occlusion (cheap)
     bool  fgGuard = false;      // false=v1.5.6 default, true=bidirectional head/whip protection
+    bool  srAvailable = false;  // true ONLY when NoExcuse-SR (with Turbo support) is loaded in-process
+    int   srMode = 0;           // 0=Exact (Quality), 1=Turbo (Max FPS)
     bool  isTyping = false;
     int   typingVal = 0;
     int   liveScaleOpt = 0;     // 0=100%, 1=75%, 2=50%, 3=INI
@@ -414,6 +417,7 @@ public:
         else if (isCmp)  ph = p.canLiveScale ? 398 : 368;
         else if (isVice) ph = p.canLiveScale ? 410 : 380;
         else             ph = p.canLiveScale ? 428 : 398;
+        if (p.srAvailable) ph += 32;
         outW = (UINT)pw;
         outH = (UINT)ph;
 
@@ -519,7 +523,8 @@ public:
         const int ctrlRight = (int)x1 - 14;
         const int depthRowIdx   = p.canLiveScale ? 4 : 3;
         const int fgGuardRowIdx = p.canLiveScale ? 5 : 4;
-        const int themeRowIdx   = p.canLiveScale ? 6 : 5;
+        const int srRowIdx      = fgGuardRowIdx + 1;
+        const int themeRowIdx   = p.srAvailable ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
 
         // Fast path: if only live telemetry stats (and/or the 1Hz REC timer pill) changed AND we have a cached
         // static backdrop, restore ONLY the dirty rows from `m_staticPremul` and redraw ONLY the live numbers (~0.08 ms CPU!).
@@ -794,6 +799,40 @@ public:
                 drawToggleSwitch(ctrlX + 2, ry + 7, p.fgGuard, isVice ? UiColor::rgb(255, 114, 126) : UiColor::rgb(250, 176, 56), trackBg, pillRim);
                 const char* fTxt = p.fgGuard ? ((p.activeMult <= 2) ? "On    (3X-6X Only)" : "On    (Head + Whip)") : "Off";
                 drawText(fBody, ctrlX + 42, ry + 6, fTxt, p.fgGuard ? ((p.activeMult <= 2) ? txtMuted : txtMain) : txtMuted, 1.0f);
+                curY += rowH + rowGap;
+            }
+
+            // 7d. Conditional NoExcuse-SR live mode switcher (ONLY shown when NoExcuse-SR DLL is loaded!)
+            if (p.srAvailable) {
+                const int ry = curY;
+                drawRowFocus(srRowIdx, ry);
+                drawText(fSmall, lblX, ry + 7, "SR Mode", (p.selectedRow == srRowIdx) ? txtMain : txtMuted, 1.0f);
+
+                const int segTrackW = 216;
+                const int py0 = ry + 3, py1 = ry + rowH - 3;
+                fillRoundedRect((float)ctrlX, (float)py0, (float)(ctrlX + segTrackW), (float)py1, 7.0f, trackBg, trackBg, 0.92f);
+                strokeRoundedRect((float)ctrlX, (float)py0, (float)(ctrlX + segTrackW), (float)py1, 7.0f, 1.0f, cardRim, cardRim, 0.55f);
+
+                static const char* kSrLbl[2] = {"Exact", "Turbo"};
+                const float sw = (float)(segTrackW - 4) / 2.0f;
+                for (int i = 0; i < 2; i++) {
+                    int sx0 = ctrlX + 2 + (int)lroundf(i * sw) + 1;
+                    int sx1 = ctrlX + 2 + (int)lroundf((i + 1) * sw) - 1;
+                    hitMap.srModePill[i] = {sx0, py0, sx1, py1};
+                    const bool active = (p.srMode == i);
+                    if (active) {
+                        UiColor sCol = (i == 1) ? (isVice ? viceCyan : UiColor::rgb(42, 226, 255))
+                                                : (isVice ? vicePink : UiColor::rgb(168, 108, 255));
+                        UiColor sFill = (i == 1) ? UiColor::rgb(20, 146, 184) : sCol.mul(0.70f);
+                        fillRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, sFill.mul(1.18f), sFill.mul(0.84f), 0.99f);
+                        strokeRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, 1.0f, UiColor::lerp(sCol, UiColor::rgb(255,255,255), 0.42f), sCol, 0.85f);
+                    }
+                    int tw = fBody.measureWidth(kSrLbl[i]);
+                    drawText(fBody, (sx0 + sx1 - tw) / 2, py0 + 3, kSrLbl[i], active ? UiColor::rgb(255, 255, 255) : txtMuted, 1.0f);
+                }
+                const char* srTag = (p.srMode == 1) ? "Max FPS" : "FP8 Quality";
+                UiColor srTagCol = (p.srMode == 1) ? (isVice ? viceCyan : UiColor::rgb(42, 226, 255)) : txtMuted;
+                drawText(fBody, ctrlX + segTrackW + 14, ry + 6, srTag, srTagCol, 1.0f);
                 curY += rowH + rowGap;
             }
 

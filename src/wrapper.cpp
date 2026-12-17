@@ -2178,6 +2178,10 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
     return g_origDispatch(context, desc);
 }
 
+int NoExcuseFG_HasMenu() {
+    return 1;
+}
+
 } // extern "C"
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {

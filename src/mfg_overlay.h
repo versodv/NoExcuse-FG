@@ -390,7 +390,7 @@ private:
 };
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 432;
+static constexpr UINT OVERLAY_MAX_H = 464;
 static constexpr UINT OVERLAY_POS_X = 24;
 static constexpr UINT OVERLAY_POS_Y = 24;
 
@@ -777,10 +777,12 @@ public:
         }
 
         if (m_menuOpen && !menuJustOpened) {
+            const bool srAvail      = probeSrAvailable();
             const int depthRowIdx   = canLiveScale ? 4 : 3;
             const int fgGuardRowIdx = canLiveScale ? 5 : 4;
-            const int themeRowIdx   = canLiveScale ? 6 : 5;
-            const int numRowsNav    = canLiveScale ? 7 : 6;
+            const int srRowIdx      = fgGuardRowIdx + 1;
+            const int themeRowIdx   = srAvail ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
+            const int numRowsNav    = themeRowIdx + 1;
             if (m_selectedRow >= numRowsNav) m_selectedRow = 0;
             if (rising(VK_UP, m_prevUp)) {
                 commitTyping(changed);
@@ -872,6 +874,16 @@ public:
                             m_selectedRow = fgGuardRowIdx;
                             cfg.fgGuard = !cfg.fgGuard;
                             changed = true; handled = true;
+                        }
+                        if (!handled && srAvail) {
+                            for (int i = 0; i < 2; i++) {
+                                if (m_hitMap.srModePill[i].hit(lx, ly)) {
+                                    commitTyping(changed);
+                                    m_selectedRow = srRowIdx;
+                                    if (getSrMode() != i) { setSrMode(i); m_toastUntilTick = GetTickCount64() + 2600ULL; }
+                                    handled = true; break;
+                                }
+                            }
                         }
                         if (!handled && m_hitMap.themePrev.hit(lx, ly)) {
                             commitTyping(changed);
@@ -1106,6 +1118,17 @@ public:
                 } else if (pressedDigit == 1) {
                     if (!cfg.fgGuard) { cfg.fgGuard = true; changed = true; }
                 }
+            } else if (srAvail && m_selectedRow == srRowIdx) {
+                // Dedicated live NoExcuse-SR mode switcher (0=Exact, 1=Turbo; persists to noexcuse_sr.ini)
+                int curSr = getSrMode();
+                int nextSr = curSr;
+                if (trigLeft || trigRight || trigEnter) nextSr = (curSr == 0) ? 1 : 0;
+                else if (pressedDigit == 1) nextSr = 0;
+                else if (pressedDigit == 2) nextSr = 1;
+                if (nextSr != curSr) {
+                    setSrMode(nextSr);
+                    m_toastUntilTick = GetTickCount64() + 2600ULL;
+                }
             } else if (m_selectedRow == themeRowIdx) {
                 // Dedicated live Overlay Theme selector (all GPUs, 0.0ms instant apply + saved to INI)
                 int curTh = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
@@ -1187,9 +1210,12 @@ public:
         const bool showLiveProfToast    = !showLogToast && !showBenchToast && !showPackMissingToast && canLiveScale && (nowTick < m_restartToastUntilTick);
         const bool compact = !m_menuOpen;
         const int  themeIdx = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
+        const bool srAvail      = probeSrAvailable();
+        const int  srCurMode    = srAvail ? getSrMode() : 0;
         const int  depthRowIdx   = canLiveScale ? 4 : 3;
         const int  fgGuardRowIdx = canLiveScale ? 5 : 4;
-        const int  themeRowIdx   = canLiveScale ? 6 : 5;
+        const int  srRowIdx      = fgGuardRowIdx + 1;
+        const int  themeRowIdx   = srAvail ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
         UINT pw = compact
             ? ((showLogToast || showBenchToast || showPackMissingToast || showLiveProfToast) ? 448u
               : (benchRec ? 416u
@@ -1259,6 +1285,8 @@ public:
             mp.dfgTargetFps = cfg.dfgTargetFps;
             mp.depthAware = cfg.depthAware;
             mp.fgGuard = cfg.fgGuard;
+            mp.srAvailable = srAvail;
+            mp.srMode = srCurMode;
             mp.isTyping = m_isTyping;
             mp.typingVal = m_typingVal;
             mp.liveScaleOpt = (int)liveScaleOpt;
@@ -1487,6 +1515,9 @@ public:
             } else if (m_selectedRow == fgGuardRowIdx) {
                 snprintf(line, sizeof(line), "[L/R/ENTER] FG GUARD: [%s]  (HEAD + WHIP PROTECTION)", cfg.fgGuard ? "ON" : "OFF");
                 writeRow(cb, 9u + rOff, line);
+            } else if (srAvail && m_selectedRow == srRowIdx) {
+                snprintf(line, sizeof(line), "[L/R/ENTER] NOEXCUSE-SR: [%s]  (EXACT=FP8 / TURBO=MAX FPS)", srCurMode ? "TURBO" : "EXACT");
+                writeRow(cb, 9u + rOff, line);
             } else if (m_selectedRow == themeRowIdx) {
                 writeRow(cb, 9u + rOff, "[L/R/1-6] THEME: 1:CLASSIC 2:FLUENT 3:TACTICAL 4:MINIMAL 5:COMPACT 6:VICE");
             } else {
@@ -1660,6 +1691,36 @@ private:
     uint64_t        m_lastPollTick = 0;
     uint64_t        m_initFailTick = 0;
 
+    // Dynamic late-bound bridge to NoExcuse-SR (zero coupling when NoExcuse-SR is not installed!)
+    typedef int (*PFN_SrInt)();
+    typedef int (*PFN_SrSet)(int);
+    uint64_t        m_srLastProbeTick = 0;
+    bool            m_srCachedAvail = false;
+    PFN_SrInt       m_pSrGetMode = nullptr;
+    PFN_SrSet       m_pSrSetMode = nullptr;
+
+    bool probeSrAvailable() {
+        uint64_t now = GetTickCount64();
+        if (m_srLastProbeTick != 0 && (now - m_srLastProbeTick) < 400ULL) return m_srCachedAvail;
+        m_srLastProbeTick = now;
+        HMODULE hm = GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll");
+        if (!hm) {
+            m_srCachedAvail = false; m_pSrGetMode = nullptr; m_pSrSetMode = nullptr;
+            return false;
+        }
+        auto pHas = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_HasTurbo"));
+        auto pGet = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetMode"));
+        auto pSet = reinterpret_cast<PFN_SrSet>(GetProcAddress(hm, "NoExcuseSR_SetMode"));
+        if (pHas && pGet && pSet && pHas() != 0) {
+            m_pSrGetMode = pGet; m_pSrSetMode = pSet; m_srCachedAvail = true;
+            return true;
+        }
+        m_srCachedAvail = false; m_pSrGetMode = nullptr; m_pSrSetMode = nullptr;
+        return false;
+    }
+    int getSrMode() const { return (m_srCachedAvail && m_pSrGetMode) ? m_pSrGetMode() : 0; }
+    void setSrMode(int m) { if (m_srCachedAvail && m_pSrSetMode) m_pSrSetMode(m); }
+
     static uint64_t computeModernCtrlHash(const ModernRenderParams& p) {
         uint64_t h = 14695981039346656037ULL;
         auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
@@ -1674,7 +1735,8 @@ private:
             ((uint64_t)(p.benchRec ? 64 : 0)) | ((uint64_t)(p.dfgAuto ? 128 : 0)) | ((uint64_t)(p.isTyping ? 256 : 0)) |
             ((uint64_t)(p.showLogToast ? 512 : 0)) | ((uint64_t)(p.showLiveProfToast ? 1024 : 0)) |
             ((uint64_t)(p.showBenchToast ? 2048 : 0)) | ((uint64_t)(p.showPackMissingToast ? 4096 : 0)) |
-            ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)));
+            ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)) |
+            ((uint64_t)(p.srAvailable ? 32768 : 0)) | ((uint64_t)(p.srMode ? 65536 : 0)));
         mix((uint64_t)p.benchFeedState);
         mix((uint64_t)p.selectedMode);
         mix((uint64_t)p.activeMult);

@@ -4,6 +4,7 @@ EXPORTS
     ffxDestroyContext
     ffxDispatch
     ffxQuery
+    NoExcuseFG_HasMenu
 
     ; version.dll Zero-Touch proxy forwarders (17)
     GetFileVersionInfoA=Proxy_GetFileVersionInfoA
