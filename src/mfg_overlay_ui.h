@@ -951,10 +951,10 @@ public:
             } else if (p.srAvailable && (p.srHover == 0 || p.srHover == 1 || p.selectedRow == srRowIdx)) {
                 const int showSr = (p.srHover == 0 || p.srHover == 1) ? p.srHover : p.srMode;
                 if (showSr == 1) {
-                    snprintf(hint1, sizeof(hint1), "FSR4-: Better Performance (+32-41%% faster, flat frametime)");
+                    snprintf(hint1, sizeof(hint1), "FSR4-: Better Performance (-32%% to -41%% GPU time, flat frametime)");
                     hint1Col = isVice ? viceCyan : UiColor::rgb(42, 226, 255);
                 } else {
-                    snprintf(hint1, sizeof(hint1), "FSR4+: Better than Stock FSR 4 (RDNA 4 FP8) + Faster");
+                    snprintf(hint1, sizeof(hint1), "FSR4+: Better than Stock FSR 4 (RDNA 4 FP8), lower GPU time (1080p-4K)");
                     hint1Col = isVice ? vicePink : UiColor::rgb(196, 152, 255);
                 }
             } else if (p.selectedRow == themeRowIdx) {

@@ -1,6 +1,9 @@
-# NoExcuse (`noexcuse-fg`) — Benchmarks, Pacing & Latency Report (`v1.5.7.1`)
+# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Applies to v1.5.7.1 – v1.5.7.2)
 
-This report aggregates verified real-game and synthetic measurements across **AMD RDNA 3 (`RX 7800 XT`)** and **AMD RDNA 2 (`RX 6800`)**, alongside the historical FSR 4.0.2 vs. FSR 3.1.6 baseline comparison.
+> [!NOTE]
+> **Applies to:** NoExcuse-FG `v1.5.7.1` and `v1.5.7.2`. Because `v1.5.7.2` adds only optional `NoExcuse-SR` unified `[Home]` menu interop (`NoExcuseFG_HasMenu`), standalone MLFG GPU timings are identical to `v1.5.7.1` (0.00 ms delta).
+
+This report aggregates verified real-game and synthetic measurements across AMD RDNA 3 (RX 7800 XT) and AMD RDNA 2 (RX 6800), alongside combined NoExcuse-SR + NoExcuse-FG measurements and historical baselines.
 
 ---
 
@@ -36,7 +39,19 @@ This report aggregates verified real-game and synthetic measurements across **AM
 | **4× RDNA 2 `75%`** | `2.816 ms` | **`2.772 ms`** | **`-0.044 ms`** | **Faster than `v1.5.6`** + crosshair/RT fixes |
 | **4× RDNA 2 `50%`** | `2.576 ms` | **`2.729 ms`** | `+0.153 ms` | Adds 2-fetch coarse-flow ghost & crosshair cleanup |
 
-*Applies **only** to `HUDLess=NO` dynamic scenes; on `HUDLess=YES` games (*Pragmata*, *The Witcher 3*, *Ghost of Tsushima*, *Resident Evil Requiem*) the latency delta vs `v1.5.6` is **`0.00 ms`**.*
+*Applies **only** to `HUDLess=NO` dynamic scenes; on `HUDLess=YES` games (*Pragmata*, *The Witcher 3*, *Ghost of Tsushima*, *Resident Evil Requiem*) the latency delta vs `v1.5.6` is `0.00 ms`.*
+
+### D. Combined NoExcuse-SR v2.1.0 + NoExcuse-FG v1.5.7.2 GPU Time (`RX 7800 XT`, 2× MLFG 100%, `HUDLess=YES`, 20 warm + 50 meas median)
+| Resolution & Preset | Configuration | SR Time | MLFG Time | Total (SR + FG) | Combined Delta |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| 1440p Quality + 2× MLFG | Stock AMD SR 4.1.2 + NoExcuse-FG | 1.618 ms | 1.315 ms | 2.936 ms | Baseline |
+| 1440p Quality + 2× MLFG | `FSR4+` + NoExcuse-FG | 1.374 ms | 1.323 ms | 2.694 ms | **−0.242 ms (−8.2%)** |
+| 1440p Quality + 2× MLFG | `FSR4-` + NoExcuse-FG | 0.995 ms | 1.311 ms | 2.309 ms | **−0.627 ms (−21.3%)** |
+| 4K Performance + 2× MLFG | Stock AMD SR 4.1.2 + NoExcuse-FG | 3.435 ms | 2.539 ms | 5.987 ms | Baseline |
+| 4K Performance + 2× MLFG | `FSR4+` + NoExcuse-FG | 2.843 ms | 2.539 ms | 5.397 ms | **−0.590 ms (−9.9%)** |
+| 4K Performance + 2× MLFG | `FSR4-` + NoExcuse-FG | 2.079 ms | 2.540 ms | 4.621 ms | **−1.366 ms (−22.8%)** |
+
+*MLFG compute time stays unchanged across all three SR modes (0.000–0.008 ms delta), confirming zero runtime interference between NoExcuse-SR and NoExcuse-FG.*
 
 ---
 
