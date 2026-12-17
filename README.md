@@ -10,11 +10,10 @@
 **NoExcuse** (`noexcuse-fg`) brings AMD FSR 4.0.2 Machine-Learning Frame Generation and smooth **`Auto` / `2×–6×` Multi-Frame Generation** to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean in-game `[Home]` menu and one-click installer.
 
 > [!NOTE]
-> **What's New in [`v1.5.7.1`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.1):**
-> - **Hardened Zero-Touch Injection for SteamStub / Nixxes Titles & Adrenalin FSR 4 Upscaler:** Added a zero-code-patch `kernel32!GetProcAddressForCaller` IAT hook (catches SteamStub / Denuvo EAT-walked `GetProcAddress` while bypassing AMD driver & `amd_fidelityfx_dx12.dll` internal calls), clean unload/reload host rebinding, and sibling-DLL PE scanning in `install_game.ps1` so genuine AMD-signed `amd_fidelityfx_dx12.dll` is **never overwritten** — keeping AMD Adrenalin's native FSR 4 Upscaler upgrade working on *Marvel's Spider-Man* and other monolithic FSR 3.1 games.
-> - **`Vice Sunset` Default Overlay Theme (`ConfigVersion=158`):** Every fresh install (and upgrades from the previous `fluent` default) now starts with the **`Vice Sunset`** theme out of the box (custom theme picks remain preserved; all 6 themes remain live-switchable in `[Home]`).
-> - **Includes All `v1.5.7` Enhancements:** Opt-in `0.0 ms` live **Depth-Aware (`Z-Occ`)** (`+0.07–0.18 ms`) & **FG Guard** (`3×–6×`) toggles, `HUDLess=NO` crosshair/cursor/moving-weapon/RT reflection overhaul (`+2.5–3.4 dB`, faster than `v1.5.6` at `2×` and `RDNA 2 75%`), RDNA 4 `>4K` 8K `pass190_t50`, and `F7` report `Depth/Guard` tags.
-> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.7.1` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.1) *(reuses existing `v1.5.6` local shader packs immediately — zero re-compilation wait!)*.
+> **What's New in [`v1.5.8`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.8):**
+> - **Unified [`NoExcuse-SR v2.1.0+`](https://github.com/versodv/noexcuse-sr/releases/latest) In-Game Menu Integration:** Automatically detects when `NoExcuse-SR` (`amd_fidelityfx_upscaler_dx12.dll`) is installed in the same game and adds a clean **`SR Mode: [FSR4+] [FSR4-]`** live toggle directly inside `NoExcuse-FG`'s `[Home]` menu (with live hover descriptions; exports `NoExcuseFG_HasMenu` so `NoExcuse-SR`'s standalone menu automatically yields — **one unified menu, zero overlap!**). When `NoExcuse-SR` is not installed, `NoExcuse-FG`'s menu remains **100% unchanged** (`+0 px`, zero SR rows).
+> - **Includes All `v1.5.7.1` & `v1.5.7` Enhancements:** Hardened SteamStub / Nixxes Zero-Touch `kernel32!GetProcAddressForCaller` IAT hook keeping AMD Adrenalin's FSR 4 Upscaler untouched, `Vice Sunset` default theme, opt-in `0.0 ms` live **Depth-Aware (`Z-Occ`)** & **FG Guard** (`3×–6×`), and `HUDLess=NO` crosshair/RT/weapon overhaul.
+> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.8` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.8) *(reuses existing `v1.5.6–v1.5.7.1` local shader packs immediately — zero re-compilation wait!)*.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
@@ -41,7 +40,7 @@
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
 
-1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.7.1-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
+1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.8-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
 2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
    - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer automatically locates your official AMD FSR 4.0.2 DLL (or guides you to download the official AMD FidelityFX SDK) and prepares your local shader cache once.
    - **Game setup:** Pick your game from the detected list (Steam, Epic, GOG, Xbox, or any folder). Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.

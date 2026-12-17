@@ -125,5 +125,5 @@ jobs:
           if ($env:IS_PRERELEASE -eq "true") {
             gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — Zero-Stutter Modern TrueType Overlay, RDNA 3/2 Speedups & Live 100%/75%/50% Scaling" --notes-file "dist\RELEASE_NOTES.md" --prerelease
           } else {
-            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (Auto / 2x-6x)" --notes-file "dist\RELEASE_NOTES.md" --latest
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — Unified NoExcuse-SR Menu Integration + FSR 4.0.2 MLFG (Auto / 2x-6x)" --notes-file "dist\RELEASE_NOTES.md" --latest
           }
