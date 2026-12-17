@@ -783,6 +783,18 @@ public:
             const int srRowIdx      = fgGuardRowIdx + 1;
             const int themeRowIdx   = srAvail ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
             const int numRowsNav    = themeRowIdx + 1;
+
+            // Live mouse hover tracking for FSR4+ / FSR4- description hint
+            m_srHover = -1;
+            if (srAvail && gameHwnd && m_hasModernHitMap) {
+                POINT hpt{};
+                if (GetCursorPos(&hpt) && ScreenToClient(gameHwnd, &hpt)) {
+                    int hlx = hpt.x - (int)OVERLAY_POS_X;
+                    int hly = hpt.y - (int)OVERLAY_POS_Y;
+                    if (m_hitMap.srModePill[0].hit(hlx, hly)) m_srHover = 0;
+                    else if (m_hitMap.srModePill[1].hit(hlx, hly)) m_srHover = 1;
+                }
+            }
             if (m_selectedRow >= numRowsNav) m_selectedRow = 0;
             if (rising(VK_UP, m_prevUp)) {
                 commitTyping(changed);
@@ -1287,6 +1299,7 @@ public:
             mp.fgGuard = cfg.fgGuard;
             mp.srAvailable = srAvail;
             mp.srMode = srCurMode;
+            mp.srHover = m_menuOpen ? m_srHover : -1;
             mp.isTyping = m_isTyping;
             mp.typingVal = m_typingVal;
             mp.liveScaleOpt = (int)liveScaleOpt;
@@ -1516,7 +1529,7 @@ public:
                 snprintf(line, sizeof(line), "[L/R/ENTER] FG GUARD: [%s]  (HEAD + WHIP PROTECTION)", cfg.fgGuard ? "ON" : "OFF");
                 writeRow(cb, 9u + rOff, line);
             } else if (srAvail && m_selectedRow == srRowIdx) {
-                snprintf(line, sizeof(line), "[L/R/ENTER] NOEXCUSE-SR: [%s]  (EXACT=FP8 / TURBO=MAX FPS)", srCurMode ? "TURBO" : "EXACT");
+                snprintf(line, sizeof(line), "[L/R/ENTER] NOEXCUSE-SR: [%s]  (FSR4+ >STOCK FP8 / FSR4- PERF)", srCurMode ? "FSR4-" : "FSR4+");
                 writeRow(cb, 9u + rOff, line);
             } else if (m_selectedRow == themeRowIdx) {
                 writeRow(cb, 9u + rOff, "[L/R/1-6] THEME: 1:CLASSIC 2:FLUENT 3:TACTICAL 4:MINIMAL 5:COMPACT 6:VICE");
@@ -1696,6 +1709,7 @@ private:
     typedef int (*PFN_SrSet)(int);
     uint64_t        m_srLastProbeTick = 0;
     bool            m_srCachedAvail = false;
+    int             m_srHover = -1;
     PFN_SrInt       m_pSrGetMode = nullptr;
     PFN_SrSet       m_pSrSetMode = nullptr;
 
@@ -1736,7 +1750,8 @@ private:
             ((uint64_t)(p.showLogToast ? 512 : 0)) | ((uint64_t)(p.showLiveProfToast ? 1024 : 0)) |
             ((uint64_t)(p.showBenchToast ? 2048 : 0)) | ((uint64_t)(p.showPackMissingToast ? 4096 : 0)) |
             ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)) |
-            ((uint64_t)(p.srAvailable ? 32768 : 0)) | ((uint64_t)(p.srMode ? 65536 : 0)));
+            ((uint64_t)(p.srAvailable ? 32768 : 0)) | ((uint64_t)(p.srMode ? 65536 : 0)) |
+            ((uint64_t)((p.srHover + 2) & 3) << 17));
         mix((uint64_t)p.benchFeedState);
         mix((uint64_t)p.selectedMode);
         mix((uint64_t)p.activeMult);
