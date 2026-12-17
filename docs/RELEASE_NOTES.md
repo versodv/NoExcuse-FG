@@ -1,7 +1,7 @@
 # NoExcuse __TAG__ (`noexcuse-fg`) — Unified `NoExcuse-SR` Menu Integration + FSR 4.0.2 MLFG (`Auto / 2×–6×`)
 
 > [!NOTE]
-> **Feature Release (`__TAG__` vs `v1.5.7.1`):** Adds seamless, automatic single-menu integration with **[NoExcuse-SR `v2.1.0+`](https://github.com/versodv/noexcuse-sr/releases/latest)** (`SR Mode: [FSR4+] [FSR4-]` live switcher inside the `[Home]` overlay when both are installed, with **zero UI changes** when `NoExcuse-FG` is installed alone). Existing `v1.5.6–v1.5.7.1` local shader packs are reused immediately with **zero recompilation wait**.
+> **Patch Release (`__TAG__` vs `v1.5.7.1`):** Adds seamless, automatic single-menu integration with **[NoExcuse-SR `v2.1.0+`](https://github.com/versodv/noexcuse-sr/releases/latest)** (`SR Mode: [FSR4+] [FSR4-]` live switcher inside the `[Home]` overlay when both are installed, with **zero UI changes** when `NoExcuse-FG` is installed alone). No FG engine/shader changes — existing `v1.5.6–v1.5.7.1` local shader packs are reused immediately with **zero recompilation wait**.
 
 ## What's New in __TAG__ (vs `v1.5.7.1`)
 
@@ -25,7 +25,7 @@
 | :--- | :--- | :--- |
 | **Unified SR + FG Menu Coexistence** | Conditional `SR Mode` visibility (present with `NoExcuse-SR v2.1.0`, hidden without), live `FSR4+ ↔ FSR4-` toggle, `NoExcuseFG_HasMenu` standalone yield | **`PASS`** |
 | **Zero-Touch SteamStub & Adrenalin Integrity** | `version.dll` / `dxgi.dll`, host self-probe bypass, Upscaler `0x0001xxxx` passthrough, FrameGen `0x0002xxxx` routing | **`PASS`** |
-| **Binary Dependency & Version Audit** | `objdump -p` zero-MinGW audit (`10/10` binaries) + `v1.5.8` (`4.0.2.4567`) | **`[AUDIT PASS]`** |
+| **Binary Dependency & Version Audit** | `objdump -p` zero-MinGW audit (`10/10` binaries) + `v1.5.7.2` (`4.0.2.4567`) | **`[AUDIT PASS]`** |
 
 ---
 
