@@ -390,7 +390,7 @@ private:
 };
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 472;
+static constexpr UINT OVERLAY_MAX_H = 504;
 static_assert(ModernOverlayCanvas::MAX_W == (int)OVERLAY_MAX_W && ModernOverlayCanvas::MAX_H == (int)OVERLAY_MAX_H,
               "ModernOverlayCanvas MAX_W/MAX_H must match OVERLAY_MAX_W/OVERLAY_MAX_H");
 static constexpr UINT OVERLAY_POS_X = 24;
@@ -780,14 +780,17 @@ public:
 
         if (m_menuOpen && !menuJustOpened) {
             const bool srAvail      = probeSrAvailable();
+            const bool srSharpAvail = isSrSharpAvailable();
             const int depthRowIdx   = canLiveScale ? 4 : 3;
             const int fgGuardRowIdx = canLiveScale ? 5 : 4;
             const int srRowIdx      = fgGuardRowIdx + 1;
-            const int themeRowIdx   = srAvail ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
+            const int srSharpRowIdx = srAvail ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
+            const int themeRowIdx   = (srAvail ? 1 : 0) + (srSharpAvail ? 1 : 0) + fgGuardRowIdx + 1;
             const int numRowsNav    = themeRowIdx + 1;
 
-            // Live mouse hover tracking for SR pills, multiplier EFF/SET badge, and header backend badge
+            // Live mouse hover tracking for SR pills, RCAS controls, multiplier EFF/SET badge, and header backend badge
             m_srHover = -1;
+            m_srSharpHover = -1;
             m_multHover = false;
             m_hdrBadgeHover = false;
             if (gameHwnd && m_hasModernHitMap) {
@@ -798,6 +801,12 @@ public:
                     if (srAvail) {
                         if (m_hitMap.srModePill[0].hit(hlx, hly)) m_srHover = 0;
                         else if (m_hitMap.srModePill[1].hit(hlx, hly)) m_srHover = 1;
+                    }
+                    if (srSharpAvail) {
+                        if (m_hitMap.srSharpDec.hit(hlx, hly)) m_srSharpHover = 0;
+                        else if (m_hitMap.srSharpInc.hit(hlx, hly)) m_srSharpHover = 1;
+                        else if (m_hitMap.srSharpAuto.hit(hlx, hly)) m_srSharpHover = 2;
+                        else if (m_hitMap.srSharpVal.hit(hlx, hly)) m_srSharpHover = 3;
                     }
                     m_multHover     = m_hitMap.multBadge.hit(hlx, hly);
                     m_hdrBadgeHover = m_hitMap.hdrBadge.hit(hlx, hly);
@@ -903,6 +912,30 @@ public:
                                     if (getSrMode() != i) { setSrMode(i); m_toastUntilTick = GetTickCount64() + 2600ULL; }
                                     handled = true; break;
                                 }
+                            }
+                        }
+                        if (!handled && srSharpAvail) {
+                            if (m_hitMap.srSharpDec.hit(lx, ly)) {
+                                commitTyping(changed);
+                                m_selectedRow = srSharpRowIdx;
+                                setSrSharpness(stepSrSharpness(getSrSharpness(), -1));
+                                handled = true;
+                            } else if (m_hitMap.srSharpInc.hit(lx, ly)) {
+                                commitTyping(changed);
+                                m_selectedRow = srSharpRowIdx;
+                                setSrSharpness(stepSrSharpness(getSrSharpness(), +1));
+                                handled = true;
+                            } else if (m_hitMap.srSharpAuto.hit(lx, ly)) {
+                                commitTyping(changed);
+                                m_selectedRow = srSharpRowIdx;
+                                setSrSharpness(-1);
+                                handled = true;
+                            } else if (m_hitMap.srSharpVal.hit(lx, ly)) {
+                                commitTyping(changed);
+                                m_selectedRow = srSharpRowIdx;
+                                int curSh = getSrSharpness();
+                                setSrSharpness((curSh < 0) ? 0 : ((curSh == 0) ? 30 : -1));
+                                handled = true;
                             }
                         }
                         if (!handled && m_hitMap.themePrev.hit(lx, ly)) {
@@ -1149,6 +1182,12 @@ public:
                     setSrMode(nextSr);
                     m_toastUntilTick = GetTickCount64() + 2600ULL;
                 }
+            } else if (srSharpAvail && m_selectedRow == srSharpRowIdx) {
+                int curSh = getSrSharpness();
+                if (trigLeft) setSrSharpness(stepSrSharpness(curSh, -1));
+                else if (trigRight) setSrSharpness(stepSrSharpness(curSh, +1));
+                else if (trigEnter) setSrSharpness((curSh < 0) ? 0 : -1);
+                else if (pressedDigit == 0) setSrSharpness(0);
             } else if (m_selectedRow == themeRowIdx) {
                 // Dedicated live Overlay Theme selector (all GPUs, 0.0ms instant apply + saved to INI)
                 int curTh = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
@@ -1231,11 +1270,15 @@ public:
         const bool compact = !m_menuOpen;
         const int  themeIdx = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
         const bool srAvail      = probeSrAvailable();
+        const bool srSharpAvail = isSrSharpAvailable();
         const int  srCurMode    = srAvail ? getSrMode() : 0;
+        const int  srCurSharp   = srSharpAvail ? getSrSharpness() : -1;
+        const int  srGameSharp  = srSharpAvail ? getSrGameSharpness() : -1;
         const int  depthRowIdx   = canLiveScale ? 4 : 3;
         const int  fgGuardRowIdx = canLiveScale ? 5 : 4;
         const int  srRowIdx      = fgGuardRowIdx + 1;
-        const int  themeRowIdx   = srAvail ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
+        const int  srSharpRowIdx = srAvail ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
+        const int  themeRowIdx   = (srAvail ? 1 : 0) + (srSharpAvail ? 1 : 0) + fgGuardRowIdx + 1;
         UINT pw = compact
             ? ((showLogToast || showBenchToast || showPackMissingToast || showLiveProfToast) ? 448u
               : (benchRec ? 416u
@@ -1315,6 +1358,10 @@ public:
             mp.srAvailable = srAvail;
             mp.srMode = srCurMode;
             mp.srHover = m_menuOpen ? m_srHover : -1;
+            mp.srSharpAvailable = srSharpAvail;
+            mp.srSharpness = srCurSharp;
+            mp.srGameSharpness = srGameSharp;
+            mp.srSharpHover = m_menuOpen ? m_srSharpHover : -1;
             mp.multHover = m_menuOpen && m_multHover;
             mp.hdrBadgeHover = m_menuOpen && m_hdrBadgeHover;
             mp.isTyping = m_isTyping;
@@ -1555,6 +1602,13 @@ public:
             } else if (srAvail && m_selectedRow == srRowIdx) {
                 snprintf(line, sizeof(line), "[L/R/ENTER] NOEXCUSE-SR: [%s]  (FSR4+ >STOCK FP8 / FSR4- PERF)", srCurMode ? "FSR4-" : "FSR4+");
                 writeRow(cb, 9u + rOff, line);
+            } else if (srSharpAvail && m_selectedRow == srSharpRowIdx) {
+                char shBuf[24];
+                if (srCurSharp < 0) snprintf(shBuf, sizeof(shBuf), "AUTO");
+                else if (srCurSharp == 0) snprintf(shBuf, sizeof(shBuf), "OFF");
+                else snprintf(shBuf, sizeof(shBuf), "%d%%", srCurSharp);
+                snprintf(line, sizeof(line), "[L/R/ENTER] FSR RCAS SHARPNESS: [%s] (GAME:%d%%)", shBuf, srGameSharp < 0 ? 0 : srGameSharp);
+                writeRow(cb, 9u + rOff, line);
             } else if (m_selectedRow == themeRowIdx) {
                 writeRow(cb, 9u + rOff, "[L/R/1-6] THEME: 1:CLASSIC 2:FLUENT 3:TACTICAL 4:MINIMAL 5:COMPACT 6:VICE");
             } else {
@@ -1735,11 +1789,27 @@ private:
     typedef int (*PFN_SrSet)(int);
     uint64_t        m_srLastProbeTick = 0;
     bool            m_srCachedAvail = false;
+    bool            m_srSharpCachedAvail = false;
     int             m_srHover = -1;
+    int             m_srSharpHover = -1;
     bool            m_multHover = false;
     bool            m_hdrBadgeHover = false;
     PFN_SrInt       m_pSrGetMode = nullptr;
     PFN_SrSet       m_pSrSetMode = nullptr;
+    PFN_SrInt       m_pSrGetSharp = nullptr;
+    PFN_SrSet       m_pSrSetSharp = nullptr;
+    PFN_SrInt       m_pSrGetGameSharp = nullptr;
+
+    static int stepSrSharpness(int cur, int dir) {
+        if (dir > 0) {
+            if (cur < 0) return 0;
+            if (cur == 0) return 10;
+            return std::min(((cur / 10) + 1) * 10, 100);
+        } else {
+            if (cur <= 0) return -1;
+            return std::max(((cur - 1) / 10) * 10, 0);
+        }
+    }
 
     bool probeSrAvailable() {
         uint64_t now = GetTickCount64();
@@ -1755,16 +1825,28 @@ private:
             auto pHas = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_HasTurbo"));
             auto pGet = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetMode"));
             auto pSet = reinterpret_cast<PFN_SrSet>(GetProcAddress(hm, "NoExcuseSR_SetMode"));
-            if (pHas && pGet && pSet && pHas() != 0) {
-                m_pSrGetMode = pGet; m_pSrSetMode = pSet; m_srCachedAvail = true;
-                return true;
+            auto pGSh = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetSharpness"));
+            auto pSSh = reinterpret_cast<PFN_SrSet>(GetProcAddress(hm, "NoExcuseSR_SetSharpness"));
+            auto pGGSh = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetGameSharpness"));
+            if (pHas && pGet && pSet) {
+                m_pSrGetMode = pGet; m_pSrSetMode = pSet;
+                m_srCachedAvail = (pHas() != 0);
+                m_pSrGetSharp = pGSh; m_pSrSetSharp = pSSh; m_pSrGetGameSharp = pGGSh;
+                m_srSharpCachedAvail = (pGSh != nullptr && pSSh != nullptr);
+                return m_srCachedAvail;
             }
         }
-        m_srCachedAvail = false; m_pSrGetMode = nullptr; m_pSrSetMode = nullptr;
+        m_srCachedAvail = false; m_srSharpCachedAvail = false;
+        m_pSrGetMode = nullptr; m_pSrSetMode = nullptr;
+        m_pSrGetSharp = nullptr; m_pSrSetSharp = nullptr; m_pSrGetGameSharp = nullptr;
         return false;
     }
+    bool isSrSharpAvailable() const { return m_srSharpCachedAvail && m_pSrGetSharp && m_pSrSetSharp; }
     int getSrMode() const { return (m_srCachedAvail && m_pSrGetMode) ? m_pSrGetMode() : 0; }
     void setSrMode(int m) { if (m_srCachedAvail && m_pSrSetMode) m_pSrSetMode(m); }
+    int getSrSharpness() const { return (m_srSharpCachedAvail && m_pSrGetSharp) ? m_pSrGetSharp() : -1; }
+    void setSrSharpness(int v) { if (m_srSharpCachedAvail && m_pSrSetSharp) m_pSrSetSharp(v); }
+    int getSrGameSharpness() const { return (m_srSharpCachedAvail && m_pSrGetGameSharp) ? m_pSrGetGameSharp() : -1; }
 
     static uint64_t computeModernCtrlHash(const ModernRenderParams& p) {
         uint64_t h = 14695981039346656037ULL;
@@ -1784,6 +1866,10 @@ private:
             ((uint64_t)(p.srAvailable ? 32768 : 0)) | ((uint64_t)(p.srMode ? 65536 : 0)) |
             ((uint64_t)((p.srHover + 2) & 3) << 17) | ((uint64_t)(p.multHover ? 1 : 0) << 19) |
             ((uint64_t)(p.hdrBadgeHover ? 1 : 0) << 20) | ((uint64_t)(p.isRdna4 ? 1 : 0) << 21));
+        mix((uint64_t)p.srSharpAvailable);
+        mix((uint64_t)p.srSharpness);
+        mix((uint64_t)p.srGameSharpness);
+        mix((uint64_t)p.srSharpHover);
         mix((uint64_t)p.benchFeedState);
         mix((uint64_t)p.selectedMode);
         mix((uint64_t)p.activeMult);

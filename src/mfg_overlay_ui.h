@@ -108,6 +108,10 @@ struct UiHitMap {
     UiRect depthRow;     // Depth-Aware Z-Occ toggle (cheap)
     UiRect fgGuardRow;   // FG Guard / Head Protection toggle
     UiRect srModePill[2];// NoExcuse-SR live mode: 0=Exact, 1=Turbo (only when NoExcuse-SR is loaded!)
+    UiRect srSharpDec;   // NoExcuse-SR RCAS sharpness '-' button
+    UiRect srSharpVal;   // NoExcuse-SR RCAS sharpness value pill
+    UiRect srSharpInc;   // NoExcuse-SR RCAS sharpness '+' button
+    UiRect srSharpAuto;  // NoExcuse-SR RCAS sharpness 'Auto' button
     UiRect themePrev;
     UiRect themeNext;
     UiRect logBtn;
@@ -151,6 +155,10 @@ struct ModernRenderParams {
     bool  srAvailable = false;  // true ONLY when NoExcuse-SR (with Turbo support) is loaded in-process
     int   srMode = 0;           // 0=FSR4+, 1=FSR4-
     int   srHover = -1;         // -1=none, 0=hovering FSR4+, 1=hovering FSR4-
+    bool  srSharpAvailable = false; // true when NoExcuse-SR exports RCAS sharpness control
+    int   srSharpness = -1;     // -1=Auto, 0=Off, 1..100=Force RCAS (%)
+    int   srGameSharpness = -1; // -1=unknown, 0=game Off, 1..100=game RCAS (%)
+    int   srSharpHover = -1;    // -1=none, 0=dec, 1=inc, 2=auto, 3=val
     bool  multHover = false;    // hovering top-right "Eff / Set" multiplier badge
     bool  hdrBadgeHover = false;// hovering top-right header backend badge
     bool  isTyping = false;
@@ -316,7 +324,7 @@ private:
 class ModernOverlayCanvas {
 public:
     static constexpr int MAX_W = 512;
-    static constexpr int MAX_H = 472;
+    static constexpr int MAX_H = 504;
 
     void ensureFonts() {
         if (m_fontsInit) return;
@@ -425,6 +433,7 @@ public:
         else if (isVice) ph = p.canLiveScale ? 410 : 380;
         else             ph = p.canLiveScale ? 428 : 398;
         if (p.srAvailable) ph += 32;
+        if (p.srSharpAvailable) ph += 32;
         outW = (UINT)pw;
         outH = (UINT)ph;
 
@@ -542,7 +551,8 @@ public:
         const int depthRowIdx   = p.canLiveScale ? 4 : 3;
         const int fgGuardRowIdx = p.canLiveScale ? 5 : 4;
         const int srRowIdx      = fgGuardRowIdx + 1;
-        const int themeRowIdx   = p.srAvailable ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
+        const int srSharpRowIdx = p.srAvailable ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
+        const int themeRowIdx   = (p.srAvailable ? 1 : 0) + (p.srSharpAvailable ? 1 : 0) + fgGuardRowIdx + 1;
 
         // Fast path: if only live telemetry stats (and/or the 1Hz REC timer pill) changed AND we have a cached
         // static backdrop, restore ONLY the dirty rows from `m_staticPremul` and redraw ONLY the live numbers (~0.08 ms CPU!).
@@ -885,6 +895,55 @@ public:
                 curY += rowH + rowGap;
             }
 
+            // 7e. Conditional NoExcuse-SR pre-HUD RCAS Sharpness override (ONLY shown when NoExcuse-SR exports RCAS API!)
+            if (p.srSharpAvailable) {
+                const int ry = curY;
+                drawRowFocus(srSharpRowIdx, ry);
+                drawText(fSmall, lblX, ry + 7, "RCAS", (p.selectedRow == srSharpRowIdx) ? txtMain : txtMuted, 1.0f);
+
+                const int py0 = ry + 3, py1 = ry + rowH - 3;
+                const int decX0  = ctrlX,        decX1  = ctrlX + 26;
+                const int valX0  = decX1 + 4,    valX1  = valX0 + 156;
+                const int incX0  = valX1 + 4,    incX1  = incX0 + 26;
+                const int autoX0 = incX1 + 6,    autoX1 = autoX0 + 48;
+                hitMap.srSharpDec  = {decX0,  py0, decX1,  py1};
+                hitMap.srSharpVal  = {valX0,  py0, valX1,  py1};
+                hitMap.srSharpInc  = {incX0,  py0, incX1,  py1};
+                hitMap.srSharpAuto = {autoX0, py0, autoX1, py1};
+
+                const UiColor shCol = isVice ? viceGold : UiColor::rgb(250, 180, 56);
+                auto drawShBtn = [&](int bx0, int bx1, const char* lbl, bool active, bool hovered, UiColor col) {
+                    UiColor bTop = active ? UiColor::lerp(pillBg, col, 0.42f) : (hovered ? UiColor::lerp(pillBg, col, 0.22f) : pillBg);
+                    UiColor bBot = active ? UiColor::lerp(pillBg, col, 0.24f) : (hovered ? UiColor::lerp(pillBg, col, 0.10f) : pillBg.mul(0.88f));
+                    UiColor bRim = (active || hovered) ? col : pillRim;
+                    fillRoundedRect((float)bx0, (float)py0, (float)bx1, (float)py1, 6.0f, bTop, bBot, 0.94f);
+                    strokeRoundedRect((float)bx0, (float)py0, (float)bx1, (float)py1, 6.0f, 1.0f, bRim, bRim, (active || hovered) ? 0.92f : 0.72f);
+                    int bw = fBody.measureWidth(lbl);
+                    drawText(fBody, (bx0 + bx1 - bw) / 2, py0 + 2, lbl, (active || hovered) ? UiColor::rgb(255, 255, 255) : txtMain, 1.0f);
+                };
+                drawShBtn(decX0, decX1, "-", false, p.srSharpHover == 0, shCol);
+
+                fillRoundedRect((float)valX0, (float)py0, (float)valX1, (float)py1, 6.0f, trackBg, trackBg, 0.92f);
+                UiColor vRim = (p.srSharpness > 0) ? shCol : ((p.srSharpness == 0) ? (isVice ? viceCyan : UiColor::rgb(42, 226, 255)) : cardRim);
+                strokeRoundedRect((float)valX0, (float)py0, (float)valX1, (float)py1, 6.0f, 1.0f, vRim, vRim, (p.srSharpness >= 0) ? 0.85f : 0.55f);
+                char shTxt[36];
+                if (p.srSharpness < 0) {
+                    if (p.srGameSharpness < 0) snprintf(shTxt, sizeof(shTxt), "Auto");
+                    else if (p.srGameSharpness == 0) snprintf(shTxt, sizeof(shTxt), "Auto (Off)");
+                    else snprintf(shTxt, sizeof(shTxt), "Auto (%d%%)", p.srGameSharpness);
+                } else if (p.srSharpness == 0) {
+                    snprintf(shTxt, sizeof(shTxt), "Off (Forced)");
+                } else {
+                    snprintf(shTxt, sizeof(shTxt), "%d%% (RCAS)", p.srSharpness);
+                }
+                int vw = fBody.measureWidth(shTxt);
+                drawText(fBody, (valX0 + valX1 - vw) / 2, py0 + 3, shTxt, (p.srSharpness >= 0) ? txtMain : txtMuted, 1.0f);
+
+                drawShBtn(incX0, incX1, "+", false, p.srSharpHover == 1, shCol);
+                drawShBtn(autoX0, autoX1, "Auto", p.srSharpness < 0, p.srSharpHover == 2, isVice ? vicePink : acc);
+                curY += rowH + rowGap;
+            }
+
             // 8. Theme selector row
             {
                 const int ry = curY;
@@ -1013,6 +1072,14 @@ public:
                     snprintf(hint1, sizeof(hint1), "FSR4+: Better than Stock FSR 4 (RDNA 4 FP8), lower GPU time (1080p-4K)");
                     hint1Col = isVice ? vicePink : UiColor::rgb(196, 152, 255);
                 }
+            } else if (p.srSharpAvailable && (p.srSharpHover >= 0 || p.selectedRow == srSharpRowIdx)) {
+                if (p.srGameSharpness < 0)
+                    snprintf(hint1, sizeof(hint1), "FSR RCAS (\x04\x05): Pre-HUD sharpening override (Game: waiting...)");
+                else if (p.srGameSharpness == 0)
+                    snprintf(hint1, sizeof(hint1), "FSR RCAS (\x04\x05): Pre-HUD sharpening override (Game sends: OFF)");
+                else
+                    snprintf(hint1, sizeof(hint1), "FSR RCAS (\x04\x05): Pre-HUD sharpening override (Game sends: %d%%)", p.srGameSharpness);
+                hint1Col = isVice ? viceGold : UiColor::rgb(250, 180, 56);
             } else if (p.selectedRow == themeRowIdx) {
                 snprintf(hint1, sizeof(hint1), "Theme (1-6 / \x04\x05): Classic \x03 Fluent \x03 Tactical \x03 Minimal \x03 Compact \x03 Vice");
                 hint1Col = isVice ? viceCyan : acc;
