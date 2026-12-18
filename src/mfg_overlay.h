@@ -1745,17 +1745,20 @@ private:
         uint64_t now = GetTickCount64();
         if (m_srLastProbeTick != 0 && (now - m_srLastProbeTick) < 400ULL) return m_srCachedAvail;
         m_srLastProbeTick = now;
-        HMODULE hm = GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll");
-        if (!hm) {
-            m_srCachedAvail = false; m_pSrGetMode = nullptr; m_pSrSetMode = nullptr;
-            return false;
-        }
-        auto pHas = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_HasTurbo"));
-        auto pGet = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetMode"));
-        auto pSet = reinterpret_cast<PFN_SrSet>(GetProcAddress(hm, "NoExcuseSR_SetMode"));
-        if (pHas && pGet && pSet && pHas() != 0) {
-            m_pSrGetMode = pGet; m_pSrSetMode = pSet; m_srCachedAvail = true;
-            return true;
+        static const wchar_t* kSrMods[2] = {
+            L"amd_fidelityfx_upscaler_dx12.dll",
+            L"amd_fidelityfx_dx12.dll"
+        };
+        for (const wchar_t* modName : kSrMods) {
+            HMODULE hm = GetModuleHandleW(modName);
+            if (!hm) continue;
+            auto pHas = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_HasTurbo"));
+            auto pGet = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetMode"));
+            auto pSet = reinterpret_cast<PFN_SrSet>(GetProcAddress(hm, "NoExcuseSR_SetMode"));
+            if (pHas && pGet && pSet && pHas() != 0) {
+                m_pSrGetMode = pGet; m_pSrSetMode = pSet; m_srCachedAvail = true;
+                return true;
+            }
         }
         m_srCachedAvail = false; m_pSrGetMode = nullptr; m_pSrSetMode = nullptr;
         return false;

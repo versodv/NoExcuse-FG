@@ -233,6 +233,10 @@ function Test-IsOurWrapper([string]$DllPath) {
     $len = ([System.IO.FileInfo]::new($DllPath)).Length
     if ($len -lt 15MB) {
         $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($DllPath)
+        # Never confuse NoExcuse-SR (deployed as amd_fidelityfx_dx12.dll) with a legacy NoExcuse-FG wrapper!
+        if ($fvi.ProductName -like "*NoExcuse-SR*" -or $fvi.FileDescription -like "*NoExcuse-SR*") {
+            return $false
+        }
         if ($fvi.FileDescription -like "*NoExcuse*" -or $fvi.ProductName -like "*NoExcuse*" -or $fvi.FileDescription -like "*RDNA*" -or $fvi.ProductName -like "*RDNA*" -or $fvi.OriginalFilename -like "*mlfg*" -or $fvi.LegalCopyright -like "*Zero Derived*" -or $fvi.LegalCopyright -like "*versodv*") {
             return $true
         }
