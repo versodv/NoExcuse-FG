@@ -10,9 +10,9 @@
 **NoExcuse** (`noexcuse-fg`) brings AMD FSR 4.0.2 Machine-Learning Frame Generation and smooth **`Auto` / `2×–6×` Multi-Frame Generation** to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean in-game `[Home]` menu and one-click installer.
 
 > [!NOTE]
-> **What's New in [`v1.5.7.4`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.4):**
-> - **Full Monolithic [`NoExcuse-SR v2.1.1+`](https://github.com/versodv/noexcuse-sr/releases/latest) Interop (0.00 ms FG Delta):** `[Home]` menu now automatically probes both Modular (`amd_fidelityfx_upscaler_dx12.dll`) and Monolithic (`amd_fidelityfx_dx12.dll`) `NoExcuse-SR` deployments to expose the unified `SR Mode: [FSR4+] [FSR4-]` toggle (`0 px` added when `NoExcuse-SR` is not installed), and `install_game.ps1` preserves Monolithic `NoExcuse-SR` installations without misidentifying them as legacy NoExcuse-FG wrappers.
-> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.7.4` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.4) *(no FG engine/shader changes — reuses existing `v1.5.6–v1.5.7.3` local shader packs immediately with zero re-compilation wait!)*.
+> **What's New in [`v1.5.7.5`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.5):**
+> - **Unified Live Pre-HUD `RCAS` Sharpness Row for [`NoExcuse-SR v2.1.2+`](https://github.com/versodv/noexcuse-sr/releases/latest) (0.00 ms FG Delta):** When paired with `NoExcuse-SR v2.1.2+` (Modular or Monolithic), `[Home]` now exposes a live **`RCAS`** sharpening control (`- / Auto / Off / 10–100% / +`) right below `SR Mode` and displays the native sharpness value sent by the game (`0 px` added when `NoExcuse-SR` is absent or older).
+> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.7.5` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.5) *(no FG engine/shader changes — reuses existing `v1.5.6–v1.5.7.4` local shader packs immediately with zero re-compilation wait!)*.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
@@ -39,7 +39,7 @@
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
 
-1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.7.4-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
+1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.7.5-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
 2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
    - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer automatically locates your official AMD FSR 4.0.2 DLL (or guides you to download the official AMD FidelityFX SDK) and prepares your local shader cache once.
    - **Game setup:** Pick your game from the detected list (Steam, Epic, GOG, Xbox, or any folder). Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
@@ -70,9 +70,9 @@ On RDNA 2, press `Home` → `↑` to switch between 4 profiles **live in-game wi
 
 ---
 
-## Verified Real-Game & Latency Benchmarks (Applies to v1.5.7.1 – v1.5.7.4)
+## Verified Real-Game & Latency Benchmarks (Applies to v1.5.7.1 – v1.5.7.5)
 
-All figures below come from verified real-game `F7` benchmark sessions and interleaved synthetic GPU timestamp runs at 2560×1440 @ 240 Hz (`v1.5.7.2–v1.5.7.4` add 0.00 ms FG overhead; full historical & PSNR tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+All figures below come from verified real-game `F7` benchmark sessions and interleaved synthetic GPU timestamp runs at 2560×1440 @ 240 Hz (`v1.5.7.2–v1.5.7.5` add 0.00 ms FG overhead; full historical & PSNR tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 
 ### Combined NoExcuse-SR v2.1.0 + NoExcuse-FG v1.5.7.2 (RX 7800 XT, 2× MLFG 100%, `HUDLess=YES`)
 
