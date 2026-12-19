@@ -17,14 +17,16 @@
 
 namespace mfg {
 
-// Modern layout themes (0 = saved CLASSIC pixel-shader HUD; 1..5 = TrueType modern UI layouts)
+// Modern layout themes (0 = saved CLASSIC pixel-shader HUD; 1..7 = TrueType modern UI layouts)
 static constexpr int THEME_CLASSIC  = 0;
 static constexpr int THEME_FLUENT   = 1;
 static constexpr int THEME_TACTICAL = 2;
 static constexpr int THEME_MINIMAL  = 3;
 static constexpr int THEME_COMPACT  = 4;
 static constexpr int THEME_VICE     = 5;
-static constexpr int OVERLAY_THEME_COUNT = 6;
+static constexpr int THEME_CRIMSON  = 6;
+static constexpr int THEME_LIGHT    = 7;
+static constexpr int OVERLAY_THEME_COUNT = 8;
 
 static inline const char* overlayThemeIniName(int id) {
     switch (id) {
@@ -34,6 +36,8 @@ static inline const char* overlayThemeIniName(int id) {
         case THEME_MINIMAL:  return "minimal";
         case THEME_COMPACT:  return "compact";
         case THEME_VICE:     return "vice";
+        case THEME_CRIMSON:  return "crimson";
+        case THEME_LIGHT:    return "light";
         default:             return "vice";
     }
 }
@@ -46,6 +50,8 @@ static inline const char* overlayThemeTitle(int id) {
         case THEME_MINIMAL:  return "Minimal OLED";
         case THEME_COMPACT:  return "Compact Pro";
         case THEME_VICE:     return "Vice Sunset";
+        case THEME_CRIMSON:  return "Crimson";
+        case THEME_LIGHT:    return "Minimal Light";
         default:             return "Vice Sunset";
     }
 }
@@ -58,6 +64,8 @@ static inline const char* overlayThemeDisplay9(int id) {
         case THEME_MINIMAL:  return " MINIMAL ";
         case THEME_COMPACT:  return " COMPACT ";
         case THEME_VICE:     return "  VICE   ";
+        case THEME_CRIMSON:  return " CRIMSON ";
+        case THEME_LIGHT:    return "  LIGHT  ";
         default:             return "  VICE   ";
     }
 }
@@ -70,6 +78,8 @@ static inline const char* overlayThemeTag(int id) {
         case THEME_MINIMAL:  return "OLED";
         case THEME_COMPACT:  return "DECK";
         case THEME_VICE:     return "VI";
+        case THEME_CRIMSON:  return "RED";
+        case THEME_LIGHT:    return "DAY";
         default:             return "VI";
     }
 }
@@ -88,10 +98,12 @@ static inline int parseOverlayTheme(const char* raw, int defVal = THEME_VICE) {
     if (n == 0) return defVal;
     if (strcmp(buf, "0") == 0 || strcmp(buf, "classic") == 0 || strcmp(buf, "original") == 0 || strcmp(buf, "retro") == 0) return THEME_CLASSIC;
     if (strcmp(buf, "1") == 0 || strcmp(buf, "fluent") == 0 || strcmp(buf, "glass") == 0 || strcmp(buf, "modern") == 0 || strcmp(buf, "obsidian") == 0) return THEME_FLUENT;
-    if (strcmp(buf, "2") == 0 || strcmp(buf, "tactical") == 0 || strcmp(buf, "esports") == 0 || strcmp(buf, "hud") == 0 || strcmp(buf, "crimson") == 0) return THEME_TACTICAL;
+    if (strcmp(buf, "2") == 0 || strcmp(buf, "tactical") == 0 || strcmp(buf, "esports") == 0 || strcmp(buf, "hud") == 0) return THEME_TACTICAL;
     if (strcmp(buf, "3") == 0 || strcmp(buf, "minimal") == 0 || strcmp(buf, "oled") == 0 || strcmp(buf, "amoled") == 0 || strcmp(buf, "clean") == 0) return THEME_MINIMAL;
     if (strcmp(buf, "4") == 0 || strcmp(buf, "compact") == 0 || strcmp(buf, "deck") == 0 || strcmp(buf, "pro") == 0 || strcmp(buf, "hero") == 0) return THEME_COMPACT;
     if (strcmp(buf, "5") == 0 || strcmp(buf, "vice") == 0 || strcmp(buf, "gta6") == 0 || strcmp(buf, "gta") == 0 || strcmp(buf, "leonida") == 0 || strcmp(buf, "sunset") == 0 || strcmp(buf, "neon") == 0) return THEME_VICE;
+    if (strcmp(buf, "6") == 0 || strcmp(buf, "crimson") == 0 || strcmp(buf, "ruby") == 0 || strcmp(buf, "red") == 0) return THEME_CRIMSON;
+    if (strcmp(buf, "7") == 0 || strcmp(buf, "light") == 0 || strcmp(buf, "day") == 0 || strcmp(buf, "bright") == 0 || strcmp(buf, "paper") == 0) return THEME_LIGHT;
     return defVal;
 }
 
@@ -163,6 +175,7 @@ struct UiHitMap {
     SrRowHit srRows[NE_SR_MENU_MAX_ROWS];
     UiRect   themePrev;
     UiRect   themeNext;
+    UiRect   themeSyncBtn;
     UiRect   logBtn;
     UiRect   hdrBadge;
     UiRect   multBadge;
@@ -180,6 +193,7 @@ struct UiColor {
 
 struct ModernRenderParams {
     int   themeId = THEME_VICE;
+    bool  themeSync = true;
     bool  compact = false;
     bool  fgActive = false;
     bool  canLiveScale = false;
@@ -466,10 +480,12 @@ public:
             return;
         }
 
-        const bool isTact = (p.themeId == THEME_TACTICAL);
-        const bool isMin  = (p.themeId == THEME_MINIMAL);
-        const bool isCmp  = (p.themeId == THEME_COMPACT);
-        const bool isVice = (p.themeId == THEME_VICE);
+        const bool isTact  = (p.themeId == THEME_TACTICAL);
+        const bool isMin   = (p.themeId == THEME_MINIMAL);
+        const bool isCmp   = (p.themeId == THEME_COMPACT);
+        const bool isVice  = (p.themeId == THEME_VICE);
+        const bool isCrim  = (p.themeId == THEME_CRIMSON);
+        const bool isLight = (p.themeId == THEME_LIGHT);
         const bool isHeroTop = (isCmp || isVice);
 
         const int pw = isCmp ? 496 : (isVice ? 506 : 512);
@@ -499,6 +515,10 @@ public:
         const UiColor vicePink = UiColor::rgb(255, 68, 166);
         const UiColor viceCyan = UiColor::rgb(42, 226, 255);
         const UiColor viceGold = UiColor::rgb(255, 174, 72);
+        const UiColor crimRed  = UiColor::rgb(255, 71, 105);
+        const UiColor crimAmb  = UiColor::rgb(255, 160, 82);
+        const UiColor lightMag = UiColor::rgb(219, 39, 119);
+        const UiColor lightSky = UiColor::rgb(2, 132, 199);
 
         if (isVice) {
             bgTop        = UiColor::rgb(20, 10, 32);
@@ -516,6 +536,40 @@ public:
             txtFooter    = UiColor::rgb(236, 214, 244);
             txtFooterSub = UiColor::rgb(218, 190, 228);
             bgAlpha      = 0.92f;
+            cardRad      = 14.0f;
+        } else if (isCrim) {
+            bgTop        = UiColor::rgb(22, 10, 14);
+            bgBot        = UiColor::rgb(36, 12, 19);
+            hdrTop       = UiColor::rgb(54, 16, 26);
+            hdrBot       = UiColor::rgb(28, 10, 16);
+            cardBg       = UiColor::rgb(34, 15, 21);
+            cardRim      = UiColor::rgb(126, 46, 62);
+            trackBg      = UiColor::rgb(16, 7, 10);
+            pillBg       = UiColor::rgb(48, 19, 28);
+            pillRim      = UiColor::rgb(152, 56, 76);
+            txtMain      = UiColor::rgb(255, 245, 246);
+            txtMuted     = UiColor::rgb(214, 174, 182);
+            txtDim       = UiColor::rgb(168, 124, 134);
+            txtFooter    = UiColor::rgb(238, 204, 212);
+            txtFooterSub = UiColor::rgb(210, 170, 180);
+            bgAlpha      = 0.93f;
+            cardRad      = 13.0f;
+        } else if (isLight) {
+            bgTop        = UiColor::rgb(244, 247, 253);
+            bgBot        = UiColor::rgb(230, 236, 248);
+            hdrTop       = UiColor::rgb(252, 253, 255);
+            hdrBot       = UiColor::rgb(236, 241, 251);
+            cardBg       = UiColor::rgb(255, 255, 255);
+            cardRim      = UiColor::rgb(196, 206, 224);
+            trackBg      = UiColor::rgb(220, 227, 240);
+            pillBg       = UiColor::rgb(242, 245, 252);
+            pillRim      = UiColor::rgb(178, 190, 214);
+            txtMain      = UiColor::rgb(21, 25, 43);
+            txtMuted     = UiColor::rgb(75, 85, 117);
+            txtDim       = UiColor::rgb(108, 118, 148);
+            txtFooter    = UiColor::rgb(46, 56, 86);
+            txtFooterSub = UiColor::rgb(82, 92, 124);
+            bgAlpha      = 0.94f;
             cardRad      = 14.0f;
         } else if (isTact) {
             bgTop        = UiColor::rgb(12, 15, 20);
@@ -635,6 +689,21 @@ public:
                     fillRoundedRect(bx0 + si * sw, by0, bx0 + (si + 1) * sw + 0.6f, by1, 0.8f, sc, sc, 0.98f);
                 }
                 strokeRoundedRect(x0, y0, x1, y1, cardRad, 1.45f, UiColor::lerp(vicePink, viceGold, 0.22f), UiColor::lerp(viceCyan, vicePink, 0.28f), 0.92f);
+            } else if (isCrim) {
+                drawDropShadow(x0, y0, x1, y1, cardRad, 5.0f, 0.52f);
+                fillRoundedRect(x0, y0, x1, y1, cardRad, bgTop, bgBot, bgAlpha);
+                fillRoundedRectClippedTop(x0, y0, x1, y0 + 38.0f, cardRad, hdrTop, hdrBot, 0.95f);
+                drawAmbientGlow(x0 + 90.0f, y0 + 18.0f, 140.0f, 32.0f, crimRed, 0.24f);
+                drawAmbientGlow(x1 - 80.0f, y0 + 18.0f, 110.0f, 26.0f, crimAmb, 0.14f);
+                fillRoundedRect(x0 + 16.0f, y0 + 1.2f, x1 - 16.0f, y0 + 3.4f, 0.8f, crimRed, crimAmb, 0.96f);
+                strokeRoundedRect(x0, y0, x1, y1, cardRad, 1.35f, UiColor::lerp(cardRim, crimRed, 0.65f), UiColor::lerp(cardRim, crimAmb, 0.35f), 0.92f);
+            } else if (isLight) {
+                drawDropShadow(x0, y0, x1, y1, cardRad, 4.0f, 0.22f);
+                fillRoundedRect(x0, y0, x1, y1, cardRad, bgTop, bgBot, bgAlpha);
+                fillRoundedRectClippedTop(x0, y0, x1, y0 + 38.0f, cardRad, hdrTop, hdrBot, 0.96f);
+                drawAmbientGlow(x0 + 80.0f, y0 + 18.0f, 120.0f, 26.0f, lightMag, 0.08f);
+                fillRoundedRect(x0 + 16.0f, y0 + 1.2f, x1 - 16.0f, y0 + 3.2f, 0.8f, lightMag, lightSky, 0.90f);
+                strokeRoundedRect(x0, y0, x1, y1, cardRad, 1.25f, UiColor::lerp(cardRim, lightMag, 0.35f), cardRim, 0.92f);
             } else {
                 drawDropShadow(x0, y0, x1, y1, cardRad, 4.0f, isMin ? 0.50f : 0.44f);
                 fillRoundedRect(x0, y0, x1, y1, cardRad, bgTop, bgBot, bgAlpha);
@@ -654,6 +723,11 @@ public:
             if (isVice) {
                 drawText(fTitle, titleX + 1, (int)y0 + 10, "NoExcuse", vicePink, 0.42f);
                 drawText(fTitle, titleX,     (int)y0 + 9,  "NoExcuse", UiColor::rgb(255, 246, 252), 1.0f);
+            } else if (isCrim) {
+                drawText(fTitle, titleX + 1, (int)y0 + 10, "NoExcuse", crimRed, 0.38f);
+                drawText(fTitle, titleX,     (int)y0 + 9,  "NoExcuse", txtMain, 1.0f);
+            } else if (isLight) {
+                drawText(fTitle, titleX,     (int)y0 + 9,  "NoExcuse", UiColor::lerp(txtMain, lightMag, 0.35f), 1.0f);
             } else {
                 UiColor titleCol = isMin ? txtMain : UiColor::lerp(txtMain, acc, 0.45f);
                 drawText(fTitle, titleX, (int)y0 + 9, "NoExcuse", titleCol, 1.0f);
@@ -1040,7 +1114,22 @@ public:
 
                 char thMeta[24];
                 snprintf(thMeta, sizeof(thMeta), "%d / %d", p.themeId + 1, OVERLAY_THEME_COUNT);
-                drawText(fSmall, nextX1 + 14, ry + 7, thMeta, txtMuted, 0.95f);
+                drawText(fSmall, nextX1 + 10, ry + 7, thMeta, txtMuted, 0.95f);
+
+                // Clickable Launcher <-> Overlay Theme Sync toggle pill on right side of Theme row
+                const char* syncLbl = p.themeSync ? "Sync: ON" : "Sync: OFF";
+                const int syncW = fSmall.measureWidth(syncLbl) + 20;
+                const int syncX1 = ctrlRight - 2;
+                const int syncX0 = syncX1 - syncW;
+                hitMap.themeSyncBtn = {syncX0, py0, syncX1, py1};
+                UiColor syncAcc = isVice ? viceCyan : (isCrim ? crimRed : (isLight ? lightMag : acc));
+                UiColor syncBgTop = p.themeSync ? UiColor::lerp(pillBg, syncAcc, isLight ? 0.20f : 0.32f) : pillBg;
+                UiColor syncBgBot = p.themeSync ? UiColor::lerp(pillBg, syncAcc, isLight ? 0.12f : 0.18f) : pillBg.mul(0.92f);
+                UiColor syncRim   = p.themeSync ? syncAcc : pillRim;
+                fillRoundedRect((float)syncX0, (float)py0, (float)syncX1, (float)py1, 6.0f, syncBgTop, syncBgBot, 0.95f);
+                strokeRoundedRect((float)syncX0, (float)py0, (float)syncX1, (float)py1, 6.0f, 1.0f, syncRim, syncRim, p.themeSync ? 0.90f : 0.65f);
+                int slw = fSmall.measureWidth(syncLbl);
+                drawText(fSmall, (syncX0 + syncX1 - slw) / 2, py0 + 4, syncLbl, p.themeSync ? txtMain : txtMuted, 1.0f);
 
                 curY += rowH + 6;
             }
@@ -1135,8 +1224,8 @@ public:
                     snprintf(hint1, sizeof(hint1), "%s: Adjust with Left/Right or Click", srRow.label);
                 hint1Col = resolveSrAccent(srRow.accent, srRow.activeOpt);
             } else if (p.selectedRow == themeRowIdx) {
-                snprintf(hint1, sizeof(hint1), "Theme (1-6 / \x04\x05): Classic \x03 Fluent \x03 Tactical \x03 Minimal \x03 Compact \x03 Vice");
-                hint1Col = isVice ? viceCyan : acc;
+                snprintf(hint1, sizeof(hint1), "Theme (1-8 / \x04\x05): Classic \x03 Fluent \x03 Tact \x03 OLED \x03 Cmp \x03 Vice \x03 Crim \x03 Light");
+                hint1Col = isVice ? viceCyan : (isCrim ? crimAmb : (isLight ? lightMag : acc));
             } else {
                 snprintf(hint1, sizeof(hint1), "Arrows: Nav \x03 Enter: Toggle \x03 %s: FPS HUD \x03 %s: Hide", p.fpsKeyLabel, p.menuKeyLabel);
             }
@@ -2023,9 +2112,11 @@ private:
     }
 
     void renderCompact(const ModernRenderParams& p, UiColor acc, UiColor accF, UINT& outW, UINT& outH) {
-        const bool isTact = (p.themeId == THEME_TACTICAL);
-        const bool isMin  = (p.themeId == THEME_MINIMAL);
-        const bool isVice = (p.themeId == THEME_VICE);
+        const bool isTact  = (p.themeId == THEME_TACTICAL);
+        const bool isMin   = (p.themeId == THEME_MINIMAL);
+        const bool isVice  = (p.themeId == THEME_VICE);
+        const bool isCrim  = (p.themeId == THEME_CRIMSON);
+        const bool isLight = (p.themeId == THEME_LIGHT);
         const TrueTypeFont& fBody = isTact ? m_bahnBody : m_segoeBody;
         const TrueTypeFont& fBold = isTact ? m_bahnBold : m_segoeBold;
 
@@ -2093,18 +2184,35 @@ private:
         outH = (UINT)ph;
         beginCanvas(pw, ph);
 
-        UiColor bgTop = isVice ? UiColor::rgb(26, 12, 40) : (isMin ? UiColor::rgb(7, 8, 11) : (isTact ? UiColor::rgb(12, 15, 20) : UiColor::rgb(15, 19, 28)));
-        UiColor bgBot = isVice ? UiColor::rgb(42, 15, 48) : (isMin ? UiColor::rgb(10, 11, 15) : (isTact ? UiColor::rgb(18, 22, 31) : UiColor::rgb(21, 27, 40)));
-        UiColor rim   = isVice ? UiColor::rgb(255, 76, 168) : (isMin ? UiColor::rgb(42, 46, 58) : UiColor::lerp(UiColor::rgb(52, 66, 88), acc, 0.55f));
-        UiColor rimB  = isVice ? UiColor::rgb(42, 226, 255) : rim.mul(0.70f);
+        UiColor bgTop = isVice  ? UiColor::rgb(26, 12, 40)
+                      : isCrim  ? UiColor::rgb(28, 10, 16)
+                      : isLight ? UiColor::rgb(246, 248, 253)
+                      : isMin   ? UiColor::rgb(7, 8, 11)
+                      : isTact  ? UiColor::rgb(12, 15, 20)
+                                : UiColor::rgb(15, 19, 28);
+        UiColor bgBot = isVice  ? UiColor::rgb(42, 15, 48)
+                      : isCrim  ? UiColor::rgb(44, 14, 24)
+                      : isLight ? UiColor::rgb(232, 238, 249)
+                      : isMin   ? UiColor::rgb(10, 11, 15)
+                      : isTact  ? UiColor::rgb(18, 22, 31)
+                                : UiColor::rgb(21, 27, 40);
+        UiColor rim   = isVice  ? UiColor::rgb(255, 76, 168)
+                      : isCrim  ? UiColor::rgb(255, 71, 105)
+                      : isLight ? UiColor::rgb(219, 39, 119)
+                      : isMin   ? UiColor::rgb(42, 46, 58)
+                                : UiColor::lerp(UiColor::rgb(52, 66, 88), acc, 0.55f);
+        UiColor rimB  = isVice  ? UiColor::rgb(42, 226, 255)
+                      : isCrim  ? UiColor::rgb(255, 160, 82)
+                      : isLight ? UiColor::rgb(2, 132, 199)
+                                : rim.mul(0.70f);
 
-        drawDropShadow(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, 3.0f, 0.44f);
+        drawDropShadow(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, 3.0f, isLight ? 0.22f : 0.44f);
         if (isTact) {
             fillChamferedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 7.0f, bgTop, bgBot, 0.92f);
             strokeChamferedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 7.0f, 1.2f, rim, rim.mul(0.75f), 0.90f);
         } else {
-            fillRoundedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, bgTop, bgBot, isMin ? 0.94f : 0.91f);
-            strokeRoundedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, isVice ? 1.35f : 1.2f, rim, rimB, 0.90f);
+            fillRoundedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, bgTop, bgBot, isMin ? 0.94f : (isLight ? 0.95f : 0.91f));
+            strokeRoundedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, (isVice || isCrim) ? 1.35f : 1.2f, rim, rimB, 0.90f);
         }
 
         // Colored status/multiplier pill badge on left (ALWAYS multiplier-colored so only the multiplier badge tracks mult!)
@@ -2122,7 +2230,8 @@ private:
             }
         }
         drawText(fBold, 9 + 9, 9, badge, UiColor::rgb(255, 255, 255), 1.0f);
-        drawText(fBody, 9 + bw + 11, 10, mainTxt, isVice ? UiColor::rgb(255, 246, 254) : UiColor::rgb(244, 248, 255), 1.0f);
+        UiColor pillMainTxt = isLight ? UiColor::rgb(21, 25, 43) : (isVice ? UiColor::rgb(255, 246, 254) : UiColor::rgb(244, 248, 255));
+        drawText(fBody, 9 + bw + 11, 10, mainTxt, pillMainTxt, 1.0f);
 
         finalizeStraightAlphaRows(0, ph);
     }

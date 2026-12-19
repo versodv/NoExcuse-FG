@@ -100,6 +100,12 @@ struct EngineState {
     std::mutex iniSaveMtx;
     LogFn log = nullptr;
     std::string iniPath;
+    std::string themeSyncPath;
+    uint64_t    themeSyncLastWrite = 0;
+    uint64_t    themeSyncLastPollTick = 0;
+    int         themeSyncLastSeq = 0;
+    int         themeSyncLastSavedTheme = -1;
+    int         themeSyncLastSavedEnabled = -1;
     std::atomic<bool> iniDirtyAtomic{false};
     std::atomic<bool> iniSaveInFlight{false};
     bool              iniDirty = false;
@@ -1532,7 +1538,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.7.7", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.7.8", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1667,6 +1673,30 @@ static void initEngine(
     cfg.rdna2Int8    = std::clamp(cfg.rdna2Int8, 0, 3);
     if (cfg.neuralScale != 50 && cfg.neuralScale != 75) cfg.neuralScale = 0;
     cfg.overlayTheme = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
+    {
+        char localApp[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("LOCALAPPDATA", localApp, MAX_PATH) > 0) {
+            std::string launcherDir = std::string(localApp) + "\\NoExcuseLauncher";
+            g_mfg.themeSyncPath = launcherDir + "\\theme_sync.ini";
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExA(g_mfg.themeSyncPath.c_str(), GetFileExInfoStandard, &fad)) {
+                g_mfg.themeSyncLastWrite = (uint64_t(fad.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fad.ftLastWriteTime.dwLowDateTime);
+                g_mfg.themeSyncLastSeq = (int)GetPrivateProfileIntA("ThemeSync", "Seq", 0, g_mfg.themeSyncPath.c_str());
+                cfg.themeSync = (GetPrivateProfileIntA("ThemeSync", "SyncEnabled", 1, g_mfg.themeSyncPath.c_str()) != 0);
+                char envTh[16] = {};
+                if (cfg.themeSync && GetEnvironmentVariableA("MLFG_OVERLAY_THEME", envTh, sizeof(envTh)) == 0) {
+                    char syncTh[32] = {};
+                    if (GetPrivateProfileStringA("ThemeSync", "Theme", "", syncTh, sizeof(syncTh), g_mfg.themeSyncPath.c_str()) > 0) {
+                        cfg.overlayTheme = std::clamp(parseOverlayTheme(syncTh, cfg.overlayTheme), 0, OVERLAY_THEME_COUNT - 1);
+                    }
+                }
+            } else {
+                cfg.themeSync = true;
+            }
+        }
+        g_mfg.themeSyncLastSavedTheme = cfg.overlayTheme;
+        g_mfg.themeSyncLastSavedEnabled = cfg.themeSync ? 1 : 0;
+    }
     cfg.depthAware   = g_mfg.depthAwareLive.load(std::memory_order_relaxed);
     cfg.fgGuard      = g_mfg.fgGuardLive.load(std::memory_order_relaxed);
     {
@@ -1872,6 +1902,72 @@ static void onSlowPathFgDispatched() {
     g_mfg.presentQueueFifo.push_back({false, 2, -1, 0});
 }
 
+static uint64_t getThemeSyncWriteTime64(const std::string& path) {
+    if (path.empty()) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    return (uint64_t(fad.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fad.ftLastWriteTime.dwLowDateTime);
+}
+
+static void writeSharedThemeSyncIni(const std::string& syncPath, bool syncEnabled, int themeId, bool writeThemeVal) {
+    if (syncPath.empty()) return;
+    const size_t slash = syncPath.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        CreateDirectoryA(syncPath.substr(0, slash).c_str(), nullptr);
+    }
+    int curSeq = (int)GetPrivateProfileIntA("ThemeSync", "Seq", 0, syncPath.c_str());
+    int nextSeq = std::max(curSeq, g_mfg.themeSyncLastSeq) + 1;
+    WritePrivateProfileStringA("ThemeSync", "SyncEnabled", syncEnabled ? "1" : "0", syncPath.c_str());
+    if (writeThemeVal) {
+        WritePrivateProfileStringA("ThemeSync", "Theme", overlayThemeIniName(themeId), syncPath.c_str());
+        WritePrivateProfileStringA("ThemeSync", "UpdatedBy", "overlay", syncPath.c_str());
+    }
+    char seqBuf[24];
+    snprintf(seqBuf, sizeof(seqBuf), "%d", nextSeq);
+    WritePrivateProfileStringA("ThemeSync", "Seq", seqBuf, syncPath.c_str());
+    g_mfg.themeSyncLastSeq = nextSeq;
+    g_mfg.themeSyncLastWrite = getThemeSyncWriteTime64(syncPath);
+}
+
+static void pollSharedThemeSyncLive(uint64_t nowTick, OverlaySettings& cfg) {
+    if (g_mfg.themeSyncPath.empty()) return;
+    if ((nowTick - g_mfg.themeSyncLastPollTick) < 500ULL) return;
+    g_mfg.themeSyncLastPollTick = nowTick;
+
+    uint64_t wt = getThemeSyncWriteTime64(g_mfg.themeSyncPath);
+    if (wt == 0 || wt == g_mfg.themeSyncLastWrite) return;
+    g_mfg.themeSyncLastWrite = wt;
+
+    int seq = (int)GetPrivateProfileIntA("ThemeSync", "Seq", 0, g_mfg.themeSyncPath.c_str());
+    if (seq <= g_mfg.themeSyncLastSeq) return;
+    g_mfg.themeSyncLastSeq = seq;
+
+    bool syncEnabled = (GetPrivateProfileIntA("ThemeSync", "SyncEnabled", 1, g_mfg.themeSyncPath.c_str()) != 0);
+    char thBuf[32] = {}, byBuf[32] = {};
+    GetPrivateProfileStringA("ThemeSync", "Theme", "", thBuf, sizeof(thBuf), g_mfg.themeSyncPath.c_str());
+    GetPrivateProfileStringA("ThemeSync", "UpdatedBy", "", byBuf, sizeof(byBuf), g_mfg.themeSyncPath.c_str());
+
+    bool cfgUpdated = false;
+    if (cfg.themeSync != syncEnabled) {
+        cfg.themeSync = syncEnabled;
+        g_mfg.themeSyncLastSavedEnabled = syncEnabled ? 1 : 0;
+        cfgUpdated = true;
+    }
+    if (syncEnabled && thBuf[0] && _stricmp(byBuf, "launcher") == 0) {
+        int parsed = std::clamp(parseOverlayTheme(thBuf, cfg.overlayTheme), 0, OVERLAY_THEME_COUNT - 1);
+        if (parsed != cfg.overlayTheme) {
+            cfg.overlayTheme = parsed;
+            g_mfg.themeSyncLastSavedTheme = parsed;
+            cfgUpdated = true;
+        }
+    }
+    if (cfgUpdated) {
+        std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
+        g_mfg.uiCfg.themeSync = cfg.themeSync;
+        g_mfg.uiCfg.overlayTheme = cfg.overlayTheme;
+    }
+}
+
 static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& cfg, int activeMult, int archGen) {
     if (iniPath.empty()) return;
     const DWORD attrs = GetFileAttributesA(iniPath.c_str());
@@ -1909,6 +2005,17 @@ static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& 
         int saveSc = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : 100;
         snprintf(buf, sizeof(buf), "%d", saveSc);
         WritePrivateProfileStringA("Settings", "NeuralScale", buf, iniPath.c_str());
+    }
+    if (!g_mfg.themeSyncPath.empty()) {
+        const bool themeChanged = (cfg.overlayTheme != g_mfg.themeSyncLastSavedTheme);
+        const bool syncChanged  = ((cfg.themeSync ? 1 : 0) != g_mfg.themeSyncLastSavedEnabled);
+        if (cfg.themeSync && (themeChanged || syncChanged)) {
+            writeSharedThemeSyncIni(g_mfg.themeSyncPath, true, cfg.overlayTheme, true);
+        } else if (syncChanged && !cfg.themeSync) {
+            writeSharedThemeSyncIni(g_mfg.themeSyncPath, false, cfg.overlayTheme, false);
+        }
+        g_mfg.themeSyncLastSavedTheme = cfg.overlayTheme;
+        g_mfg.themeSyncLastSavedEnabled = cfg.themeSync ? 1 : 0;
     }
 }
 
@@ -5187,6 +5294,7 @@ static HRESULT handleProxyPresent(
     int curMult = g_mfg.multiplier.load(std::memory_order_acquire);
     OverlaySettings cfg{};
     { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); cfg = g_mfg.uiCfg; }
+    pollSharedThemeSyncLive(nowTick, cfg);
     const OverlaySettings prevCfg = cfg;
     bool toggleBench = false;
     bool collectLog  = false;
@@ -6522,6 +6630,7 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
     { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); cfg = g_mfg.uiCfg; }
     const OverlaySettings prevCfg = cfg;
     bool toggleBench = false;
+    pollSharedThemeSyncLive(nowTick, cfg);
     bool collectLog  = false;
     const int curArchGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
     const int curLiveI8  = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);

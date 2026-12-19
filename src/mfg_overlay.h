@@ -412,7 +412,8 @@ struct OverlaySettings {
     int  dfgTargetFps = 180;           // manual DFG target output FPS (40..600)
     int  rdna2Int8    = 3;             // RDNA 2 profile: 0=NATIVE (FP16), 1=QUALITY (INT8 DYN), 2=BALANCED (INT8 HYB), 3=FAST (SCALED INT8, default)
     int  neuralScale  = 0;             // FAST neural scale: 0=Auto (75% <=1440p, 50% 4K), 75=75%, 50=50%
-    int  overlayTheme = THEME_VICE;    // 0=CLASSIC (saved), 1=FLUENT, 2=TACTICAL, 3=MINIMAL, 4=COMPACT, 5=VICE (default)
+    int  overlayTheme = THEME_VICE;    // 0=CLASSIC, 1=FLUENT, 2=TACTICAL, 3=MINIMAL, 4=COMPACT, 5=VICE, 6=CRIMSON, 7=LIGHT
+    bool themeSync    = true;          // true = sync theme bidirectionally with NoExcuse Launcher
     bool depthAware   = false;         // false=v1.5.6 default, true=opt-in Z-buffer Depth-Aware (cheap)
     bool fgGuard      = false;         // false=v1.5.6 default, true=opt-in Head/Whip FG Protection
 };
@@ -975,6 +976,12 @@ public:
                             cfg.overlayTheme = (curTh + 1) % OVERLAY_THEME_COUNT;
                             changed = true; handled = true;
                         }
+                        if (!handled && m_hitMap.themeSyncBtn.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = themeRowIdx;
+                            cfg.themeSync = !cfg.themeSync;
+                            changed = true; handled = true;
+                        }
                         if (!handled && canLiveScale && m_hitMap.hdrBadge.hit(lx, ly)) {
                             commitTyping(changed);
                             m_selectedRow = 3;
@@ -1349,6 +1356,7 @@ public:
 
             ModernRenderParams mp{};
             mp.themeId = themeIdx;
+            mp.themeSync = cfg.themeSync;
             mp.compact = compact;
             mp.fgActive = fgActive;
             mp.canLiveScale = canLiveScale;
@@ -1630,7 +1638,7 @@ public:
                     writeRow(cb, 9u + rOff, line);
                 }
             } else if (m_selectedRow == themeRowIdx) {
-                writeRow(cb, 9u + rOff, "[L/R/1-6] THEME: 1:CLASSIC 2:FLUENT 3:TACTICAL 4:MINIMAL 5:COMPACT 6:VICE");
+                writeRow(cb, 9u + rOff, "[L/R/1-8] THEME: 1:CLS 2:FLU 3:TAC 4:MIN 5:CMP 6:VICE 7:CRIM 8:LGT");
             } else {
                 snprintf(line, sizeof(line), "DEPTH:[%-3s]  GUARD:[%-3s]  [UP/DN] ROW [ENTER] TOGGLE",
                     cfg.depthAware ? "ON" : "OFF", cfg.fgGuard ? "ON" : "OFF");
@@ -2020,7 +2028,8 @@ private:
             ((uint64_t)(p.showBenchToast ? 2048 : 0)) | ((uint64_t)(p.showPackMissingToast ? 4096 : 0)) |
             ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)) |
             ((uint64_t)(p.multHover ? 1 : 0) << 19) |
-            ((uint64_t)(p.hdrBadgeHover ? 1 : 0) << 20) | ((uint64_t)(p.isRdna4 ? 1 : 0) << 21));
+            ((uint64_t)(p.hdrBadgeHover ? 1 : 0) << 20) | ((uint64_t)(p.isRdna4 ? 1 : 0) << 21) |
+            ((uint64_t)(p.themeSync ? 1 : 0) << 22));
         mix((uint64_t)p.srRowCount);
         mix((uint64_t)p.srHoverRow);
         mix((uint64_t)p.srHoverSub);
