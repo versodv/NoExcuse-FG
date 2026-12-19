@@ -95,6 +95,9 @@ jobs:
 
           $notes = (Get-Content "docs\RELEASE_NOTES.md" -Raw).Replace('__TAG__', $tag).Replace('__ZIPNAME__', $zipName).Replace('__ZIPHASH__', $zipHash).Replace('__DLLHASH__', $dllHash)
           Set-Content "dist\RELEASE_NOTES.md" $notes
+          $titleLine = ($notes -split "`r?`n" | Where-Object { $_ -match '^#\s+' } | Select-Object -First 1) -replace '^#\s+', ''
+          if ([string]::IsNullOrWhiteSpace($titleLine)) { $titleLine = "NoExcuse-FG $tag" }
+          "RELEASE_TITLE=$titleLine" | Out-File -FilePath $env:GITHUB_ENV -Append
           "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Submit release artifacts to VirusTotal (optional VT_API_KEY)
@@ -123,7 +126,7 @@ jobs:
           gh release delete "$env:RELEASE_TAG" --yes 2>$null
           $ErrorActionPreference = "Stop"
           if ($env:IS_PRERELEASE -eq "true") {
-            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — Zero-Stutter Modern TrueType Overlay, RDNA 3/2 Speedups & Live 100%/75%/50% Scaling" --notes-file "dist\RELEASE_NOTES.md" --prerelease
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TITLE" --notes-file "dist\RELEASE_NOTES.md" --prerelease
           } else {
-            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — Monolithic NoExcuse-SR v2.1.1+ Unified Menu & Installer Interop" --notes-file "dist\RELEASE_NOTES.md" --latest
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TITLE" --notes-file "dist\RELEASE_NOTES.md" --latest
           }

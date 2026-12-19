@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Zero-AMD-dependency build script for RDNA 3 / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (2x/3x/4x).
+    Zero-AMD-dependency build script for NoExcuse-FG (RDNA 4 / RDNA 3 / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation Auto / 2x-6x).
 
 .DESCRIPTION
     Builds the thin wrapper DLL (amd_fidelityfx_framegeneration_dx12.dll) containing ONLY original

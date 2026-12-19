@@ -5,8 +5,8 @@
 // Key Guarantees:
 //   1. Strict FIFO phase lock between ffxSC->Present() and realSC->Present(): NEVER swaps Generated vs Real frames
 //      even under mid-frame 2x-6x / DFG switching or deep GPU pipelining!
-//   2. 6-slot GPU texture ring (extraRing[6][4]) so Game Thread ffxDispatch(N) NEVER overwrites textures being read
-//      by Present Thread for frame N-1!
+//   2. 8-slot GPU texture ring (extraRing[8][4]) so Game Thread ffxDispatch(N) NEVER overwrites textures being read
+//      by Present Thread for frame N-1 (and deep-FIFO titles with 3+ buffered frames stay 1:1 locked)!
 //   3. 48-slot CommandAllocator ring on presentQueue: ZERO synchronous CPU<->GPU stalls during Present!
 //   4. Base frame time measured strictly on Game Thread (ffxSC->Present) so 3x-6x pacing can NEVER enter a feedback spiral!
 
@@ -37,7 +37,7 @@ static constexpr uint64_t DESC_SC_NEW_DX12         = 0x00030005ULL;
 static constexpr uint64_t DESC_SC_FOR_HWND_DX12    = 0x00030006ULL;
 static constexpr uint64_t DESC_SC_NEW_CREATED_DX12 = 0x0003000AULL;
 
-static constexpr int  RING_SLOTS                 = 6;
+static constexpr int  RING_SLOTS                 = 8;
 static constexpr int  MAX_EXTRA_FRAMES           = 4;  // 3x:1, 4x:2, 5x:3, 6x:4 extra sub-frames per base frame
 static constexpr int  CMD_RING_SLOTS             = 48; // 6x = 6 presents/frame x 8 base frames (zero allocator stall!)
 static constexpr UINT MIN_REAL_SWAPCHAIN_BUFFERS = 12; // 6x = 6 presents/frame x 2 full base frames = 12 buffers (<= DXGI_MAX_SWAP_CHAIN_BUFFERS 16; avoids 4x extra backbuffer VRAM on 8GB GPUs)
@@ -423,6 +423,10 @@ struct EngineState {
     int64_t           pacerLastNetPhaseShiftT = 0;
     int               pacerDecayStreak = 0;
     int               pacerUnwindGrace = 0;
+    int               pacerHitchStreak = 0;
+    int               emaHitchStreak   = 0;
+    uint64_t          fifoEpoch        = 0;
+    std::atomic<bool> curAllowAsync{false};
     std::atomic<uint64_t> ratchetUnwindCount{0};
     std::atomic<uint64_t> pacerHookHits{0};
     std::atomic<uint64_t> pacerResetCount{0};
@@ -434,8 +438,13 @@ struct EngineState {
     int               phaseInvertStreak = 0;
     bool              phaseSkipNextGen  = false;
     std::atomic<uint64_t> antiLag2TagCount{0};
+    std::atomic<uint64_t> antiLag2FallbackTagCount{0};
     IDXGISwapChain*   al2NegCachedSc = nullptr;
     uint64_t          al2NegProbeTick = 0;
+    void*             al2DirectExt = nullptr;
+    ID3D12Device*     al2DirectDev = nullptr;
+    bool              al2DirectProbed = false;
+    bool              al2DirectMarkFailed = false;
     uint64_t          lastAutoResetTick = 0;
     int64_t           lastGenLastPresentQpc = 0;
 
@@ -582,9 +591,25 @@ struct EngineState {
     UINT64               diagPixFenceVal = 0;
     int                  diagPixPhase = 0; // 0=idle, 1=Rprev captured, 2=G0(+G1) captured, 3=Rcurr captured (awaiting fence)
     bool                 diagPixHaveG1 = false;
+    bool                 diagPixHaveRaw = false;
+    DXGI_FORMAT          diagPixFmt = DXGI_FORMAT_UNKNOWN;
     int                  diagPixMult = 2;
     uint64_t             diagPixCounter = 0;
     uint64_t             diagPixNextBurst = 120;
+
+    // Two-stage zero-hazard 1:1 FIFO-Sync lock (presentCallback / HUD-Fix games):
+    // Stage 1 checks ONLY bb0 vs g0RawRing[curSlot] (same slot submitHudFix reads on presentQueue).
+    // Stage 2 (triggered only on mismatch) scans safe g0RawRing slots to detect & trim/insert stale pairs.
+    ID3D12Resource*      fifoSyncBuf = nullptr;
+    UINT64               fifoSyncFenceVal = 0;
+    bool                 fifoSyncPending = false;
+    bool                 fifoSyncFullScan = false;
+    bool                 fifoSyncCapturedFull = false;
+    DXGI_FORMAT          fifoSyncFmt = DXGI_FORMAT_UNKNOWN;
+    int                  fifoSyncCurSlot = -1;
+    uint32_t             fifoSyncValidMask = 0;
+    uint32_t             fifoSyncCooldown = 0;
+    uint64_t             fifoSyncCaptureEpoch = 0;
 
     // 1-thread pass190 b0 + t1/t2/t3/t7 inspector (EnablePacingStats=1 only)
     ID3D12Device*        diagInspDev = nullptr;
@@ -978,6 +1003,7 @@ static uint32_t handleAmdPacerHookImpl(
         g_mfg.pacerLastBaseT = 0;
         g_mfg.pacerLastNetPhaseShiftT = 0;
         g_mfg.pacerDecayStreak = 0;
+        g_mfg.pacerHitchStreak = 0;
         g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
         g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
         *outDelay0 = 0;
@@ -1019,6 +1045,7 @@ static uint32_t handleAmdPacerHookImpl(
         g_mfg.pacerLastBaseT = 0;
         g_mfg.pacerLastNetPhaseShiftT = 0;
         g_mfg.pacerDecayStreak = 0;
+        g_mfg.pacerHitchStreak = 0;
         g_mfg.pacerLastMult = mult;
         g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
         g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
@@ -1047,10 +1074,19 @@ static uint32_t handleAmdPacerHookImpl(
         const int64_t dtP = (prevNetPhaseShiftT > 0 && rawDtP > loTicks + prevNetPhaseShiftT)
             ? (rawDtP - prevNetPhaseShiftT) : rawDtP;
         if (dtP >= loTicks && dtP <= hiTicks) {
-            const bool compileOutlier = (g_mfg.pacerLastBaseT > loTicks) &&
-                                        (dtP > g_mfg.pacerLastBaseT * 2LL) &&
-                                        (g_mfg.lastDispatchMs.load(std::memory_order_relaxed) > 30.0);
-            int64_t sampleT = compileOutlier ? g_mfg.pacerLastBaseT : dtP;
+            const int64_t hitchFloorTicks = (int64_t)(45.0 * qpcMs);
+            const bool rawHitch = (g_mfg.pacerLastBaseT > loTicks) &&
+                                  (dtP > g_mfg.pacerLastBaseT * 2LL) &&
+                                  ((dtP > hitchFloorTicks) || (g_mfg.lastDispatchMs.load(std::memory_order_relaxed) > 30.0));
+            bool hitchOutlier = false;
+            if (rawHitch) {
+                if (++g_mfg.pacerHitchStreak <= 2) {
+                    hitchOutlier = true;
+                }
+            } else {
+                g_mfg.pacerHitchStreak = 0;
+            }
+            int64_t sampleT = hitchOutlier ? g_mfg.pacerLastBaseT : dtP;
             const bool aboveVrr = (!vrrCapped) || (g_mfg.pacerLastBaseT > vrrFloorTicks + (int64_t)(0.5 * qpcMs));
             const float gpuPctNow = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
             const float origProxyNow = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
@@ -1061,19 +1097,22 @@ static uint32_t handleAmdPacerHookImpl(
             // otherwise cause false -6..-10% sawtooth unwinds every few frames, e.g. 282x in Cyberpunk 2077!).
             if (aboveVrr && g_mfg.pacerLastBaseT > loTicks) {
                 const bool al2Active     = (g_mfg.antiLag2TagCount.load(std::memory_order_relaxed) > 0);
+                const bool bigSpeedup    = (dtP < (g_mfg.pacerLastBaseT * 750LL) / 1000LL);
                 const bool fastSpeedup   = (dtP < (g_mfg.pacerLastBaseT * 955LL) / 1000LL);
                 const float al2ProxyThresh = (haveGpuNow && gpuPctNow < 70.0f) ? 10.0f : 14.0f;
                 const bool proxyBlocked  = (origProxyNow >= 6.0f) && (!al2Active || origProxyNow >= al2ProxyThresh);
                 const bool ratchetLocked = proxyBlocked &&
-                    (!haveGpuNow || gpuPctNow < 86.0f) &&
+                    (!haveGpuNow || gpuPctNow < 78.0f) &&
                     (dtP <= (g_mfg.pacerLastBaseT * 1008LL) / 1000LL);
                 if (g_mfg.pacerUnwindGrace > 0) {
                     // 1-frame grace after an unwind: the already-in-flight previous Presenter sleep still reports
                     // pre-unwind dtP; do not wipe pacerDecayStreak or re-poison pacerRing with the stale slow sample!
                     g_mfg.pacerUnwindGrace--;
-                    if (proxyBlocked && (!haveGpuNow || gpuPctNow < 86.0f)) {
+                    if (proxyBlocked && (!haveGpuNow || gpuPctNow < 78.0f)) {
                         sampleT = std::min(sampleT, g_mfg.pacerLastBaseT);
                     }
+                } else if (bigSpeedup) {
+                    g_mfg.pacerDecayStreak += 4; // snap back in 2 frames after a post-stall baseT inflation
                 } else if (fastSpeedup || ratchetLocked) {
                     g_mfg.pacerDecayStreak += 2; // unwinds in 4 consecutive frames (~150ms)
                 } else {
@@ -1104,6 +1143,7 @@ static uint32_t handleAmdPacerHookImpl(
             g_mfg.pacerRingCount = 0;
             g_mfg.pacerLastBaseT = 0;
             g_mfg.pacerDecayStreak = 0;
+            g_mfg.pacerHitchStreak = 0;
         }
         const int rCnt = std::clamp(g_mfg.pacerRingCount, 0, 10);
         if (rCnt >= 2) {
@@ -1308,43 +1348,153 @@ struct AmdAntiLag2PrivateData {
     uint8_t pad[7];
 };
 
-static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc) {
-    if (!sc) return nullptr;
-    const uint64_t nowTick = GetTickCount64();
-    if (sc == g_mfg.al2NegCachedSc && (nowTick - g_mfg.al2NegProbeTick) < 1000ULL) {
-        return nullptr;
+static const GUID kIID_MfgAmdExtD3DFactory = {
+    0x014937ec, 0x9288, 0x446f, { 0xa9, 0xac, 0xd7, 0x5a, 0x8e, 0x3a, 0x98, 0x4f }
+};
+static const GUID kIID_MfgAmdExtAntiLagApi = {
+    0x44085fbe, 0xe839, 0x40c5, { 0xbf, 0x38, 0x0e, 0xbc, 0x5a, 0xb4, 0xd0, 0xa6 }
+};
+
+struct MfgAmdExtD3DFactory : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE CreateInterface(IUnknown* pOuter, REFIID riid, void** ppvObj) = 0;
+};
+
+enum class Al2Source : int {
+    None            = 0,
+    RealScPrivData  = 1,
+    ProxyScPrivData = 2,
+    DirectFallback  = 3
+};
+
+static void* acquireDirectAmdAntiLag2Ext() {
+    if (g_mfg.al2DirectMarkFailed) return nullptr;
+    ID3D12Device* dev = g_mfg.presentDev;
+    if (!dev) return nullptr;
+    if (g_mfg.al2DirectProbed && g_mfg.al2DirectDev == dev) {
+        return g_mfg.al2DirectExt;
     }
-    AmdAntiLag2PrivateData data{};
-    UINT sz = sizeof(data);
-    HRESULT hrPd = sc->GetPrivateData(kAmdAntiLag2PrivateDataGuid, &sz, &data);
-    if (SUCCEEDED(hrPd) && sz >= 9 && data.enabled && data.pCtx) {
-        g_mfg.al2NegCachedSc = nullptr;
-        g_mfg.al2NegProbeTick = 0;
-        static std::atomic<bool> sTeleNotified{false};
-        if (!sTeleNotified.exchange(true, std::memory_order_relaxed)) {
-            g_mfg.tele.onAntiLag2Detected();
+    if (g_mfg.al2DirectExt) {
+        ((IUnknown*)g_mfg.al2DirectExt)->Release();
+        g_mfg.al2DirectExt = nullptr;
+    }
+    g_mfg.al2DirectDev = dev;
+    g_mfg.al2DirectProbed = true;
+    g_mfg.al2DirectMarkFailed = false;
+    HMODULE hAmd = GetModuleHandleA("amdxc64.dll");
+    if (!hAmd) return nullptr;
+    using PfnCreateExt = HRESULT (WINAPI *)(IUnknown*, REFIID, void**);
+    auto fn = (PfnCreateExt)GetProcAddress(hAmd, "AmdExtD3DCreateInterface");
+    if (!fn) return nullptr;
+    void* ext = nullptr;
+    HRESULT hrExt = fn(dev, kIID_MfgAmdExtAntiLagApi, &ext);
+    if (FAILED(hrExt) || !ext) {
+        // Fallback through IAmdExtD3DFactory for driver versions requiring factory indirection
+        MfgAmdExtD3DFactory* fac = nullptr;
+        HRESULT hrFac = fn(dev, kIID_MfgAmdExtD3DFactory, (void**)&fac);
+        if (SUCCEEDED(hrFac) && fac) {
+            hrExt = fac->CreateInterface(dev, kIID_MfgAmdExtAntiLagApi, &ext);
+            fac->Release();
         }
-        return *(void* const*)data.pCtx;
     }
-    g_mfg.al2NegCachedSc = sc;
-    g_mfg.al2NegProbeTick = nowTick;
-    static std::atomic<bool> sLoggedMiss{false};
-    if (!sLoggedMiss.exchange(true, std::memory_order_relaxed) && g_mfg.log) {
-        g_mfg.log("[RDNA-MLFG] MFG: Anti-Lag 2 PrivateData not active on SwapChain (hr=0x%08lX sz=%u en=%u ctx=%p)\n",
-            hrPd, sz, (unsigned)data.enabled, data.pCtx);
+    if (SUCCEEDED(hrExt) && ext) {
+        g_mfg.al2DirectExt = ext;
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] MFG: Acquired direct IAmdExtAntiLagApi (%p) from amdxc64.dll -> fallback Delag keepalive armed (al2Tags unchanged until PrivateData active)\n", ext);
+        }
+        return ext;
+    }
+    if (g_mfg.log) {
+        g_mfg.log("[RDNA-MLFG] MFG: Direct IAmdExtAntiLagApi unavailable (hr=0x%08lX)\n", hrExt);
     }
     return nullptr;
 }
 
-static void markAmdAntiLag2ExtraSubFrame(void* pExt) {
+static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nullptr, bool allowDirectFallback = true) {
+    if (outSource) *outSource = Al2Source::None;
+    if (!sc) return nullptr;
+    const uint64_t nowTick = GetTickCount64();
+    const bool negCached = (sc == g_mfg.al2NegCachedSc && (nowTick - g_mfg.al2NegProbeTick) < 1000ULL);
+    if (!negCached) {
+        AmdAntiLag2PrivateData data{};
+        UINT sz = sizeof(data);
+        HRESULT hrPd = sc->GetPrivateData(kAmdAntiLag2PrivateDataGuid, &sz, &data);
+        if (SUCCEEDED(hrPd) && sz >= 9 && data.enabled && data.pCtx) {
+            g_mfg.al2NegCachedSc = nullptr;
+            g_mfg.al2NegProbeTick = 0;
+            static std::atomic<bool> sTeleNotified{false};
+            if (!sTeleNotified.exchange(true, std::memory_order_relaxed)) {
+                g_mfg.tele.onAntiLag2Detected();
+            }
+            if (outSource) *outSource = Al2Source::RealScPrivData;
+            return *(void* const*)data.pCtx;
+        }
+        // Fallback 1: check proxySC (games integrating Anti-Lag 2 against the FFX proxy swapchain)
+        if (g_mfg.proxySC && g_mfg.proxySC != sc) {
+            AmdAntiLag2PrivateData pdata{};
+            UINT psz = sizeof(pdata);
+            HRESULT hrPxy = g_mfg.proxySC->GetPrivateData(kAmdAntiLag2PrivateDataGuid, &psz, &pdata);
+            if (SUCCEEDED(hrPxy) && psz >= 9 && pdata.enabled && pdata.pCtx) {
+                g_mfg.al2NegCachedSc = nullptr;
+                g_mfg.al2NegProbeTick = 0;
+                static std::atomic<bool> sLoggedPxy{false};
+                if (!sLoggedPxy.exchange(true, std::memory_order_relaxed)) {
+                    g_mfg.tele.onAntiLag2Detected();
+                    if (g_mfg.log) {
+                        g_mfg.log("[RDNA-MLFG] MFG: Detected AMD Anti-Lag 2 PrivateData on proxySC (ctx=%p)!\n", pdata.pCtx);
+                    }
+                }
+                if (outSource) *outSource = Al2Source::ProxyScPrivData;
+                return *(void* const*)pdata.pCtx;
+            }
+        }
+        g_mfg.al2NegCachedSc = sc;
+        g_mfg.al2NegProbeTick = nowTick;
+        static std::atomic<bool> sLoggedMiss{false};
+        if (!sLoggedMiss.exchange(true, std::memory_order_relaxed) && g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] MFG: Anti-Lag 2 PrivateData not active on SwapChain (hr=0x%08lX sz=%u en=%u ctx=%p)\n",
+                hrPd, sz, (unsigned)data.enabled, data.pCtx);
+        }
+    }
+    // Fallback 2: direct IAmdExtAntiLagApi from amdxc64.dll (protects games with SDK/driver Delag active without SwapChain PrivateData)
+    if (allowDirectFallback) {
+        if (void* directExt = acquireDirectAmdAntiLag2Ext()) {
+            if (outSource) *outSource = Al2Source::DirectFallback;
+            return directExt;
+        }
+    }
+    return nullptr;
+}
+
+static void markAmdAntiLag2InterpolatedG0(void* pExt, Al2Source src) {
+    if (!pExt) return;
+    if (src == Al2Source::DirectFallback && g_mfg.al2DirectMarkFailed) return;
+    alignas(16) uint8_t pkt[0xB0] = {};
+    *(uint32_t*)(pkt + 0x00) = 0xB0u;
+    *(uint32_t*)(pkt + 0x04) = 2u;
+    *(uint32_t*)(pkt + 0x08) = 0x0Cu; // g_bIsInterpolated = 1, g_al2FgActiveCountdown = 4
+    using PfnMark = HRESULT (STDMETHODCALLTYPE*)(void*, void*);
+    void** vt = *(void***)pExt;
+    if (vt && vt[3]) {
+        HRESULT hr = ((PfnMark)vt[3])(pExt, pkt);
+        if (src == Al2Source::DirectFallback && FAILED(hr)) {
+            g_mfg.al2DirectMarkFailed = true;
+            if (g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: Direct IAmdExtAntiLagApi G0 mark failed (hr=0x%08lX) -> disabling direct fallback\n", hr);
+            }
+        }
+    }
+}
+
+static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::RealScPrivData) {
     // Inside amdxc64.dll Delag (Anti-Lag 2):
     //   - 0x0C sets g_bIsInterpolated = 1 AND refreshes g_al2FgActiveCountdown = 4 (decremented on every Present()).
     //   - 0x04 sets g_bIsInterpolated = 0 while leaving g_al2FgActiveCountdown UNCHANGED!
     //   - Delag's 6-frame bucket ring advances ONLY on Present() when g_bIsInterpolated == 1 (1x per base frame in stock 2X).
     // Calling 0x0C then 0x04 before G1..G4 keeps g_al2FgActiveCountdown = 4 (FG mode never expires in 5X/6X)
-    // while clearing g_bIsInterpolated = 0 so Delag skips G1..G4 and ticks ONCE per base frame on G0 â€”
+    // while clearing g_bIsInterpolated = 0 so Delag skips G1..G4 and ticks ONCE per base frame on G0 —
     // completely preventing 6-frame ring wraparound & 100ms/200ms Delag::WaitForSlotFence stalls at 400+ FPS!
     if (!pExt) return;
+    if (src == Al2Source::DirectFallback && g_mfg.al2DirectMarkFailed) return;
     alignas(16) uint8_t pkt[0xB0] = {};
     *(uint32_t*)(pkt + 0x00) = 0xB0u;
     *(uint32_t*)(pkt + 0x04) = 2u;
@@ -1353,13 +1503,27 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt) {
     if (vt && vt[3]) {
         *(uint32_t*)(pkt + 0x08) = 0x0Cu; // refresh FG countdown = 4
         HRESULT hr = ((PfnMark)vt[3])(pExt, pkt);
+        if (src == Al2Source::DirectFallback && FAILED(hr)) {
+            g_mfg.al2DirectMarkFailed = true;
+            if (g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: Direct IAmdExtAntiLagApi keepalive failed (hr=0x%08lX) -> disabling direct fallback\n", hr);
+            }
+            return;
+        }
         *(uint32_t*)(pkt + 0x08) = 0x04u; // clear g_bIsInterpolated = 0 so Delag skips extra sub-frame
         ((PfnMark)vt[3])(pExt, pkt);
-        uint64_t cnt = g_mfg.antiLag2TagCount.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (cnt == 1) {
-            g_mfg.tele.onAntiLag2Detected();
-            if (g_mfg.log) {
-                g_mfg.log("[RDNA-MLFG] MFG: Detected AMD Anti-Lag 2 on SwapChain (ext=%p hr=0x%08lX) -> G1..G4 keepalive 0x0C+0x04 (1 Delag tick/base frame on G0)!\n", pExt, hr);
+        if (src == Al2Source::DirectFallback) {
+            uint64_t fcnt = g_mfg.antiLag2FallbackTagCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (fcnt == 1 && g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: Direct IAmdExtAntiLagApi fallback keepalive ACTIVE (ext=%p hr=0x%08lX; al2Tags untouched)\n", pExt, hr);
+            }
+        } else {
+            uint64_t cnt = g_mfg.antiLag2TagCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (cnt == 1) {
+                g_mfg.tele.onAntiLag2Detected();
+                if (g_mfg.log) {
+                    g_mfg.log("[RDNA-MLFG] MFG: AMD Anti-Lag 2 G1..G4 keepalive 0x0C+0x04 ACTIVE (ext=%p hr=0x%08lX src=%d)\n", pExt, hr, (int)src);
+                }
             }
         }
     }
@@ -1368,7 +1532,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.7.5", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.7.6", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1386,12 +1550,23 @@ static void initEngine(
             for (const char* p = base; *p; ++p) {
                 if (*p == '\\' || *p == '/') base = p + 1;
             }
-            if (_stricmp(base, "larp.exe") == 0) g_mfg.isLarpHost = true;
+            if (_stricmp(base, "larp.exe") == 0 ||
+                _stricmp(base, "vodka.exe") == 0 ||
+                _strnicmp(base, "vodka-", 6) == 0 ||
+                _strnicmp(base, "vodka_", 6) == 0 ||
+                _strnicmp(base, "larp-", 5) == 0 ||
+                _strnicmp(base, "larp_", 5) == 0) {
+                g_mfg.isLarpHost = true;
+            }
         }
         if (g_mfg.isLarpHost) {
             char hbuf[16] = {};
             bool larpHudOff = false;
-            if (GetEnvironmentVariableA("LARP_FG_HUDLESS", hbuf, sizeof(hbuf)) > 0) {
+            DWORD envLen = GetEnvironmentVariableA("LARP_FG_HUDLESS", hbuf, sizeof(hbuf));
+            if (envLen == 0) {
+                envLen = GetEnvironmentVariableA("VODKA_FG_HUDLESS", hbuf, sizeof(hbuf));
+            }
+            if (envLen > 0) {
                 larpHudOff = (strcmp(hbuf, "0") == 0 || _stricmp(hbuf, "false") == 0 || _stricmp(hbuf, "off") == 0);
             }
             g_mfg.larpPostHudActive = !larpHudOff;
@@ -1577,6 +1752,7 @@ static void setDisableHudlessCfg(int mode) {
     }
 }
 static void onTeleFgConfigure(bool asyncW, bool hudless, bool rawHudless = false) {
+    g_mfg.curAllowAsync.store(asyncW, std::memory_order_release);
     g_mfg.lastFgConfigureTick.store(GetTickCount64(), std::memory_order_release);
     bool prevRaw = g_mfg.rawHudlessAttached.exchange(rawHudless || hudless, std::memory_order_acq_rel);
     if ((rawHudless || hudless) && !prevRaw && g_mfg.disableHudlessCfg.load(std::memory_order_relaxed) == 0 &&
@@ -1643,8 +1819,12 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         // Clean phase resync whenever FG transitions OFF -> ON (e.g. leaving pause menu / loading screen)
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         g_mfg.presentQueueFifo.clear();
+        g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
         g_mfg.phaseInvertStreak = 0;
+        g_mfg.fifoSyncCooldown = 0;
+        g_mfg.fifoSyncFullScan = false;
+        g_mfg.emaHitchStreak = 0;
         g_mfg.haveRealTarget = false;
         g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
         g_mfg.requestPacerReset.store(2, std::memory_order_release);
@@ -1671,19 +1851,22 @@ static void onSlowPathFgDispatched() {
     std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
     if (prevTick == 0 || (nowTick - prevTick) > 500ULL) {
         g_mfg.presentQueueFifo.clear();
+        g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
         g_mfg.phaseInvertStreak = 0;
     }
     while (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated && g_mfg.presentQueueFifo.front().mult <= 1) {
         g_mfg.presentQueueFifo.pop_front();
+        g_mfg.fifoEpoch++;
     }
-    while (g_mfg.presentQueueFifo.size() >= 6) {
+    while (g_mfg.presentQueueFifo.size() >= (size_t)((RING_SLOTS - 1) * 2)) {
         if (g_mfg.presentQueueFifo.front().isGenerated) {
             g_mfg.presentQueueFifo.pop_front();
             if (!g_mfg.presentQueueFifo.empty()) g_mfg.presentQueueFifo.pop_front();
         } else {
             g_mfg.presentQueueFifo.erase(g_mfg.presentQueueFifo.begin() + 1, g_mfg.presentQueueFifo.begin() + 3);
         }
+        g_mfg.fifoEpoch++;
     }
     g_mfg.presentQueueFifo.push_back({true,  2, -1, 0});
     g_mfg.presentQueueFifo.push_back({false, 2, -1, 0});
@@ -1888,6 +2071,7 @@ static void stopDiagProbes() {
     g_mfg.diagPixFenceVal = 0;
     g_mfg.diagPixPhase = 0;
     g_mfg.diagPixHaveG1 = false;
+    g_mfg.diagPixHaveRaw = false;
     // Note: Keep diagInsp* alive across ResizeBuffers because an in-flight Async Compute CL may
     // still reference them; safely released in finishDestroyContext() after GPU drain.
 }
@@ -1906,14 +2090,25 @@ static void releaseDiagInspectorLocked() {
 static void releasePresentGpuResources() {
     drainPresentQueueGpu();
     stopDiagProbes();
+    if (g_mfg.fifoSyncBuf) { g_mfg.fifoSyncBuf->Release(); g_mfg.fifoSyncBuf = nullptr; }
+    g_mfg.fifoSyncFenceVal = 0;
+    g_mfg.fifoSyncPending = false;
+    g_mfg.fifoSyncFullScan = false;
+    g_mfg.fifoSyncCapturedFull = false;
+    g_mfg.fifoSyncFmt = DXGI_FORMAT_UNKNOWN;
+    g_mfg.fifoSyncCurSlot = -1;
+    g_mfg.fifoSyncValidMask = 0;
+    g_mfg.fifoSyncCooldown = 0;
+    g_mfg.fifoSyncCaptureEpoch = 0;
     g_mfg.overlay.releaseGpu();
-    // NOTE: Do NOT release g_mfg.tele.gpuTs here during ResizeBuffers â€” the 256 B device-level
+    // NOTE: Do NOT release g_mfg.tele.gpuTs here during ResizeBuffers — the 256 B device-level
     // timestamp heap/readback is SwapChain/resolution-independent and may still be referenced by
     // an in-flight Async Compute MLFG command list! It is safely released in finishDestroyContext().
     releaseExtraTextures();
     {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         g_mfg.presentQueueFifo.clear();
+        g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
         g_mfg.phaseInvertStreak = 0;
     }
@@ -1925,6 +2120,8 @@ static void releasePresentGpuResources() {
     g_mfg.pacerLastBaseT = 0;
     g_mfg.pacerLastNetPhaseShiftT = 0;
     g_mfg.pacerDecayStreak = 0;
+    g_mfg.pacerHitchStreak = 0;
+    g_mfg.emaHitchStreak = 0;
     g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
     g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
     g_mfg.haveRealTarget = false;
@@ -2367,6 +2564,13 @@ static void releaseAllPresentObjects() {
     if (g_mfg.paceFenceG0Evt) { CloseHandle(g_mfg.paceFenceG0Evt); g_mfg.paceFenceG0Evt = nullptr; }
     if (g_mfg.paceFenceG1Evt) { CloseHandle(g_mfg.paceFenceG1Evt); g_mfg.paceFenceG1Evt = nullptr; }
     g_mfg.paceFenceSeq = 0;
+    if (g_mfg.al2DirectExt) {
+        ((IUnknown*)g_mfg.al2DirectExt)->Release();
+        g_mfg.al2DirectExt = nullptr;
+    }
+    g_mfg.al2DirectDev = nullptr;
+    g_mfg.al2DirectProbed = false;
+    g_mfg.al2DirectMarkFailed = false;
     if (g_mfg.presentDev)   { g_mfg.presentDev->Release();   g_mfg.presentDev = nullptr; }
     if (g_mfg.presentQueue) { g_mfg.presentQueue->Release(); g_mfg.presentQueue = nullptr; }
     for (int i = 0; i < EngineState::STAGING_CMD_SLOTS; ++i) {
@@ -2881,6 +3085,7 @@ static void finishDestroyContext(void* ctx) {
                 {
                     std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
                     g_mfg.presentQueueFifo.clear();
+                    g_mfg.fifoEpoch++;
                     g_mfg.phaseSkipNextGen = false;
                     g_mfg.phaseInvertStreak = 0;
                 }
@@ -3340,14 +3545,14 @@ static const char kHudFixHlsl[] =
     "  if (id.x >= W || id.y >= H) return;\n"
     "  int2 p = int2(id.xy);\n"
     "  float dC = DiffAt(p);\n"
-    "  uint nHit = 0u;\n"
-    "  if (DiffAt(p + int2( 1,  0)) > Thr) nHit++;\n"
-    "  if (DiffAt(p + int2(-1,  0)) > Thr) nHit++;\n"
-    "  if (DiffAt(p + int2( 0,  1)) > Thr) nHit++;\n"
-    "  if (DiffAt(p + int2( 0, -1)) > Thr) nHit++;\n"
-    "  if (dC > Thr || nHit >= 3u) {\n"
+    "  uint nStrong = 0u;\n"
+    "  if (DiffAt(p + int2( 1,  0)) >= 0.06f) nStrong++;\n"
+    "  if (DiffAt(p + int2(-1,  0)) >= 0.06f) nStrong++;\n"
+    "  if (DiffAt(p + int2( 0,  1)) >= 0.06f) nStrong++;\n"
+    "  if (DiffAt(p + int2( 0, -1)) >= 0.06f) nStrong++;\n"
+    "  if (dC > Thr || nStrong >= 3u) {\n"
     "    float4 c = HudSrc[p];\n"
-    "    if (dC >= 0.06f || nHit >= 3u) {\n"
+    "    if (dC >= 0.06f || nStrong >= 3u) {\n"
     "      Dst0[id.xy] = c;\n"
     "      if (Cnt > 1u) Dst1[id.xy] = c;\n"
     "      if (Cnt > 2u) Dst2[id.xy] = c;\n"
@@ -4945,8 +5150,9 @@ static HRESULT handleProxyPresent(
     LARGE_INTEGER enterProxyQpc{};
     QueryPerformanceCounter(&enterProxyQpc);
     const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
-    const double gameEngineMs = (g_mfg.lastProxyExitQpc > 0)
-        ? (double(enterProxyQpc.QuadPart - g_mfg.lastProxyExitQpc) / qpcMs) : 0.0;
+    const int64_t prevProxyExitQpc = g_mfg.lastProxyExitQpc;
+    const double gameEngineMs = (prevProxyExitQpc > 0)
+        ? (double(enterProxyQpc.QuadPart - prevProxyExitQpc) / qpcMs) : 0.0;
 
     const uint64_t nowTick = GetTickCount64();
 
@@ -5294,12 +5500,23 @@ static HRESULT handleProxyPresent(
         if (dtMs >= 100.0 || gameEngineMs >= 100.0) {
             g_mfg.dfgLastStallTick = nowTick;
         }
-        // Update pacing EMA symmetrically for normal frames (< 100 ms; ignores loading/shader hitches!)
+        // Update pacing EMA symmetrically for normal frames (< 100 ms; ignores 1-2 frame loading/shader/traversal hitches!)
         // Symmetric alpha prevents downward bias under +-3ms GPU variance (which previously inflated DFG curBaseFps +11%!).
         if (dtMs > 2.0 && dtMs < 100.0) {
             double oldEma = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
-            double ema = oldEma * 0.85 + dtMs * 0.15;
-            g_mfg.emaGameBaseDtMs.store(ema, std::memory_order_relaxed);
+            const bool rawSpike = (oldEma >= 4.0 && dtMs > oldEma * 2.2 && dtMs > 45.0);
+            bool isHitchSpike = false;
+            if (rawSpike) {
+                if (++g_mfg.emaHitchStreak <= 2) {
+                    isHitchSpike = true;
+                }
+            } else {
+                g_mfg.emaHitchStreak = 0;
+            }
+            if (!isHitchSpike) {
+                double ema = oldEma * 0.85 + dtMs * 0.15;
+                g_mfg.emaGameBaseDtMs.store(ema, std::memory_order_relaxed);
+            }
         }
         // Always update overlay telemetry (even during stalls up to 1000 ms, and down to 0.25 ms matching outDtMs!) so overlay NEVER lies!
         if (dtMs > 0.25 && dtMs < 1000.0) {
@@ -5362,12 +5579,13 @@ static HRESULT handleProxyPresent(
         const double dispMs = g_mfg.lastDispatchMs.load(std::memory_order_relaxed);
         const bool isPsoCompileStall = (dispMs > 30.0);
         const bool lockedProxyStall = (origProxyMs > 35.0 && gameEngineMs < 4.0 && gpuNow > 1.0f && gpuNow < 75.0f);
-        if (isPsoCompileStall) {
-            // One-shot lazy PSO compile hitch: NEVER hard-zero amdBaseTicks/amdDelay1Ticks (req=2), which causes
-            // base=0.00ms / subDt=0.95ms on the next frame and triggers a 200ms DXGI backpressure freeze!
-            upgradePacerReset(1);
-        } else if (dtMs > stallResetThreshMs || origProxyMs > 60.0 || lockedProxyStall) {
+        if (origProxyMs > 60.0 || lockedProxyStall) {
             g_mfg.requestPacerReset.store(2, std::memory_order_release);
+        } else if (isPsoCompileStall || dtMs > stallResetThreshMs) {
+            // Game-side hitch or lazy PSO compile stall (non-blocking origProxyMs): NEVER hard-zero
+            // amdBaseTicks/amdDelay1Ticks (req=2), which causes base=0.00ms on the next frame and
+            // triggers a self-sustaining 145-200ms DXGI/waitable backpressure freeze (e.g. Hogwarts Legacy)!
+            upgradePacerReset(1);
         }
         UINT64 pqLag = 0;
         if (g_mfg.fence) {
@@ -5388,6 +5606,7 @@ static HRESULT handleProxyPresent(
     if (hr == S_OK && !(flags & DXGI_PRESENT_TEST) && !frameDispatched && !fgOn) {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         g_mfg.presentQueueFifo.clear();
+        g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
         g_mfg.phaseInvertStreak = 0;
     }
@@ -5524,16 +5743,17 @@ static void diagRecordPresent(IDXGISwapChain* sc, int kind, int mult) {
     g_mfg.diagGpuWrite.store(wi + 1, std::memory_order_release);
 }
 
-static bool diagCaptureCenterPatch(ID3D12Resource* bb, int slot) {
-    if (!g_mfg.pacingDiagEnabled || !bb || slot < 0 || slot > 3 || !g_mfg.presentDev || !g_mfg.presentQueue) return false;
+static bool diagCaptureCenterPatch(ID3D12Resource* bb, int slot, D3D12_RESOURCE_STATES curState = D3D12_RESOURCE_STATE_PRESENT) {
+    if (!g_mfg.pacingDiagEnabled || !bb || slot < 0 || slot > 4 || !g_mfg.presentDev || !g_mfg.presentQueue) return false;
     D3D12_RESOURCE_DESC bd = bb->GetDesc();
     DXGI_FORMAT fmt = hudFixStripSrgb(bd.Format);
-    if ((fmt != DXGI_FORMAT_R8G8B8A8_UNORM && fmt != DXGI_FORMAT_B8G8R8A8_UNORM) || bd.Width < 128 || bd.Height < 128) return false;
+    if ((fmt != DXGI_FORMAT_R8G8B8A8_UNORM && fmt != DXGI_FORMAT_B8G8R8A8_UNORM && fmt != DXGI_FORMAT_R10G10B10A2_UNORM) || bd.Width < 128 || bd.Height < 128) return false;
+    g_mfg.diagPixFmt = fmt;
     if (!g_mfg.diagPixBuf) {
         D3D12_HEAP_PROPERTIES rhp = { D3D12_HEAP_TYPE_READBACK };
         D3D12_RESOURCE_DESC rd = {};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = 4ULL * 64ULL * 256ULL;
+        rd.Width = 5ULL * 64ULL * 256ULL;
         rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if (FAILED(g_mfg.presentDev->CreateCommittedResource(&rhp, D3D12_HEAP_FLAG_NONE, &rd,
@@ -5545,7 +5765,7 @@ static bool diagCaptureCenterPatch(ID3D12Resource* bb, int slot) {
     ID3D12GraphicsCommandList* cl = beginPresentCmd(cmdSlot);
     D3D12_RESOURCE_BARRIER b1{};
     b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b1.Transition = { bb, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
+    b1.Transition = { bb, 0, curState, D3D12_RESOURCE_STATE_COPY_SOURCE };
     cl->ResourceBarrier(1, &b1);
 
     D3D12_TEXTURE_COPY_LOCATION srcLoc{};
@@ -5570,7 +5790,7 @@ static bool diagCaptureCenterPatch(ID3D12Resource* bb, int slot) {
 
     D3D12_RESOURCE_BARRIER b2{};
     b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b2.Transition = { bb, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT };
+    b2.Transition = { bb, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, curState };
     cl->ResourceBarrier(1, &b2);
 
     submitPresentCmdAsync(cmdSlot);
@@ -5582,17 +5802,27 @@ static void diagMaybeFlushPixDiff() {
     if (!g_mfg.pacingDiagEnabled || g_mfg.diagPixPhase != 3 || !g_mfg.diagPixBuf || !g_mfg.fence) return;
     if (g_mfg.fence->GetCompletedValue() < g_mfg.diagPixFenceVal) return;
     const uint8_t* ptr = nullptr;
-    D3D12_RANGE rr = { 0, 4ULL * 64ULL * 256ULL };
+    D3D12_RANGE rr = { 0, 5ULL * 64ULL * 256ULL };
     if (SUCCEEDED(g_mfg.diagPixBuf->Map(0, &rr, (void**)&ptr)) && ptr) {
         auto calcDiff = [&](int sA, int sB, double& outMad, double& outChgPct) {
             const uint8_t* a = ptr + (size_t)sA * 64u * 256u;
             const uint8_t* b = ptr + (size_t)sB * 64u * 256u;
+            const bool is10Bit = (g_mfg.diagPixFmt == DXGI_FORMAT_R10G10B10A2_UNORM);
             double sum = 0.0;
             int chg = 0;
             for (int i = 0; i < 64 * 64; ++i) {
-                int dr = abs((int)a[i * 4 + 0] - (int)b[i * 4 + 0]);
-                int dg = abs((int)a[i * 4 + 1] - (int)b[i * 4 + 1]);
-                int db = abs((int)a[i * 4 + 2] - (int)b[i * 4 + 2]);
+                int dr, dg, db;
+                if (is10Bit) {
+                    uint32_t pa = ((const uint32_t*)a)[i];
+                    uint32_t pb = ((const uint32_t*)b)[i];
+                    dr = abs((int)((pa & 0x3FFu) >> 2) - (int)((pb & 0x3FFu) >> 2));
+                    dg = abs((int)(((pa >> 10) & 0x3FFu) >> 2) - (int)(((pb >> 10) & 0x3FFu) >> 2));
+                    db = abs((int)(((pa >> 20) & 0x3FFu) >> 2) - (int)(((pb >> 20) & 0x3FFu) >> 2));
+                } else {
+                    dr = abs((int)a[i * 4 + 0] - (int)b[i * 4 + 0]);
+                    dg = abs((int)a[i * 4 + 1] - (int)b[i * 4 + 1]);
+                    db = abs((int)a[i * 4 + 2] - (int)b[i * 4 + 2]);
+                }
                 sum += (double)(dr + dg + db) / 3.0;
                 if (dr > 2 || dg > 2 || db > 2) chg++;
             }
@@ -5603,14 +5833,19 @@ static void diagMaybeFlushPixDiff() {
         double madRG0 = 0, chgRG0 = 0;
         double madG0R = 0, chgG0R = 0;
         double madG0G1 = 0, chgG0G1 = 0;
+        double madG0Raw = 0, chgG0Raw = 0;
         calcDiff(0, 3, madRR, chgRR);
         calcDiff(0, 1, madRG0, chgRG0);
         calcDiff(1, 3, madG0R, chgG0R);
         if (g_mfg.diagPixHaveG1) calcDiff(1, 2, madG0G1, chgG0G1);
+        if (g_mfg.diagPixHaveRaw) calcDiff(1, 4, madG0Raw, chgG0Raw);
         D3D12_RANGE wr = { 0, 0 };
         g_mfg.diagPixBuf->Unmap(0, &wr);
         if (g_mfg.log) {
-            if (g_mfg.diagPixHaveG1) {
+            if (g_mfg.diagPixHaveG1 && g_mfg.diagPixHaveRaw) {
+                g_mfg.log("[RDNA-MLFG] [PIX-DIFF] center 64x64 (%dx): Rprev->Rn=%.2f(%.0f%%) | Rprev->G0=%.2f(%.0f%%) | G0->Rn=%.2f(%.0f%%) | G0->G1=%.2f(%.0f%%) | G0->Raw=%.2f(%.0f%%)\n",
+                    g_mfg.diagPixMult, madRR, chgRR, madRG0, chgRG0, madG0R, chgG0R, madG0G1, chgG0G1, madG0Raw, chgG0Raw);
+            } else if (g_mfg.diagPixHaveG1) {
                 g_mfg.log("[RDNA-MLFG] [PIX-DIFF] center 64x64 (%dx): Rprev->Rn=%.2f(%.0f%%) | Rprev->G0=%.2f(%.0f%%) | G0->Rn=%.2f(%.0f%%) | G0->G1=%.2f(%.0f%%)\n",
                     g_mfg.diagPixMult, madRR, chgRR, madRG0, chgRG0, madG0R, chgG0R, madG0G1, chgG0G1);
             } else {
@@ -5621,6 +5856,299 @@ static void diagMaybeFlushPixDiff() {
     }
     g_mfg.diagPixPhase = 0;
     g_mfg.diagPixHaveG1 = false;
+    g_mfg.diagPixHaveRaw = false;
+}
+
+static void fifoSyncMaybeCapture(ID3D12Resource* bb0, int curSlot) {
+    if (g_mfg.fifoSyncPending || !bb0 || curSlot < 0 || curSlot >= RING_SLOTS) return;
+    if (g_mfg.directSwapChainMode.load(std::memory_order_acquire) || !hudFixWanted()) return;
+    if (!g_mfg.presentDev || !g_mfg.presentQueue) return;
+    if (g_mfg.fifoSyncCooldown > 0) { g_mfg.fifoSyncCooldown--; return; }
+
+    D3D12_RESOURCE_DESC bd = bb0->GetDesc();
+    DXGI_FORMAT fmt = hudFixStripSrgb(bd.Format);
+    if ((fmt != DXGI_FORMAT_R8G8B8A8_UNORM && fmt != DXGI_FORMAT_B8G8R8A8_UNORM && fmt != DXGI_FORMAT_R10G10B10A2_UNORM) ||
+        bd.Width < 128 || bd.Height < 128) return;
+    if ((UINT)bd.Width != g_mfg.extraW || bd.Height != g_mfg.extraH || fmt != hudFixStripSrgb(g_mfg.extraFmt)) return;
+
+    const bool doFullScan = g_mfg.fifoSyncFullScan;
+    g_mfg.fifoSyncFullScan = false;
+
+    uint32_t validMask = 0;
+    int validCount = 0;
+    if (!doFullScan) {
+        // Stage 1 (normal path): capture ONLY bb0 and g0RawRing[curSlot] (same slot submitHudFix reads on presentQueue).
+        if (!g_mfg.g0RawRing[curSlot] || !g_mfg.g0RawFilled[curSlot].load(std::memory_order_acquire)) return;
+        validMask = (1u << curSlot);
+        validCount = 1;
+    } else {
+        // Stage 2 (mismatch recovery): scan safe g0RawRing slots, skipping any slot potentially active on Async Compute.
+        const int activeDispSlot = g_mfg.curDispatchSlot;
+        const bool isAsync = g_mfg.curAllowAsync.load(std::memory_order_acquire);
+        const int newestWriteSlot = (int)((g_mfg.writeSlotSeq.load(std::memory_order_acquire) + (uint64_t)RING_SLOTS - 1ULL) % (uint64_t)RING_SLOTS);
+        for (int s = 0; s < RING_SLOTS; ++s) {
+            if (!g_mfg.g0RawRing[s] || !g_mfg.g0RawFilled[s].load(std::memory_order_acquire)) continue;
+            if (s != curSlot) {
+                if (s == activeDispSlot) continue;
+                if (isAsync && s == newestWriteSlot) continue;
+            }
+            validMask |= (1u << s);
+            validCount++;
+        }
+        if (validCount < 2 || ((validMask & (1u << curSlot)) == 0u)) return;
+    }
+
+    uint64_t snapEpoch = 0;
+    {
+        std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+        snapEpoch = g_mfg.fifoEpoch;
+    }
+
+    constexpr UINT64 PATCH_BYTES = 32ULL * 256ULL;
+    if (!g_mfg.fifoSyncBuf) {
+        D3D12_HEAP_PROPERTIES rhp = { D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = (UINT64)(1 + RING_SLOTS) * PATCH_BYTES;
+        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(g_mfg.presentDev->CreateCommittedResource(&rhp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_mfg.fifoSyncBuf)))) {
+            g_mfg.fifoSyncCooldown = 120;
+            return;
+        }
+    }
+
+    uint32_t cmdSlot = 0;
+    ID3D12GraphicsCommandList* cl = beginPresentCmd(cmdSlot);
+    D3D12_RESOURCE_BARRIER bIn[1 + RING_SLOTS] = {};
+    UINT nB = 0;
+    bIn[nB].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bIn[nB++].Transition = { bb0, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
+    for (int s = 0; s < RING_SLOTS; ++s) {
+        if ((validMask & (1u << s)) == 0u) continue;
+        bIn[nB].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[nB++].Transition = { g_mfg.g0RawRing[s], 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
+    }
+    cl->ResourceBarrier(nB, bIn);
+
+    UINT cx = (UINT)(bd.Width / 2ULL) - 16u;
+    UINT cy = (UINT)(bd.Height / 2ULL) - 16u;
+    D3D12_BOX box = { cx, cy, 0, cx + 32u, cy + 32u, 1 };
+    auto copyOne = [&](ID3D12Resource* src, int bufIdx) {
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+        srcLoc.pResource = src;
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+        dstLoc.pResource = g_mfg.fifoSyncBuf;
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dstLoc.PlacedFootprint.Offset = (UINT64)bufIdx * PATCH_BYTES;
+        dstLoc.PlacedFootprint.Footprint.Format = fmt;
+        dstLoc.PlacedFootprint.Footprint.Width = 32;
+        dstLoc.PlacedFootprint.Footprint.Height = 32;
+        dstLoc.PlacedFootprint.Footprint.Depth = 1;
+        dstLoc.PlacedFootprint.Footprint.RowPitch = 256;
+        cl->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &box);
+    };
+    copyOne(bb0, 0);
+    for (int s = 0; s < RING_SLOTS; ++s) {
+        if ((validMask & (1u << s)) == 0u) continue;
+        copyOne(g_mfg.g0RawRing[s], 1 + s);
+    }
+
+    D3D12_RESOURCE_BARRIER bOut[1 + RING_SLOTS] = {};
+    for (UINT i = 0; i < nB; ++i) {
+        bOut[i] = bIn[i];
+        bOut[i].Transition.StateBefore = bIn[i].Transition.StateAfter;
+        bOut[i].Transition.StateAfter  = bIn[i].Transition.StateBefore;
+    }
+    cl->ResourceBarrier(nB, bOut);
+
+    submitPresentCmdAsync(cmdSlot);
+    g_mfg.fifoSyncFenceVal = g_mfg.fenceVal;
+    g_mfg.fifoSyncFmt = fmt;
+    g_mfg.fifoSyncCurSlot = curSlot;
+    g_mfg.fifoSyncValidMask = validMask;
+    g_mfg.fifoSyncCapturedFull = doFullScan;
+    g_mfg.fifoSyncCaptureEpoch = snapEpoch;
+    g_mfg.fifoSyncPending = true;
+}
+
+static void fifoSyncMaybeResolve() {
+    if (!g_mfg.fifoSyncPending || !g_mfg.fifoSyncBuf || !g_mfg.fence) return;
+    if (g_mfg.fence->GetCompletedValue() < g_mfg.fifoSyncFenceVal) return;
+    g_mfg.fifoSyncPending = false;
+
+    const uint64_t capEpoch = g_mfg.fifoSyncCaptureEpoch;
+    {
+        std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+        if (g_mfg.fifoEpoch != capEpoch) {
+            g_mfg.fifoSyncCooldown = 8;
+            return;
+        }
+    }
+
+    constexpr size_t PATCH_BYTES = 32u * 256u;
+    const uint8_t* ptr = nullptr;
+    D3D12_RANGE rr = { 0, (SIZE_T)(1 + RING_SLOTS) * PATCH_BYTES };
+    if (FAILED(g_mfg.fifoSyncBuf->Map(0, &rr, (void**)&ptr)) || !ptr) {
+        g_mfg.fifoSyncCooldown = 30;
+        return;
+    }
+    const bool is10Bit = (g_mfg.fifoSyncFmt == DXGI_FORMAT_R10G10B10A2_UNORM);
+    const uint32_t mask = g_mfg.fifoSyncValidMask;
+    const int curSlot = g_mfg.fifoSyncCurSlot;
+    const bool wasFull = g_mfg.fifoSyncCapturedFull;
+    const uint8_t* bbPtr = ptr;
+
+    auto readPix = [&](const uint8_t* row, int x, int& r, int& g, int& b) {
+        if (is10Bit) {
+            uint32_t p = ((const uint32_t*)row)[x];
+            r = (int)((p & 0x3FFu) >> 2);
+            g = (int)(((p >> 10) & 0x3FFu) >> 2);
+            b = (int)(((p >> 20) & 0x3FFu) >> 2);
+        } else {
+            r = (int)row[x * 4 + 0];
+            g = (int)row[x * 4 + 1];
+            b = (int)row[x * 4 + 2];
+        }
+    };
+
+    if (!wasFull) {
+        // Stage 1: fast single-slot self-check (bb0 vs g0RawRing[curSlot])
+        if (curSlot < 0 || curSlot >= RING_SLOTS || ((mask & (1u << curSlot)) == 0u)) {
+            D3D12_RANGE wr = { 0, 0 };
+            g_mfg.fifoSyncBuf->Unmap(0, &wr);
+            g_mfg.fifoSyncCooldown = 15;
+            return;
+        }
+        int exactMatches = 0;
+        for (int y = 0; y < 32; ++y) {
+            const uint8_t* bbRow = bbPtr + (size_t)y * 256u;
+            const uint8_t* rRow  = ptr + (size_t)(1 + curSlot) * PATCH_BYTES + (size_t)y * 256u;
+            for (int x = 0; x < 32; ++x) {
+                int br, bg, bb, rr0, rg0, rb0;
+                readPix(bbRow, x, br, bg, bb);
+                readPix(rRow,  x, rr0, rg0, rb0);
+                double d = (double)(abs(br - rr0) + abs(bg - rg0) + abs(bb - rb0)) / 3.0;
+                if (d <= 2.0) exactMatches++;
+            }
+        }
+        D3D12_RANGE wr = { 0, 0 };
+        g_mfg.fifoSyncBuf->Unmap(0, &wr);
+        const double exactPct = (double)exactMatches / 1024.0;
+        if (exactPct >= 0.55) {
+            g_mfg.fifoSyncCooldown = 60;
+        } else {
+            g_mfg.fifoSyncFullScan = true;
+            g_mfg.fifoSyncCooldown = 0;
+        }
+        return;
+    }
+
+    // Stage 2: multi-slot recovery scan
+    double sum[RING_SLOTS] = {};
+    int validPix = 0;
+    for (int y = 0; y < 32; ++y) {
+        const uint8_t* bbRow = bbPtr + (size_t)y * 256u;
+        for (int x = 0; x < 32; ++x) {
+            int br, bg, bb;
+            readPix(bbRow, x, br, bg, bb);
+            double dSlot[RING_SLOTS];
+            double minD = 999.0;
+            for (int s = 0; s < RING_SLOTS; ++s) {
+                if ((mask & (1u << s)) == 0u) { dSlot[s] = 999.0; continue; }
+                const uint8_t* rRow = ptr + (size_t)(1 + s) * PATCH_BYTES + (size_t)y * 256u;
+                int rr0, rg0, rb0;
+                readPix(rRow, x, rr0, rg0, rb0);
+                double d = (double)(abs(br - rr0) + abs(bg - rg0) + abs(bb - rb0)) / 3.0;
+                dSlot[s] = d;
+                if (d < minD) minD = d;
+            }
+            // Ignore pixels that differ strongly from ALL captured raw slots (opaque HUD drawn by presentCallback)
+            if (minD > 6.0) continue;
+            validPix++;
+            for (int s = 0; s < RING_SLOTS; ++s) {
+                if ((mask & (1u << s)) != 0u) sum[s] += dSlot[s];
+            }
+        }
+    }
+    D3D12_RANGE wr = { 0, 0 };
+    g_mfg.fifoSyncBuf->Unmap(0, &wr);
+
+    if (validPix < 256 || curSlot < 0 || curSlot >= RING_SLOTS || ((mask & (1u << curSlot)) == 0u)) {
+        g_mfg.fifoSyncCooldown = 15;
+        return;
+    }
+    int bestSlot = curSlot;
+    double bestMad = 999.0, secondMad = 999.0;
+    double curMad = sum[curSlot] / (double)validPix;
+    for (int s = 0; s < RING_SLOTS; ++s) {
+        if ((mask & (1u << s)) == 0u) continue;
+        double m = sum[s] / (double)validPix;
+        if (m < bestMad) { secondMad = bestMad; bestMad = m; bestSlot = s; }
+        else if (m < secondMad) { secondMad = m; }
+    }
+
+    if (bestSlot != curSlot && curMad >= 1.5 && bestMad <= 0.75 && bestMad <= curMad * 0.35 && secondMad >= bestMad * 1.8 + 0.4) {
+        int delta = (bestSlot - curSlot + RING_SLOTS) % RING_SLOTS;
+        if (delta > RING_SLOTS / 2) delta -= RING_SLOTS;
+        size_t beforeSz = 0, afterSz = 0;
+        int applied = 0;
+        bool epochStale = false;
+        {
+            std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+            if (g_mfg.fifoEpoch != capEpoch) {
+                epochStale = true;
+            } else {
+                beforeSz = g_mfg.presentQueueFifo.size();
+                if (delta > 0 && beforeSz >= 4) {
+                    size_t startIdx = g_mfg.presentQueueFifo.front().isGenerated ? 0u : 1u;
+                    while (applied < delta && g_mfg.presentQueueFifo.size() >= startIdx + 4u &&
+                           g_mfg.presentQueueFifo[startIdx].isGenerated && !g_mfg.presentQueueFifo[startIdx + 1u].isGenerated) {
+                        g_mfg.presentQueueFifo.erase(
+                            g_mfg.presentQueueFifo.begin() + (ptrdiff_t)startIdx,
+                            g_mfg.presentQueueFifo.begin() + (ptrdiff_t)(startIdx + 2u));
+                        applied++;
+                    }
+                } else if (delta < 0 && beforeSz >= 2) {
+                    size_t startIdx = (!g_mfg.presentQueueFifo.front().isGenerated) ? 1u : 0u;
+                    if (startIdx < g_mfg.presentQueueFifo.size() && g_mfg.presentQueueFifo[startIdx].isGenerated) {
+                        PresentQueueEntry tmpl = g_mfg.presentQueueFifo[startIdx];
+                        int baseSl = (tmpl.ringSlot >= 0) ? tmpl.ringSlot : ((curSlot + 1) % RING_SLOTS);
+                        int wantAdd = -delta;
+                        const size_t maxFifoSz = (size_t)((RING_SLOTS - 1) * 2);
+                        for (int k = 1; k <= wantAdd; ++k) {
+                            int prevSl = (baseSl - k + RING_SLOTS) % RING_SLOTS;
+                            if (prevSl < 0 || prevSl >= RING_SLOTS || !g_mfg.extraRing[prevSl][0]) break;
+                            if (g_mfg.presentQueueFifo.size() + 2u > maxFifoSz) break;
+                            g_mfg.presentQueueFifo.insert(g_mfg.presentQueueFifo.begin() + (ptrdiff_t)startIdx, {false, tmpl.mult, -1, 0});
+                            g_mfg.presentQueueFifo.insert(g_mfg.presentQueueFifo.begin() + (ptrdiff_t)startIdx, {true, tmpl.mult, prevSl, tmpl.extraCnt});
+                            applied++;
+                        }
+                    }
+                }
+                if (applied > 0) g_mfg.fifoEpoch++;
+                afterSz = g_mfg.presentQueueFifo.size();
+            }
+        }
+        if (epochStale) {
+            g_mfg.fifoSyncCooldown = 8;
+        } else if (applied > 0) {
+            if (g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: FIFO-SYNC locked! %s %d pair(s) (delta=%+d slot %d->%d, G0->Raw %.2f -> %.2f, 2nd=%.2f, fifo %zu -> %zu)\n",
+                    (delta > 0) ? "Trimmed" : "Inserted", applied, delta, curSlot, bestSlot, curMad, bestMad, secondMad, beforeSz, afterSz);
+            }
+            g_mfg.fifoSyncCooldown = 4;
+        } else {
+            g_mfg.fifoSyncCooldown = 8;
+        }
+    } else if (curMad <= 0.75) {
+        g_mfg.fifoSyncCooldown = 60;
+    } else {
+        g_mfg.fifoSyncCooldown = 8;
+    }
 }
 
 // ============================================================================
@@ -6233,6 +6761,7 @@ static HRESULT handleRealPresent(
             {
                 std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
                 g_mfg.presentQueueFifo.clear();
+                g_mfg.fifoEpoch++;
                 g_mfg.phaseSkipNextGen = false;
                 g_mfg.phaseInvertStreak = 0;
             }
@@ -6263,6 +6792,7 @@ static HRESULT handleRealPresent(
                 if (newestGenIdx >= 0) {
                     ent = g_mfg.presentQueueFifo[newestGenIdx];
                     g_mfg.presentQueueFifo.erase(g_mfg.presentQueueFifo.begin(), g_mfg.presentQueueFifo.begin() + newestGenIdx + 1);
+                    g_mfg.fifoEpoch++;
                 } else {
                     ent = {true, 2, -1, 0};
                 }
@@ -6286,24 +6816,28 @@ static HRESULT handleRealPresent(
             fifoLeft = g_mfg.presentQueueFifo.size();
         }
     } else {
+        fifoSyncMaybeResolve();
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         if (!g_mfg.presentQueueFifo.empty()) {
             if (g_mfg.phaseSkipNextGen && g_mfg.presentQueueFifo.front().isGenerated) {
                 // Self-heal inverted G0/R FIFO phase in 1 frame WITHOUT shifting extraRing 1 base frame behind G0:
                 // Prev call was AMD's G0(k) (popped {false, k-1}); THIS call is AMD's R(k), while front() is {true, k}, {false, k}.
-                // Discard the already-completing {true, k}/{false, k} pair (and any older extra pairs so size <= 2)
-                // so the very next G0(k+1) pops {true, k+1, slot=k+1} in exact 1:1 lock (fifo=1 on GEN, fifo=2 on REAL)!
+                // On HUD-Fix deep-FIFO titles, discard ONLY the single inverted {true, k}/{false, k} pair so live
+                // buffered pairs are preserved; on non-HUD-Fix games, drain down to <= 2 as in v1.5.6.
                 g_mfg.phaseSkipNextGen = false;
                 g_mfg.presentQueueFifo.pop_front();
                 if (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated) {
                     g_mfg.presentQueueFifo.pop_front();
                 }
-                while (g_mfg.presentQueueFifo.size() > 2 && g_mfg.presentQueueFifo.front().isGenerated) {
-                    g_mfg.presentQueueFifo.pop_front();
-                    if (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated) {
+                if (!hudFixWanted()) {
+                    while (g_mfg.presentQueueFifo.size() > 2 && g_mfg.presentQueueFifo.front().isGenerated) {
                         g_mfg.presentQueueFifo.pop_front();
+                        if (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated) {
+                            g_mfg.presentQueueFifo.pop_front();
+                        }
                     }
                 }
+                g_mfg.fifoEpoch++;
                 g_mfg.pacerPhaseFixCount.fetch_add(1, std::memory_order_relaxed);
             } else {
                 ent = g_mfg.presentQueueFifo.front();
@@ -6433,6 +6967,7 @@ static HRESULT handleRealPresent(
         UINT idx0 = sc4->GetCurrentBackBufferIndex();
         ID3D12Resource* bb0 = nullptr;
         if (SUCCEEDED(sc4->GetBuffer(idx0, IID_PPV_ARGS(&bb0))) && bb0 && ensurePresentCmd(bb0)) {
+            fifoSyncMaybeCapture(bb0, ent.ringSlot);
             submitHudFix(bb0, ent.ringSlot, ent.extraCnt);
             if (needOverlay) {
                 submitSubFrameBlitAsync(bb0, nullptr, D3D12_RESOURCE_STATE_COMMON, true, true);
@@ -6441,6 +6976,8 @@ static HRESULT handleRealPresent(
                 if (diagCaptureCenterPatch(bb0, 1)) {
                     g_mfg.diagPixPhase = 2;
                     g_mfg.diagPixHaveG1 = false;
+                    g_mfg.diagPixHaveRaw = (ent.ringSlot >= 0 && ent.ringSlot < RING_SLOTS && g_mfg.g0RawRing[ent.ringSlot] && g_mfg.g0RawFilled[ent.ringSlot].load(std::memory_order_acquire))
+                        ? diagCaptureCenterPatch(g_mfg.g0RawRing[ent.ringSlot], 4, D3D12_RESOURCE_STATE_COMMON) : false;
                     g_mfg.diagPixMult = mult;
                 }
             }
@@ -6461,6 +6998,11 @@ static HRESULT handleRealPresent(
                 // Place G0 cleanly at tAnchor + 1/N * T_base (eliminates 0.6ms R->G0 clump & gives GPU subDtMs head start!)
                 hybridWaitUntil(directAnchorQpc + subTicks, std::clamp(subDtMs * 1.10, 0.5, 25.0));
             }
+            Al2Source al2Src = Al2Source::None;
+            void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true);
+            if (al2Ext && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
+                markAmdAntiLag2InterpolatedG0(al2Ext, al2Src);
+            }
             LARGE_INTEGER c0{}, c1{};
             QueryPerformanceCounter(&c0);
             HRESULT hr = presentSubFrame(subFlags);
@@ -6474,7 +7016,6 @@ static HRESULT handleRealPresent(
             };
 
             double origMidMaxMs = 0.0, origLMs = 0.0;
-            void* al2Ext = resolveAmdAntiLag2Ext(sc);
             UINT64 g1PaceFv = 0;
             int64_t g1SigQpc = 0;
             int64_t effAnchorQpc = directMode ? (directAnchorQpc + subTicks) : tG0.QuadPart;
@@ -6612,7 +7153,7 @@ static HRESULT handleRealPresent(
                 }
                 if (!canContinue()) break;
 
-                if (al2Ext) markAmdAntiLag2ExtraSubFrame(al2Ext);
+                if (al2Ext) markAmdAntiLag2ExtraSubFrame(al2Ext, al2Src);
                 if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 2 + e, mult);
                 if (e == 0 && ent.extraCnt >= 2 && g_mfg.paceFence && g_mfg.paceFenceG1Evt) {
                     g1PaceFv = ++g_mfg.paceFenceSeq;
@@ -6738,6 +7279,7 @@ static HRESULT handleRealPresent(
                         if (diagCaptureCenterPatch(bb, 0)) {
                             g_mfg.diagPixPhase = 1;
                             g_mfg.diagPixHaveG1 = false;
+                            g_mfg.diagPixHaveRaw = false;
                             g_mfg.diagPixMult = ent.mult;
                         }
                     }
@@ -6746,6 +7288,7 @@ static HRESULT handleRealPresent(
                     if (diagCaptureCenterPatch(bb, 1)) {
                         g_mfg.diagPixPhase = 2;
                         g_mfg.diagPixHaveG1 = false;
+                        g_mfg.diagPixHaveRaw = false;
                         g_mfg.diagPixMult = ent.mult;
                     }
                 }
@@ -6760,7 +7303,7 @@ static HRESULT handleRealPresent(
         diagRecordPresent(sc, ent.isGenerated ? 1 : 0, ent.mult);
     }
     if (fgActive && ent.mult <= 2 && sc != g_mfg.al2NegCachedSc) {
-        resolveAmdAntiLag2Ext(sc);
+        resolveAmdAntiLag2Ext(sc, nullptr, false);
     }
 
     LARGE_INTEGER r0{}, r1{};
@@ -7609,6 +8152,7 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
             {
                 std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
                 g_mfg.presentQueueFifo.clear();
+                g_mfg.fifoEpoch++;
             }
             g_mfg.directPendingGenBb.store(nullptr, std::memory_order_release);
             g_mfg.directHaveGenFenceForReal.store(false, std::memory_order_release);
@@ -7663,6 +8207,7 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
                 if (newestGenIdx >= 0) {
                     ent = g_mfg.presentQueueFifo[newestGenIdx];
                     g_mfg.presentQueueFifo.erase(g_mfg.presentQueueFifo.begin(), g_mfg.presentQueueFifo.begin() + newestGenIdx + 1);
+                    g_mfg.fifoEpoch++;
                 } else {
                     ent = {true, 2, -1, 0};
                 }
@@ -8693,22 +9238,25 @@ static uint32_t dispatchFrameGenMfg(
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         if (fgJustResumed) {
             g_mfg.presentQueueFifo.clear();
+            g_mfg.fifoEpoch++;
             g_mfg.phaseSkipNextGen = false;
             g_mfg.phaseInvertStreak = 0;
         }
         // Strip any stale FG=OFF/warmup {false, 1} entries at the front so extraRing[slot] stays 1:1 locked to realSC->Present()!
         while (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated && g_mfg.presentQueueFifo.front().mult <= 1) {
             g_mfg.presentQueueFifo.pop_front();
+            g_mfg.fifoEpoch++;
         }
-        // Cap at <= 3 base frames (6 entries, supporting games like Pragmata that invoke ffxDispatch 1 frame ahead of proxySC->Present)
-        // while trimming ONLY whole {true, false} pairs so phase can NEVER invert!
-        while (g_mfg.presentQueueFifo.size() >= 6) {
+        // Cap at <= (RING_SLOTS - 1) base frames so games with 3+ buffered frames in FfxSwapChain (e.g. Hogwarts Legacy)
+        // never trim a live unpresented pair from the front and desync extraRing[slot] / g0RawRing[slot] from bb0!
+        while (g_mfg.presentQueueFifo.size() >= (size_t)((RING_SLOTS - 1) * 2)) {
             if (g_mfg.presentQueueFifo.front().isGenerated) {
                 g_mfg.presentQueueFifo.pop_front();
                 if (!g_mfg.presentQueueFifo.empty()) g_mfg.presentQueueFifo.pop_front();
             } else {
                 g_mfg.presentQueueFifo.erase(g_mfg.presentQueueFifo.begin() + 1, g_mfg.presentQueueFifo.begin() + 3);
             }
+            g_mfg.fifoEpoch++;
         }
         g_mfg.presentQueueFifo.push_back({true,  m, sl, ex});
         g_mfg.presentQueueFifo.push_back({false, m, -1, 0});

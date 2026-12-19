@@ -1,6 +1,6 @@
-// NoExcuse v1.5.5.4 Cross-Engine DX12 Stress, Edge-Case & Conformance Test Suite
-// Runs 11 isolated engine-simulation scenarios on real AMD DX12 hardware (RX 7800 XT)
-// without modifying v1.5.5.4 DLL sources. Each case runs in an isolated child process
+// NoExcuse-FG Cross-Engine DX12 Stress, Edge-Case & Conformance Test Suite
+// Runs isolated engine-simulation scenarios (Cases 1-18) on real DX12 hardware
+// without modifying wrapper DLL sources. Each case runs in an isolated child process
 // so even Access Violations (0xC0000005) or TDRs are caught and reported cleanly.
 
 #define WIN32_LEAN_AND_MEAN
@@ -1612,6 +1612,68 @@ static int case_depth_aware_disocclusion_4x() {
     return (failed || FAILED(devRem) || !depthAct || !boundZ || !fgSolid || bleedPx > totalBand / 10) ? 25 : 0;
 }
 
+// =========================================================================
+// CASE 18: Hogwarts Legacy deep-FIFO HUD-Fix + 8-slot ring + hitch stability (4x)
+// Verifies:
+//   - RING_SLOTS=8 allocates 8x2 extra ring buffers lazily
+//   - presentCallback activates fused 1-dispatch HUD-FIX cleanly
+//   - 55 ms game-side traversal hitch does not trigger device removal or stall
+//   - Direct IAmdExtAntiLagApi fallback does NOT poison al2Tags (al2Tags=0)
+// =========================================================================
+static uint32_t noopPresentCb(const void*, void*) { return 0; }
+
+static int case_hogwarts_hudfix_ring8_sync_4x() {
+    writeIni("[Settings]\nFrameGenMode=4\nAutoVrrCap=2\nHudFix=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    std::vector<uint8_t> bb((size_t)W * H * 4);
+    bool presentFailed = false;
+    for (int f = 1; f <= 35; ++f) {
+        const uint8_t v = (uint8_t)(40 + ((f * 7) % 180));
+        for (size_t i = 0; i < (size_t)W * H; ++i) {
+            bb[i * 4 + 0] = v;
+            bb[i * 4 + 1] = (uint8_t)(v / 2);
+            bb[i * 4 + 2] = (uint8_t)(255 - v);
+            bb[i * 4 + 3] = 255;
+        }
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.presentCallback = (void*)noopPresentCb;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, (uint64_t)f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(f == 15 ? 55 : 10);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasRing8   = (log.find("Allocated 8x2 ring buffers lazily") != std::string::npos);
+    const bool hasHudFix  = (log.find("HUD-FIX: ACTIVE") != std::string::npos);
+    const bool hasLive4x  = (log.find("MFG LIVE 4x") != std::string::npos);
+    const bool hasAl2Zero = (log.find("al2Tags=0)") != std::string::npos);
+    printf("[CASE18 hogwarts_hudfix_ring8_sync_4x] fgCb=%d ring8=%d hudFix=%d live4x=%d al2Zero=%d devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasRing8 ? 1 : 0, hasHudFix ? 1 : 0, hasLive4x ? 1 : 0, hasAl2Zero ? 1 : 0, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasRing8 || !hasHudFix || !hasLive4x || !hasAl2Zero) ? 26 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -1657,6 +1719,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "got_hudless_6x_pacing") == 0)          return case_got_hudless_6x_pacing();
         if (strcmp(c, "standalone_direct_sc_larp_4x") == 0)   return case_standalone_direct_sc_larp_4x();
         if (strcmp(c, "depth_aware_disocclusion_4x") == 0)    return case_depth_aware_disocclusion_4x();
+        if (strcmp(c, "hogwarts_hudfix_ring8_sync_4x") == 0)  return case_hogwarts_hudfix_ring8_sync_4x();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -1680,9 +1743,10 @@ int main(int argc, char** argv) {
         "cp2077_async_broken_hudless_6x",
         "got_hudless_6x_pacing",
         "standalone_direct_sc_larp_4x",
-        "depth_aware_disocclusion_4x"
+        "depth_aware_disocclusion_4x",
+        "hogwarts_hudfix_ring8_sync_4x"
     };
-    printf("=== NoExcuse v1.5.7.5 Cross-Engine Stress Suite (17 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse v1.5.7.6 Cross-Engine Stress Suite (18 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

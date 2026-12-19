@@ -752,14 +752,14 @@ public:
             m_toastUntilTick = std::max(m_toastUntilTick, GetTickCount64() + 3500ULL);
         }
         const bool trigFpsKey = (m_fpsCounterVk != 0 && m_fpsCounterVk != m_menuVk) && rising(m_fpsCounterVk, m_prevFpsKey);
-        const bool trigF8     = (m_menuVk != VK_F8 && m_fpsCounterVk != VK_F8) && rising(VK_F8, m_prevF8);
+        const bool trigF8     = !disableF9F10QuickSwitch && (m_menuVk != VK_F8 && m_fpsCounterVk != VK_F8) && rising(VK_F8, m_prevF8);
         if (trigFpsKey || trigF8) {
             m_compactBadge = !m_compactBadge;
         }
 
         // Global quick-switch hotkeys (work even with menu closed, showing 2.8s toast)
         // F12=DFG, F9=2X, F10=3X, F11=4X, Shift+F10=5X, Shift+F11=6X
-        // On hosts that bind F9/F10 to their own HUD/settings menu (e.g. larp.exe), keep F9/F10 untouched.
+        // On hosts that bind F8/F9/F10 to their own camera/HUD/settings menu (e.g. larp.exe, vodka.exe), keep F8/F9/F10 untouched.
         const bool trigF12 = (m_menuVk != VK_F12 && m_fpsCounterVk != VK_F12) && rising(VK_F12, m_prevF12);
         const bool trigF9  = !disableF9F10QuickSwitch && (m_menuVk != VK_F9  && m_fpsCounterVk != VK_F9)  && rising(VK_F9,  m_prevF9);
         const bool trigF10 = !disableF9F10QuickSwitch && (m_menuVk != VK_F10 && m_fpsCounterVk != VK_F10) && rising(VK_F10, m_prevF10);
