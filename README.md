@@ -7,6 +7,9 @@
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20DX12-0078D6)](README.md)
 
+> [!IMPORTANT]
+> **License (Source-Available — All Rights Reserved):** Building from source for your own **personal use is allowed**. Redistributing the source code, modified versions, or compiled binaries is **prohibited**. See [LICENSE](LICENSE) for full terms.
+
 **NoExcuse** (`noexcuse-fg`) brings AMD FSR 4.0.2 Machine-Learning Frame Generation and smooth **`Auto` / `2×–6×` Multi-Frame Generation** to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean in-game `[Home]` menu and one-click installer.
 
 > [!NOTE]
