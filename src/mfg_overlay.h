@@ -390,7 +390,7 @@ private:
 };
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 504;
+static constexpr UINT OVERLAY_MAX_H = 640;
 static_assert(ModernOverlayCanvas::MAX_W == (int)OVERLAY_MAX_W && ModernOverlayCanvas::MAX_H == (int)OVERLAY_MAX_H,
               "ModernOverlayCanvas MAX_W/MAX_H must match OVERLAY_MAX_W/OVERLAY_MAX_H");
 static constexpr UINT OVERLAY_POS_X = 24;
@@ -779,18 +779,17 @@ public:
         }
 
         if (m_menuOpen && !menuJustOpened) {
-            const bool srAvail      = probeSrAvailable();
-            const bool srSharpAvail = isSrSharpAvailable();
+            probeSrMenu();
+            const int srCount       = getSrMenuRowCount();
             const int depthRowIdx   = canLiveScale ? 4 : 3;
             const int fgGuardRowIdx = canLiveScale ? 5 : 4;
-            const int srRowIdx      = fgGuardRowIdx + 1;
-            const int srSharpRowIdx = srAvail ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
-            const int themeRowIdx   = (srAvail ? 1 : 0) + (srSharpAvail ? 1 : 0) + fgGuardRowIdx + 1;
+            const int srRowBase     = fgGuardRowIdx + 1;
+            const int themeRowIdx   = srRowBase + srCount;
             const int numRowsNav    = themeRowIdx + 1;
 
-            // Live mouse hover tracking for SR pills, RCAS controls, multiplier EFF/SET badge, and header backend badge
-            m_srHover = -1;
-            m_srSharpHover = -1;
+            // Live mouse hover tracking for generic SR rows, multiplier EFF/SET badge, and header backend badge
+            m_srHoverRow = -1;
+            m_srHoverSub = -1;
             m_multHover = false;
             m_hdrBadgeHover = false;
             if (gameHwnd && m_hasModernHitMap) {
@@ -798,15 +797,22 @@ public:
                 if (GetCursorPos(&hpt) && ScreenToClient(gameHwnd, &hpt)) {
                     int hlx = hpt.x - (int)OVERLAY_POS_X;
                     int hly = hpt.y - (int)OVERLAY_POS_Y;
-                    if (srAvail) {
-                        if (m_hitMap.srModePill[0].hit(hlx, hly)) m_srHover = 0;
-                        else if (m_hitMap.srModePill[1].hit(hlx, hly)) m_srHover = 1;
-                    }
-                    if (srSharpAvail) {
-                        if (m_hitMap.srSharpDec.hit(hlx, hly)) m_srSharpHover = 0;
-                        else if (m_hitMap.srSharpInc.hit(hlx, hly)) m_srSharpHover = 1;
-                        else if (m_hitMap.srSharpAuto.hit(hlx, hly)) m_srSharpHover = 2;
-                        else if (m_hitMap.srSharpVal.hit(hlx, hly)) m_srSharpHover = 3;
+                    const int hitSrCount = std::clamp(m_hitMap.srRowCount, 0, NE_SR_MENU_MAX_ROWS);
+                    for (int r = 0; r < hitSrCount && m_srHoverRow < 0; ++r) {
+                        const UiHitMap::SrRowHit& rh = m_hitMap.srRows[r];
+                        if (rh.kind == NE_MENU_KIND_SEGMENTS) {
+                            const int oc = std::clamp(rh.optCount, 0, 4);
+                            for (int i = 0; i < oc; ++i) {
+                                if (rh.optPill[i].hit(hlx, hly)) { m_srHoverRow = r; m_srHoverSub = i; break; }
+                            }
+                        } else if (rh.kind == NE_MENU_KIND_STEPPER) {
+                            if (rh.dec.hit(hlx, hly))        { m_srHoverRow = r; m_srHoverSub = 0; }
+                            else if (rh.inc.hit(hlx, hly))   { m_srHoverRow = r; m_srHoverSub = 1; }
+                            else if (rh.reset.hit(hlx, hly)) { m_srHoverRow = r; m_srHoverSub = 2; }
+                            else if (rh.val.hit(hlx, hly))   { m_srHoverRow = r; m_srHoverSub = 3; }
+                        } else if (rh.kind == NE_MENU_KIND_TOGGLE) {
+                            if (rh.toggleRow.hit(hlx, hly))  { m_srHoverRow = r; m_srHoverSub = 0; }
+                        }
                     }
                     m_multHover     = m_hitMap.multBadge.hit(hlx, hly);
                     m_hdrBadgeHover = m_hitMap.hdrBadge.hit(hlx, hly);
@@ -904,38 +910,57 @@ public:
                             cfg.fgGuard = !cfg.fgGuard;
                             changed = true; handled = true;
                         }
-                        if (!handled && srAvail) {
-                            for (int i = 0; i < 2; i++) {
-                                if (m_hitMap.srModePill[i].hit(lx, ly)) {
-                                    commitTyping(changed);
-                                    m_selectedRow = srRowIdx;
-                                    if (getSrMode() != i) { setSrMode(i); m_toastUntilTick = GetTickCount64() + 2600ULL; }
-                                    handled = true; break;
+                        if (!handled) {
+                            const int hitSrCount = std::clamp(m_hitMap.srRowCount, 0, NE_SR_MENU_MAX_ROWS);
+                            for (int r = 0; r < hitSrCount && !handled; ++r) {
+                                const UiHitMap::SrRowHit& rh = m_hitMap.srRows[r];
+                                bool wantToast = false;
+                                if (rh.kind == NE_MENU_KIND_SEGMENTS) {
+                                    const int oc = std::clamp(rh.optCount, 0, 4);
+                                    for (int i = 0; i < oc; ++i) {
+                                        if (rh.optPill[i].hit(lx, ly)) {
+                                            commitTyping(changed);
+                                            m_selectedRow = srRowBase + r;
+                                            if (invokeSrMenuAction(r, NE_MENU_ACT_SELECT_OPT, i, &wantToast) && wantToast)
+                                                m_toastUntilTick = GetTickCount64() + 2600ULL;
+                                            handled = true; break;
+                                        }
+                                    }
+                                } else if (rh.kind == NE_MENU_KIND_STEPPER) {
+                                    if (rh.dec.hit(lx, ly)) {
+                                        commitTyping(changed);
+                                        m_selectedRow = srRowBase + r;
+                                        if (invokeSrMenuAction(r, NE_MENU_ACT_LEFT, 0, &wantToast) && wantToast)
+                                            m_toastUntilTick = GetTickCount64() + 2600ULL;
+                                        handled = true;
+                                    } else if (rh.inc.hit(lx, ly)) {
+                                        commitTyping(changed);
+                                        m_selectedRow = srRowBase + r;
+                                        if (invokeSrMenuAction(r, NE_MENU_ACT_RIGHT, 0, &wantToast) && wantToast)
+                                            m_toastUntilTick = GetTickCount64() + 2600ULL;
+                                        handled = true;
+                                    } else if (rh.reset.hit(lx, ly)) {
+                                        commitTyping(changed);
+                                        m_selectedRow = srRowBase + r;
+                                        if (invokeSrMenuAction(r, NE_MENU_ACT_RESET, 0, &wantToast) && wantToast)
+                                            m_toastUntilTick = GetTickCount64() + 2600ULL;
+                                        handled = true;
+                                    } else if (rh.val.hit(lx, ly)) {
+                                        commitTyping(changed);
+                                        m_selectedRow = srRowBase + r;
+                                        if (invokeSrMenuAction(r, NE_MENU_ACT_ENTER, 1, &wantToast) && wantToast)
+                                            m_toastUntilTick = GetTickCount64() + 2600ULL;
+                                        handled = true;
+                                    }
+                                } else if (rh.kind == NE_MENU_KIND_TOGGLE) {
+                                    if (rh.toggleRow.hit(lx, ly)) {
+                                        commitTyping(changed);
+                                        m_selectedRow = srRowBase + r;
+                                        if (invokeSrMenuAction(r, NE_MENU_ACT_ENTER, 1, &wantToast) && wantToast)
+                                            m_toastUntilTick = GetTickCount64() + 2600ULL;
+                                        handled = true;
+                                    }
                                 }
-                            }
-                        }
-                        if (!handled && srSharpAvail) {
-                            if (m_hitMap.srSharpDec.hit(lx, ly)) {
-                                commitTyping(changed);
-                                m_selectedRow = srSharpRowIdx;
-                                setSrSharpness(stepSrSharpness(getSrSharpness(), -1));
-                                handled = true;
-                            } else if (m_hitMap.srSharpInc.hit(lx, ly)) {
-                                commitTyping(changed);
-                                m_selectedRow = srSharpRowIdx;
-                                setSrSharpness(stepSrSharpness(getSrSharpness(), +1));
-                                handled = true;
-                            } else if (m_hitMap.srSharpAuto.hit(lx, ly)) {
-                                commitTyping(changed);
-                                m_selectedRow = srSharpRowIdx;
-                                setSrSharpness(-1);
-                                handled = true;
-                            } else if (m_hitMap.srSharpVal.hit(lx, ly)) {
-                                commitTyping(changed);
-                                m_selectedRow = srSharpRowIdx;
-                                int curSh = getSrSharpness();
-                                setSrSharpness((curSh < 0) ? 0 : ((curSh == 0) ? 30 : -1));
-                                handled = true;
                             }
                         }
                         if (!handled && m_hitMap.themePrev.hit(lx, ly)) {
@@ -1171,23 +1196,17 @@ public:
                 } else if (pressedDigit == 1) {
                     if (!cfg.fgGuard) { cfg.fgGuard = true; changed = true; }
                 }
-            } else if (srAvail && m_selectedRow == srRowIdx) {
-                // Dedicated live NoExcuse-SR mode switcher (0=Exact, 1=Turbo; persists to noexcuse_sr.ini)
-                int curSr = getSrMode();
-                int nextSr = curSr;
-                if (trigLeft || trigRight || trigEnter) nextSr = (curSr == 0) ? 1 : 0;
-                else if (pressedDigit == 1) nextSr = 0;
-                else if (pressedDigit == 2) nextSr = 1;
-                if (nextSr != curSr) {
-                    setSrMode(nextSr);
+            } else if (srCount > 0 && m_selectedRow >= srRowBase && m_selectedRow < srRowBase + srCount) {
+                const int rIdx = m_selectedRow - srRowBase;
+                bool wantToast = false;
+                bool didChange = false;
+                if (trigLeft)              didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_LEFT,  0, &wantToast);
+                else if (trigRight)        didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_RIGHT, 0, &wantToast);
+                else if (trigEnter)        didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_ENTER, 0, &wantToast);
+                else if (pressedDigit >= 0) didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_DIGIT, pressedDigit, &wantToast);
+                if (didChange && wantToast) {
                     m_toastUntilTick = GetTickCount64() + 2600ULL;
                 }
-            } else if (srSharpAvail && m_selectedRow == srSharpRowIdx) {
-                int curSh = getSrSharpness();
-                if (trigLeft) setSrSharpness(stepSrSharpness(curSh, -1));
-                else if (trigRight) setSrSharpness(stepSrSharpness(curSh, +1));
-                else if (trigEnter) setSrSharpness((curSh < 0) ? 0 : -1);
-                else if (pressedDigit == 0) setSrSharpness(0);
             } else if (m_selectedRow == themeRowIdx) {
                 // Dedicated live Overlay Theme selector (all GPUs, 0.0ms instant apply + saved to INI)
                 int curTh = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
@@ -1246,7 +1265,7 @@ public:
 
         D3D12_RESOURCE_DESC bbDesc = backBuffer->GetDesc();
         m_lastDispW = (uint32_t)bbDesc.Width;
-        if (bbDesc.Width < OVERLAY_POS_X + OVERLAY_MAX_W + 4 || bbDesc.Height < OVERLAY_POS_Y + OVERLAY_MAX_H + 4) return;
+        if (bbDesc.Width < OVERLAY_POS_X + 64 || bbDesc.Height < OVERLAY_POS_Y + 32) return;
 
         DXGI_FORMAT uavFmt = stripSrgb(bbDesc.Format);
         if (!isSupportedUavFormat(uavFmt)) return;
@@ -1269,16 +1288,12 @@ public:
         const bool showLiveProfToast    = !showLogToast && !showBenchToast && !showPackMissingToast && canLiveScale && (nowTick < m_restartToastUntilTick);
         const bool compact = !m_menuOpen;
         const int  themeIdx = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
-        const bool srAvail      = probeSrAvailable();
-        const bool srSharpAvail = isSrSharpAvailable();
-        const int  srCurMode    = srAvail ? getSrMode() : 0;
-        const int  srCurSharp   = srSharpAvail ? getSrSharpness() : -1;
-        const int  srGameSharp  = srSharpAvail ? getSrGameSharpness() : -1;
+        probeSrMenu();
+        const int  srCount       = getSrMenuRowCount();
         const int  depthRowIdx   = canLiveScale ? 4 : 3;
         const int  fgGuardRowIdx = canLiveScale ? 5 : 4;
-        const int  srRowIdx      = fgGuardRowIdx + 1;
-        const int  srSharpRowIdx = srAvail ? (srRowIdx + 1) : (fgGuardRowIdx + 1);
-        const int  themeRowIdx   = (srAvail ? 1 : 0) + (srSharpAvail ? 1 : 0) + fgGuardRowIdx + 1;
+        const int  srRowBase     = fgGuardRowIdx + 1;
+        const int  themeRowIdx   = srRowBase + srCount;
         UINT pw = compact
             ? ((showLogToast || showBenchToast || showPackMissingToast || showLiveProfToast) ? 448u
               : (benchRec ? 416u
@@ -1355,13 +1370,15 @@ public:
             mp.dfgTargetFps = cfg.dfgTargetFps;
             mp.depthAware = cfg.depthAware;
             mp.fgGuard = cfg.fgGuard;
-            mp.srAvailable = srAvail;
-            mp.srMode = srCurMode;
-            mp.srHover = m_menuOpen ? m_srHover : -1;
-            mp.srSharpAvailable = srSharpAvail;
-            mp.srSharpness = srCurSharp;
-            mp.srGameSharpness = srGameSharp;
-            mp.srSharpHover = m_menuOpen ? m_srSharpHover : -1;
+            mp.srRowCount = 0;
+            for (int r = 0; r < srCount && r < NE_SR_MENU_MAX_ROWS; ++r) {
+                const int hoverSub = (m_menuOpen && m_srHoverRow == r) ? m_srHoverSub : -1;
+                if (getSrMenuRow(r, hoverSub, mp.srRows[mp.srRowCount])) {
+                    mp.srRowCount++;
+                }
+            }
+            mp.srHoverRow = m_menuOpen ? m_srHoverRow : -1;
+            mp.srHoverSub = m_menuOpen ? m_srHoverSub : -1;
             mp.multHover = m_menuOpen && m_multHover;
             mp.hdrBadgeHover = m_menuOpen && m_hdrBadgeHover;
             mp.isTyping = m_isTyping;
@@ -1410,6 +1427,8 @@ public:
             m_hasModernHitMap = false;
             m_uiValid = false;
         }
+
+        if (bbDesc.Width < OVERLAY_POS_X + pw + 4 || bbDesc.Height < OVERLAY_POS_Y + ph + 4) return;
 
         OverlayCB cb = {};
         cb.panelW = pw;
@@ -1599,16 +1618,17 @@ public:
             } else if (m_selectedRow == fgGuardRowIdx) {
                 snprintf(line, sizeof(line), "[L/R/ENTER] FG GUARD: [%s]  (HEAD + WHIP PROTECTION)", cfg.fgGuard ? "ON" : "OFF");
                 writeRow(cb, 9u + rOff, line);
-            } else if (srAvail && m_selectedRow == srRowIdx) {
-                snprintf(line, sizeof(line), "[L/R/ENTER] NOEXCUSE-SR: [%s]  (FSR4+ >STOCK FP8 / FSR4- PERF)", srCurMode ? "FSR4-" : "FSR4+");
-                writeRow(cb, 9u + rOff, line);
-            } else if (srSharpAvail && m_selectedRow == srSharpRowIdx) {
-                char shBuf[24];
-                if (srCurSharp < 0) snprintf(shBuf, sizeof(shBuf), "AUTO");
-                else if (srCurSharp == 0) snprintf(shBuf, sizeof(shBuf), "OFF");
-                else snprintf(shBuf, sizeof(shBuf), "%d%%", srCurSharp);
-                snprintf(line, sizeof(line), "[L/R/ENTER] FSR RCAS SHARPNESS: [%s] (GAME:%d%%)", shBuf, srGameSharp < 0 ? 0 : srGameSharp);
-                writeRow(cb, 9u + rOff, line);
+            } else if (srCount > 0 && m_selectedRow >= srRowBase && m_selectedRow < srRowBase + srCount) {
+                NoExcuseMenuRowV1 srRow{};
+                if (getSrMenuRow(m_selectedRow - srRowBase, -1, srRow)) {
+                    if (srRow.kind == NE_MENU_KIND_SEGMENTS && srRow.optCount > 0) {
+                        int ai = std::clamp(srRow.activeOpt, 0, srRow.optCount - 1);
+                        snprintf(line, sizeof(line), "[L/R/ENTER] %s: [%s]  %s", srRow.label, srRow.optLabels[ai], srRow.tooltip);
+                    } else {
+                        snprintf(line, sizeof(line), "[L/R/ENTER] %s: [%s]  %s", srRow.label, srRow.valueText, srRow.tooltip);
+                    }
+                    writeRow(cb, 9u + rOff, line);
+                }
             } else if (m_selectedRow == themeRowIdx) {
                 writeRow(cb, 9u + rOff, "[L/R/1-6] THEME: 1:CLASSIC 2:FLUENT 3:TACTICAL 4:MINIMAL 5:COMPACT 6:VICE");
             } else {
@@ -1784,21 +1804,30 @@ private:
     uint64_t        m_lastPollTick = 0;
     uint64_t        m_initFailTick = 0;
 
-    // Dynamic late-bound bridge to NoExcuse-SR (zero coupling when NoExcuse-SR is not installed!)
+    // Dynamic late-bound bridge to NoExcuse-SR (generic v1 menu ABI with legacy v2.1.0-v2.1.2 fallback)
     typedef int (*PFN_SrInt)();
     typedef int (*PFN_SrSet)(int);
-    uint64_t        m_srLastProbeTick = 0;
-    bool            m_srCachedAvail = false;
-    bool            m_srSharpCachedAvail = false;
-    int             m_srHover = -1;
-    int             m_srSharpHover = -1;
-    bool            m_multHover = false;
-    bool            m_hdrBadgeHover = false;
-    PFN_SrInt       m_pSrGetMode = nullptr;
-    PFN_SrSet       m_pSrSetMode = nullptr;
-    PFN_SrInt       m_pSrGetSharp = nullptr;
-    PFN_SrSet       m_pSrSetSharp = nullptr;
-    PFN_SrInt       m_pSrGetGameSharp = nullptr;
+    typedef int (*PFN_SrMenuGetCount)();
+    typedef int (*PFN_SrMenuGetRow)(int, int, NoExcuseMenuRowV1*);
+    typedef int (*PFN_SrMenuAction)(int, int, int);
+    enum SrApiMode { SR_API_NONE = 0, SR_API_GENERIC = 1, SR_API_LEGACY = 2 };
+
+    uint64_t           m_srLastProbeTick = 0;
+    SrApiMode          m_srApiMode = SR_API_NONE;
+    bool               m_srCachedAvail = false;
+    bool               m_srSharpCachedAvail = false;
+    int                m_srHoverRow = -1;
+    int                m_srHoverSub = -1;
+    bool               m_multHover = false;
+    bool               m_hdrBadgeHover = false;
+    PFN_SrMenuGetCount m_pSrMenuGetCount = nullptr;
+    PFN_SrMenuGetRow   m_pSrMenuGetRow = nullptr;
+    PFN_SrMenuAction   m_pSrMenuAction = nullptr;
+    PFN_SrInt          m_pSrGetMode = nullptr;
+    PFN_SrSet          m_pSrSetMode = nullptr;
+    PFN_SrInt          m_pSrGetSharp = nullptr;
+    PFN_SrSet          m_pSrSetSharp = nullptr;
+    PFN_SrInt          m_pSrGetGameSharp = nullptr;
 
     static int stepSrSharpness(int cur, int dir) {
         if (dir > 0) {
@@ -1811,42 +1840,169 @@ private:
         }
     }
 
-    bool probeSrAvailable() {
+    static void sanitizeSrRow(NoExcuseMenuRowV1& r) {
+        r.label[sizeof(r.label) - 1] = '\0';
+        r.valueText[sizeof(r.valueText) - 1] = '\0';
+        r.resetLabel[sizeof(r.resetLabel) - 1] = '\0';
+        r.optCount = std::clamp(r.optCount, 0, 4);
+        for (int i = 0; i < 4; ++i) r.optLabels[i][sizeof(r.optLabels[i]) - 1] = '\0';
+        r.tooltip[sizeof(r.tooltip) - 1] = '\0';
+    }
+
+    void probeSrMenu() {
         uint64_t now = GetTickCount64();
-        if (m_srLastProbeTick != 0 && (now - m_srLastProbeTick) < 400ULL) return m_srCachedAvail;
+        if (m_srLastProbeTick != 0 && (now - m_srLastProbeTick) < 400ULL) return;
         m_srLastProbeTick = now;
-        static const wchar_t* kSrMods[2] = {
+        static const wchar_t* kSrMods[3] = {
             L"amd_fidelityfx_upscaler_dx12.dll",
-            L"amd_fidelityfx_dx12.dll"
+            L"amd_fidelityfx_dx12.dll",
+            L"amd_fidelityfx_loader_dx12.dll"
         };
         for (const wchar_t* modName : kSrMods) {
             HMODULE hm = GetModuleHandleW(modName);
             if (!hm) continue;
-            auto pHas = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_HasTurbo"));
-            auto pGet = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetMode"));
-            auto pSet = reinterpret_cast<PFN_SrSet>(GetProcAddress(hm, "NoExcuseSR_SetMode"));
-            auto pGSh = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetSharpness"));
-            auto pSSh = reinterpret_cast<PFN_SrSet>(GetProcAddress(hm, "NoExcuseSR_SetSharpness"));
+            auto pCnt = reinterpret_cast<PFN_SrMenuGetCount>(GetProcAddress(hm, "NoExcuseSR_MenuGetCount"));
+            auto pRow = reinterpret_cast<PFN_SrMenuGetRow>(GetProcAddress(hm, "NoExcuseSR_MenuGetRow"));
+            auto pAct = reinterpret_cast<PFN_SrMenuAction>(GetProcAddress(hm, "NoExcuseSR_MenuAction"));
+            if (pCnt && pRow && pAct) {
+                m_srApiMode = SR_API_GENERIC;
+                m_pSrMenuGetCount = pCnt; m_pSrMenuGetRow = pRow; m_pSrMenuAction = pAct;
+                m_srCachedAvail = false; m_srSharpCachedAvail = false;
+                m_pSrGetMode = nullptr; m_pSrSetMode = nullptr;
+                m_pSrGetSharp = nullptr; m_pSrSetSharp = nullptr; m_pSrGetGameSharp = nullptr;
+                return;
+            }
+            auto pHas  = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_HasTurbo"));
+            auto pGet  = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetMode"));
+            auto pSet  = reinterpret_cast<PFN_SrSet>(GetProcAddress(hm, "NoExcuseSR_SetMode"));
+            auto pGSh  = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetSharpness"));
+            auto pSSh  = reinterpret_cast<PFN_SrSet>(GetProcAddress(hm, "NoExcuseSR_SetSharpness"));
             auto pGGSh = reinterpret_cast<PFN_SrInt>(GetProcAddress(hm, "NoExcuseSR_GetGameSharpness"));
-            if (pHas && pGet && pSet) {
+            if ((pHas && pGet && pSet) || (pGSh && pSSh)) {
+                m_srApiMode = SR_API_LEGACY;
+                m_pSrMenuGetCount = nullptr; m_pSrMenuGetRow = nullptr; m_pSrMenuAction = nullptr;
                 m_pSrGetMode = pGet; m_pSrSetMode = pSet;
-                m_srCachedAvail = (pHas() != 0);
+                m_srCachedAvail = (pHas && pGet && pSet && pHas() != 0);
                 m_pSrGetSharp = pGSh; m_pSrSetSharp = pSSh; m_pSrGetGameSharp = pGGSh;
                 m_srSharpCachedAvail = (pGSh != nullptr && pSSh != nullptr);
-                return m_srCachedAvail;
+                return;
             }
         }
+        m_srApiMode = SR_API_NONE;
+        m_pSrMenuGetCount = nullptr; m_pSrMenuGetRow = nullptr; m_pSrMenuAction = nullptr;
         m_srCachedAvail = false; m_srSharpCachedAvail = false;
         m_pSrGetMode = nullptr; m_pSrSetMode = nullptr;
         m_pSrGetSharp = nullptr; m_pSrSetSharp = nullptr; m_pSrGetGameSharp = nullptr;
+    }
+
+    int getSrMenuRowCount() const {
+        if (m_srApiMode == SR_API_GENERIC && m_pSrMenuGetCount) {
+            return std::clamp(m_pSrMenuGetCount(), 0, NE_SR_MENU_MAX_ROWS);
+        }
+        if (m_srApiMode == SR_API_LEGACY) {
+            return (m_srCachedAvail ? 1 : 0) + (m_srSharpCachedAvail ? 1 : 0);
+        }
+        return 0;
+    }
+
+    bool getSrMenuRow(int idx, int hoverSub, NoExcuseMenuRowV1& out) const {
+        memset(&out, 0, sizeof(out));
+        out.structSize = sizeof(NoExcuseMenuRowV1);
+        if (m_srApiMode == SR_API_GENERIC && m_pSrMenuGetRow) {
+            if (!m_pSrMenuGetRow(idx, hoverSub, &out)) return false;
+            sanitizeSrRow(out);
+            return true;
+        }
+        if (m_srApiMode == SR_API_LEGACY) {
+            const int rcasIdx = m_srCachedAvail ? 1 : 0;
+            if (m_srCachedAvail && idx == 0) {
+                const int curMode = m_pSrGetMode ? m_pSrGetMode() : 0;
+                const int showSr  = (hoverSub == 0 || hoverSub == 1) ? hoverSub : curMode;
+                out.kind = NE_MENU_KIND_SEGMENTS;
+                snprintf(out.label, sizeof(out.label), "SR Mode");
+                out.optCount = 2;
+                out.activeOpt = curMode;
+                snprintf(out.optLabels[0], sizeof(out.optLabels[0]), "FSR4+");
+                snprintf(out.optLabels[1], sizeof(out.optLabels[1]), "FSR4-");
+                out.accent = (showSr == 1) ? NE_MENU_ACCENT_CYAN : NE_MENU_ACCENT_PINK;
+                out.showToastOnChange = 1;
+                snprintf(out.tooltip, sizeof(out.tooltip), (showSr == 1)
+                    ? "FSR4-: Better Performance (-32%% to -41%% GPU time, flat frametime)"
+                    : "FSR4+: Better than Stock FSR 4 (RDNA 4 FP8), lower GPU time (1080p-4K)");
+                return true;
+            }
+            if (m_srSharpCachedAvail && idx == rcasIdx) {
+                const int curSh  = m_pSrGetSharp ? m_pSrGetSharp() : -1;
+                const int gameSh = m_pSrGetGameSharp ? m_pSrGetGameSharp() : -1;
+                out.kind = NE_MENU_KIND_STEPPER;
+                snprintf(out.label, sizeof(out.label), "RCAS");
+                snprintf(out.resetLabel, sizeof(out.resetLabel), "Auto");
+                out.activeOpt = curSh;
+                out.resetActive = (curSh < 0) ? 1 : 0;
+                out.accent = NE_MENU_ACCENT_GOLD;
+                out.showToastOnChange = 0;
+                if (curSh < 0) {
+                    if (gameSh < 0)       snprintf(out.valueText, sizeof(out.valueText), "Auto");
+                    else if (gameSh == 0) snprintf(out.valueText, sizeof(out.valueText), "Auto (Off)");
+                    else                  snprintf(out.valueText, sizeof(out.valueText), "Auto (%d%%)", gameSh);
+                } else if (curSh == 0) {
+                    snprintf(out.valueText, sizeof(out.valueText), "Off (Forced)");
+                } else {
+                    snprintf(out.valueText, sizeof(out.valueText), "%d%% (RCAS)", curSh);
+                }
+                if (gameSh < 0)       snprintf(out.tooltip, sizeof(out.tooltip), "FSR RCAS (\x04\x05): Pre-HUD sharpening override (Game: waiting...)");
+                else if (gameSh == 0) snprintf(out.tooltip, sizeof(out.tooltip), "FSR RCAS (\x04\x05): Pre-HUD sharpening override (Game sends: OFF)");
+                else                  snprintf(out.tooltip, sizeof(out.tooltip), "FSR RCAS (\x04\x05): Pre-HUD sharpening override (Game sends: %d%%)", gameSh);
+                return true;
+            }
+        }
         return false;
     }
-    bool isSrSharpAvailable() const { return m_srSharpCachedAvail && m_pSrGetSharp && m_pSrSetSharp; }
-    int getSrMode() const { return (m_srCachedAvail && m_pSrGetMode) ? m_pSrGetMode() : 0; }
-    void setSrMode(int m) { if (m_srCachedAvail && m_pSrSetMode) m_pSrSetMode(m); }
-    int getSrSharpness() const { return (m_srSharpCachedAvail && m_pSrGetSharp) ? m_pSrGetSharp() : -1; }
-    void setSrSharpness(int v) { if (m_srSharpCachedAvail && m_pSrSetSharp) m_pSrSetSharp(v); }
-    int getSrGameSharpness() const { return (m_srSharpCachedAvail && m_pSrGetGameSharp) ? m_pSrGetGameSharp() : -1; }
+
+    bool invokeSrMenuAction(int idx, int action, int param, bool* outWantToast = nullptr) {
+        if (outWantToast) *outWantToast = false;
+        if (m_srApiMode == SR_API_GENERIC && m_pSrMenuAction) {
+            uint8_t wantToast = 0;
+            if (m_pSrMenuGetRow) {
+                NoExcuseMenuRowV1 row{};
+                row.structSize = sizeof(NoExcuseMenuRowV1);
+                if (m_pSrMenuGetRow(idx, -1, &row)) wantToast = row.showToastOnChange;
+            }
+            bool changed = (m_pSrMenuAction(idx, action, param) != 0);
+            if (outWantToast && changed && wantToast) *outWantToast = true;
+            return changed;
+        }
+        if (m_srApiMode == SR_API_LEGACY) {
+            const int rcasIdx = m_srCachedAvail ? 1 : 0;
+            if (m_srCachedAvail && idx == 0 && m_pSrGetMode && m_pSrSetMode) {
+                int cur = m_pSrGetMode(), next = cur;
+                if (action == NE_MENU_ACT_LEFT || action == NE_MENU_ACT_RIGHT || action == NE_MENU_ACT_ENTER) next = cur ? 0 : 1;
+                else if (action == NE_MENU_ACT_SELECT_OPT && (param == 0 || param == 1)) next = param;
+                else if (action == NE_MENU_ACT_DIGIT && param == 1) next = 0;
+                else if (action == NE_MENU_ACT_DIGIT && param == 2) next = 1;
+                if (next != cur) {
+                    m_pSrSetMode(next);
+                    if (outWantToast) *outWantToast = true;
+                    return true;
+                }
+                return false;
+            }
+            if (m_srSharpCachedAvail && idx == rcasIdx && m_pSrGetSharp && m_pSrSetSharp) {
+                int cur = m_pSrGetSharp(), next = cur;
+                if (action == NE_MENU_ACT_LEFT)       next = stepSrSharpness(cur, -1);
+                else if (action == NE_MENU_ACT_RIGHT) next = stepSrSharpness(cur, +1);
+                else if (action == NE_MENU_ACT_RESET) next = -1;
+                else if (action == NE_MENU_ACT_ENTER) next = (param != 0) ? ((cur < 0) ? 0 : ((cur == 0) ? 30 : -1)) : ((cur < 0) ? 0 : -1);
+                else if (action == NE_MENU_ACT_DIGIT && param == 0) next = 0;
+                if (next != cur) {
+                    m_pSrSetSharp(next);
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
 
     static uint64_t computeModernCtrlHash(const ModernRenderParams& p) {
         uint64_t h = 14695981039346656037ULL;
@@ -1863,13 +2019,26 @@ private:
             ((uint64_t)(p.showLogToast ? 512 : 0)) | ((uint64_t)(p.showLiveProfToast ? 1024 : 0)) |
             ((uint64_t)(p.showBenchToast ? 2048 : 0)) | ((uint64_t)(p.showPackMissingToast ? 4096 : 0)) |
             ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)) |
-            ((uint64_t)(p.srAvailable ? 32768 : 0)) | ((uint64_t)(p.srMode ? 65536 : 0)) |
-            ((uint64_t)((p.srHover + 2) & 3) << 17) | ((uint64_t)(p.multHover ? 1 : 0) << 19) |
+            ((uint64_t)(p.multHover ? 1 : 0) << 19) |
             ((uint64_t)(p.hdrBadgeHover ? 1 : 0) << 20) | ((uint64_t)(p.isRdna4 ? 1 : 0) << 21));
-        mix((uint64_t)p.srSharpAvailable);
-        mix((uint64_t)p.srSharpness);
-        mix((uint64_t)p.srGameSharpness);
-        mix((uint64_t)p.srSharpHover);
+        mix((uint64_t)p.srRowCount);
+        mix((uint64_t)p.srHoverRow);
+        mix((uint64_t)p.srHoverSub);
+        const int srCnt = std::clamp(p.srRowCount, 0, NE_SR_MENU_MAX_ROWS);
+        for (int r = 0; r < srCnt; ++r) {
+            const NoExcuseMenuRowV1& sr = p.srRows[r];
+            mix((uint64_t)sr.kind);
+            mix((uint64_t)sr.optCount);
+            mix((uint64_t)sr.activeOpt);
+            mix((uint64_t)sr.accent);
+            mix((uint64_t)sr.resetActive);
+            mixStr(sr.label);
+            mixStr(sr.valueText);
+            mixStr(sr.resetLabel);
+            const int oc = std::clamp(sr.optCount, 0, 4);
+            for (int i = 0; i < oc; ++i) mixStr(sr.optLabels[i]);
+            mixStr(sr.tooltip);
+        }
         mix((uint64_t)p.benchFeedState);
         mix((uint64_t)p.selectedMode);
         mix((uint64_t)p.activeMult);

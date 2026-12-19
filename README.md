@@ -10,10 +10,9 @@
 **NoExcuse** (`noexcuse-fg`) brings AMD FSR 4.0.2 Machine-Learning Frame Generation and smooth **`Auto` / `2×–6×` Multi-Frame Generation** to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean in-game `[Home]` menu and one-click installer.
 
 > [!NOTE]
-> **What's New in [`v1.5.7.6`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.6):**
-> - **Hogwarts Legacy Deep-FIFO `HUD-FIX`, Pacing & Translucent UI Fixes:** Expanded the MFG ring buffer from 6 to **8 slots**, raised the FIFO cap to protect deep-buffered `presentCallback` queues (`3+` frames in flight), added a **two-stage zero-hazard `FIFO-SYNC` lock** to auto-recover after loading drops, refined translucent HUD dilation (`nStrong >= 0.06`), hardened hitch-outlier handling in the pacer & EMA (ignoring 1–2 frame spikes while tracking sustained FPS drops), and added safe `proxySC` + direct `IAmdExtAntiLagApi` fallback keepalive without affecting non-AL2 pacing.
-> - **`Vodka` GTA 6 Host Support:** Added `vodka.exe` / `vodka-*` / `vodka_*` (plus `larp-*` / `larp_*`) direct-SwapChain host detection with `VODKA_FG_HUDLESS` support and kept `F8` free alongside `F9`/`F10` so host camera/HUD/menu hotkeys stay untouched.
-> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.7.6` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.6) *(no shader generator changes — reuses existing `v1.5.6–v1.5.7.5` local shader packs immediately with zero re-compilation wait!)*.
+> **What's New in [`v1.5.7.7`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.7):**
+> - **Decoupled Unified `[Home]` Menu (`NoExcuseSR_Menu*` ABI v1):** Replaced hardcoded `SR Mode` / `RCAS` rows with a versioned, data-driven C ABI v1 host (`SEGMENTS`, `STEPPER`, `TOGGLE`, up to 6 dynamic rows, `OVERLAY_MAX_H = 640`). Future **NoExcuse-SR** updates no longer require updating NoExcuse-FG. Full backwards compatibility with `NoExcuse-SR v2.1.0–v2.1.2` is preserved.
+> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.7.7` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.7) *(no shader generator changes — reuses existing `v1.5.6–v1.5.7.6` local shader packs immediately with zero re-compilation wait!)*.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
@@ -40,7 +39,7 @@
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
 
-1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.7.6-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
+1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.7.7-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
 2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
    - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer automatically locates your official AMD FSR 4.0.2 DLL (or guides you to download the official AMD FidelityFX SDK) and prepares your local shader cache once.
    - **Game setup:** Pick your game from the detected list (Steam, Epic, GOG, Xbox, or any folder). Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
@@ -71,9 +70,9 @@ On RDNA 2, press `Home` → `↑` to switch between 4 profiles **live in-game wi
 
 ---
 
-## Verified Real-Game & Latency Benchmarks (Applies to v1.5.7.1 – v1.5.7.6)
+## Verified Real-Game & Latency Benchmarks (Applies to v1.5.7.1 – v1.5.7.7)
 
-All figures below come from verified real-game `F7` benchmark sessions and interleaved synthetic GPU timestamp runs at 2560×1440 @ 240 Hz (`v1.5.7.2–v1.5.7.6` preserve standalone MLFG GPU timings with 0.00 ms delta; full historical & PSNR tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+All figures below come from verified real-game `F7` benchmark sessions and interleaved synthetic GPU timestamp runs at 2560×1440 @ 240 Hz (`v1.5.7.2–v1.5.7.7` preserve standalone MLFG GPU timings with 0.00 ms delta; full historical & PSNR tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 
 ### Combined NoExcuse-SR v2.1.0 + NoExcuse-FG v1.5.7.2 (RX 7800 XT, 2× MLFG 100%, `HUDLess=YES`)
 

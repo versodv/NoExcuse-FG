@@ -12,7 +12,7 @@
 
 ## 1. Hızlı Kurulum (3 Adım — Derleyici Gerekmez)
 
-1. [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) sayfasından **`noexcuse-fg-v1.5.7.6-release.zip`** dosyasını indirin ve bir klasöre çıkarın (ör. `C:\NoExcuse\`).
+1. [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) sayfasından **`noexcuse-fg-v1.5.7.7-release.zip`** dosyasını indirin ve bir klasöre çıkarın (ör. `C:\NoExcuse\`).
 2. **`install_game.bat`** dosyasına çift tıklayın (veya oyun klasörünü üzerine sürükleyin):
    - **İlk kurulum (bilgisayarda 1 kez, otomatik):** RDNA 4 kartlarda shader derlemesini atlar. `v1.5.6` yerel shader paketleri doğrudan yeniden kullanılır (yeniden derleme gerekmez); `v1.5.5.x` ve öncesi tek seferlik ~20 sn yenileme yapar. Mevcut `rdna3_mlfg.ini` dosyanız `ConfigVersion=158` ile güncellenir ve yeni varsayılan **`Vice Sunset`** teması aktif olur (elle seçtiğiniz diğer temalar korunur).
    - **Oyun kurulumu:** Otomatik bulunan listeden oyununuzu seçin (Steam, Epic, GOG, Xbox veya herhangi bir klasör). Orijinal dosyalar yedeklenir; istediğiniz zaman **`uninstall_game.bat`** ile tek tıkla kaldırabilirsiniz.

@@ -1,7 +1,7 @@
-# Technical Architecture (Applies to v1.5.6 – v1.5.7.6)
+# Technical Architecture (Applies to v1.5.6 – v1.5.7.7)
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG `v1.5.6` through `v1.5.7.6`. The core MLFG/MFG compute pipeline has remained unchanged since `v1.5.6` (`v1.5.7` added opt-in Depth-Aware / FG Guard, `v1.5.7.1` hardened Zero-Touch IAT hooking, `v1.5.7.2–v1.5.7.5` added optional `NoExcuse-SR` unified menu interop [Modular + Monolithic `SR Mode` & live `RCAS` sharpness] and overlay UI polish, and `v1.5.7.6` expanded the MFG ring to 8 slots with two-stage `FIFO-SYNC`, hitch-outlier guards, `HUD-FIX` translucent UI tuning, and `vodka.exe` direct-SwapChain host support).
+> **Applies to:** NoExcuse-FG `v1.5.6` through `v1.5.7.7`. The core MLFG/MFG compute pipeline has remained unchanged since `v1.5.6` (`v1.5.7` added opt-in Depth-Aware / FG Guard, `v1.5.7.1` hardened Zero-Touch IAT hooking, `v1.5.7.2–v1.5.7.5` added optional `NoExcuse-SR` unified menu interop [Modular + Monolithic `SR Mode` & live `RCAS` sharpness] and overlay UI polish, `v1.5.7.6` expanded the MFG ring to 8 slots with two-stage `FIFO-SYNC`, hitch-outlier guards, `HUD-FIX` translucent UI tuning, and `vodka.exe` direct-SwapChain host support, and `v1.5.7.7` decoupled the unified `[Home]` menu via the versioned `NoExcuseSR_Menu*` ABI v1 host).
 
 This document explains the core engineering mechanisms behind **NoExcuse-FG** across RDNA 4, RDNA 3 / 3.5, and RDNA 2.
 
