@@ -390,7 +390,7 @@ private:
 };
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 640;
+static constexpr UINT OVERLAY_MAX_H = 672;
 static_assert(ModernOverlayCanvas::MAX_W == (int)OVERLAY_MAX_W && ModernOverlayCanvas::MAX_H == (int)OVERLAY_MAX_H,
               "ModernOverlayCanvas MAX_W/MAX_H must match OVERLAY_MAX_W/OVERLAY_MAX_H");
 static constexpr UINT OVERLAY_POS_X = 24;
@@ -416,6 +416,7 @@ struct OverlaySettings {
     bool themeSync    = true;          // true = sync theme bidirectionally with NoExcuse Launcher
     bool depthAware   = false;         // false=v1.5.6 default, true=opt-in Z-buffer Depth-Aware (cheap)
     bool fgGuard      = false;         // false=v1.5.6 default, true=opt-in Head/Whip FG Protection
+    bool antiGhost    = false;         // false=off (0.00ms), true=opt-in 2X-6X rotor/hair anti-ghosting
 };
 
 struct OverlayCB {
@@ -782,9 +783,10 @@ public:
         if (m_menuOpen && !menuJustOpened) {
             probeSrMenu();
             const int srCount       = getSrMenuRowCount();
-            const int depthRowIdx   = canLiveScale ? 4 : 3;
-            const int fgGuardRowIdx = canLiveScale ? 5 : 4;
-            const int srRowBase     = fgGuardRowIdx + 1;
+            const int depthRowIdx     = canLiveScale ? 4 : 3;
+            const int fgGuardRowIdx   = canLiveScale ? 5 : 4;
+            const int antiGhostRowIdx = fgGuardRowIdx + 1;
+            const int srRowBase       = antiGhostRowIdx + 1;
             const int themeRowIdx   = srRowBase + srCount;
             const int numRowsNav    = themeRowIdx + 1;
 
@@ -909,6 +911,12 @@ public:
                             commitTyping(changed);
                             m_selectedRow = fgGuardRowIdx;
                             cfg.fgGuard = !cfg.fgGuard;
+                            changed = true; handled = true;
+                        }
+                        if (!handled && m_hitMap.antiGhostRow.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = antiGhostRowIdx;
+                            cfg.antiGhost = !cfg.antiGhost;
                             changed = true; handled = true;
                         }
                         if (!handled) {
@@ -1203,6 +1211,16 @@ public:
                 } else if (pressedDigit == 1) {
                     if (!cfg.fgGuard) { cfg.fgGuard = true; changed = true; }
                 }
+            } else if (m_selectedRow == antiGhostRowIdx) {
+                // Dedicated live Anti-Ghost toggle (OFF=0.00ms default, ON=2X-6X Rotor/Hair Anti-Ghosting)
+                if (trigLeft || trigRight || trigEnter) {
+                    cfg.antiGhost = !cfg.antiGhost;
+                    changed = true;
+                } else if (pressedDigit == 0) {
+                    if (cfg.antiGhost) { cfg.antiGhost = false; changed = true; }
+                } else if (pressedDigit == 1) {
+                    if (!cfg.antiGhost) { cfg.antiGhost = true; changed = true; }
+                }
             } else if (srCount > 0 && m_selectedRow >= srRowBase && m_selectedRow < srRowBase + srCount) {
                 const int rIdx = m_selectedRow - srRowBase;
                 bool wantToast = false;
@@ -1297,9 +1315,10 @@ public:
         const int  themeIdx = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
         probeSrMenu();
         const int  srCount       = getSrMenuRowCount();
-        const int  depthRowIdx   = canLiveScale ? 4 : 3;
-        const int  fgGuardRowIdx = canLiveScale ? 5 : 4;
-        const int  srRowBase     = fgGuardRowIdx + 1;
+        const int  depthRowIdx     = canLiveScale ? 4 : 3;
+        const int  fgGuardRowIdx   = canLiveScale ? 5 : 4;
+        const int  antiGhostRowIdx = fgGuardRowIdx + 1;
+        const int  srRowBase       = antiGhostRowIdx + 1;
         const int  themeRowIdx   = srRowBase + srCount;
         UINT pw = compact
             ? ((showLogToast || showBenchToast || showPackMissingToast || showLiveProfToast) ? 448u
@@ -1378,6 +1397,7 @@ public:
             mp.dfgTargetFps = cfg.dfgTargetFps;
             mp.depthAware = cfg.depthAware;
             mp.fgGuard = cfg.fgGuard;
+            mp.antiGhost = cfg.antiGhost;
             mp.srRowCount = 0;
             for (int r = 0; r < srCount && r < NE_SR_MENU_MAX_ROWS; ++r) {
                 const int hoverSub = (m_menuOpen && m_srHoverRow == r) ? m_srHoverSub : -1;
@@ -1624,7 +1644,10 @@ public:
                 snprintf(line, sizeof(line), "[L/R/ENTER] DEPTH AWARE: [%s]  (Z-BUFFER OCCLUSION)", cfg.depthAware ? "ON" : "OFF");
                 writeRow(cb, 9u + rOff, line);
             } else if (m_selectedRow == fgGuardRowIdx) {
-                snprintf(line, sizeof(line), "[L/R/ENTER] FG GUARD: [%s]  (HEAD + WHIP PROTECTION)", cfg.fgGuard ? "ON" : "OFF");
+                snprintf(line, sizeof(line), "[L/R/ENTER] HALO GUARD: [%s]  (HEAD + WHIP PROTECTION)", cfg.fgGuard ? "ON" : "OFF");
+                writeRow(cb, 9u + rOff, line);
+            } else if (m_selectedRow == antiGhostRowIdx) {
+                snprintf(line, sizeof(line), "[L/R/ENTER] ANTI-GHOST: [%s]  (2X-6X ROTOR + HAIR)", cfg.antiGhost ? "ON" : "OFF");
                 writeRow(cb, 9u + rOff, line);
             } else if (srCount > 0 && m_selectedRow >= srRowBase && m_selectedRow < srRowBase + srCount) {
                 NoExcuseMenuRowV1 srRow{};
@@ -1640,8 +1663,8 @@ public:
             } else if (m_selectedRow == themeRowIdx) {
                 writeRow(cb, 9u + rOff, "[L/R/1-8] THEME: 1:CLS 2:FLU 3:TAC 4:MIN 5:CMP 6:VICE 7:CRIM 8:LGT");
             } else {
-                snprintf(line, sizeof(line), "DEPTH:[%-3s]  GUARD:[%-3s]  [UP/DN] ROW [ENTER] TOGGLE",
-                    cfg.depthAware ? "ON" : "OFF", cfg.fgGuard ? "ON" : "OFF");
+                snprintf(line, sizeof(line), "DEPTH:[%-3s] HALO:[%-3s] AG:[%-3s] [UP/DN] [ENTER]",
+                    cfg.depthAware ? "ON" : "OFF", cfg.fgGuard ? "ON" : "OFF", cfg.antiGhost ? "ON" : "OFF");
                 writeRow(cb, 9u + rOff, line);
             }
             snprintf(line, sizeof(line), "[1-6] MFG  [%s] FPS HUD  [F6] COLLECT LOG  [F7] BENCH  [SHIFT] STEP", m_fpsKeyLabel);
@@ -2026,7 +2049,7 @@ private:
             ((uint64_t)(p.benchRec ? 64 : 0)) | ((uint64_t)(p.dfgAuto ? 128 : 0)) | ((uint64_t)(p.isTyping ? 256 : 0)) |
             ((uint64_t)(p.showLogToast ? 512 : 0)) | ((uint64_t)(p.showLiveProfToast ? 1024 : 0)) |
             ((uint64_t)(p.showBenchToast ? 2048 : 0)) | ((uint64_t)(p.showPackMissingToast ? 4096 : 0)) |
-            ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)) |
+            ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)) | ((uint64_t)(p.antiGhost ? 32768 : 0)) |
             ((uint64_t)(p.multHover ? 1 : 0) << 19) |
             ((uint64_t)(p.hdrBadgeHover ? 1 : 0) << 20) | ((uint64_t)(p.isRdna4 ? 1 : 0) << 21) |
             ((uint64_t)(p.themeSync ? 1 : 0) << 22));

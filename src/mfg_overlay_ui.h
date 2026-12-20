@@ -171,6 +171,7 @@ struct UiHitMap {
     UiRect   modePill[3];  // 0=100%, 1=75%, 2=50%
     UiRect   depthRow;     // Depth-Aware Z-Occ toggle (cheap)
     UiRect   fgGuardRow;   // FG Guard / Head Protection toggle
+    UiRect   antiGhostRow; // Anti-Ghost (Rotor/Hair 2X-6X) toggle
     int      srRowCount = 0;
     SrRowHit srRows[NE_SR_MENU_MAX_ROWS];
     UiRect   themePrev;
@@ -215,6 +216,7 @@ struct ModernRenderParams {
     int   dfgTargetFps = 180;
     bool  depthAware = false;   // false=v1.5.6 default, true=Z-buffer depth occlusion (cheap)
     bool  fgGuard = false;      // false=v1.5.6 default, true=bidirectional head/whip protection
+    bool  antiGhost = false;    // false=off (0.00ms), true=opt-in 2X-6X rotor/hair anti-ghosting
     int               srRowCount = 0;
     NoExcuseMenuRowV1 srRows[NE_SR_MENU_MAX_ROWS] = {};
     int               srHoverRow = -1;
@@ -384,7 +386,7 @@ private:
 class ModernOverlayCanvas {
 public:
     static constexpr int MAX_W = 512;
-    static constexpr int MAX_H = 640;
+    static constexpr int MAX_H = 672;
 
     void ensureFonts() {
         if (m_fontsInit) return;
@@ -489,11 +491,11 @@ public:
         const bool isHeroTop = (isCmp || isVice);
 
         const int pw = isCmp ? 496 : (isVice ? 506 : 512);
-        int ph = 428;
-        if (isMin)       ph = p.canLiveScale ? 400 : 370;
-        else if (isCmp)  ph = p.canLiveScale ? 398 : 368;
-        else if (isVice) ph = p.canLiveScale ? 410 : 380;
-        else             ph = p.canLiveScale ? 428 : 398;
+        int ph = 460;
+        if (isMin)       ph = p.canLiveScale ? 432 : 402;
+        else if (isCmp)  ph = p.canLiveScale ? 430 : 400;
+        else if (isVice) ph = p.canLiveScale ? 442 : 412;
+        else             ph = p.canLiveScale ? 460 : 430;
         const int srCount = std::clamp(p.srRowCount, 0, NE_SR_MENU_MAX_ROWS);
         ph += srCount * 32;
         outW = (UINT)pw;
@@ -648,9 +650,10 @@ public:
         const int lblX = (int)x0 + 18;
         const int ctrlX = (int)x0 + 82;
         const int ctrlRight = (int)x1 - 14;
-        const int depthRowIdx   = p.canLiveScale ? 4 : 3;
-        const int fgGuardRowIdx = p.canLiveScale ? 5 : 4;
-        const int srRowBase   = fgGuardRowIdx + 1;
+        const int depthRowIdx     = p.canLiveScale ? 4 : 3;
+        const int fgGuardRowIdx   = p.canLiveScale ? 5 : 4;
+        const int antiGhostRowIdx = fgGuardRowIdx + 1;
+        const int srRowBase       = antiGhostRowIdx + 1;
         const int themeRowIdx = srRowBase + srCount;
 
         // Fast path: if only live telemetry stats (and/or the 1Hz REC timer pill) changed AND we have a cached
@@ -971,11 +974,24 @@ public:
                 const int ry = curY;
                 drawRowFocus(fgGuardRowIdx, ry);
                 hitMap.fgGuardRow = {ctrlX, ry, ctrlRight, ry + rowH};
-                drawText(fSmall, lblX, ry + 7, "FG Guard", (p.selectedRow == fgGuardRowIdx) ? txtMain : txtMuted, 1.0f);
+                drawText(fSmall, lblX, ry + 7, "Halo Guard", (p.selectedRow == fgGuardRowIdx) ? txtMain : txtMuted, 1.0f);
 
                 drawToggleSwitch(ctrlX + 2, ry + 7, p.fgGuard, isVice ? UiColor::rgb(255, 114, 126) : UiColor::rgb(250, 176, 56), trackBg, pillRim);
                 const char* fTxt = p.fgGuard ? ((p.activeMult <= 2) ? "On    (3X-6X Only)" : "On    (Head + Whip)") : "Off";
                 drawText(fBody, ctrlX + 42, ry + 6, fTxt, p.fgGuard ? ((p.activeMult <= 2) ? txtMuted : txtMain) : txtMuted, 1.0f);
+                curY += rowH + rowGap;
+            }
+
+            // 7d. Anti-Ghost toggle row (opt-in 2X-6X rotor/hair flow+photometric disocclusion snap)
+            {
+                const int ry = curY;
+                drawRowFocus(antiGhostRowIdx, ry);
+                hitMap.antiGhostRow = {ctrlX, ry, ctrlRight, ry + rowH};
+                drawText(fSmall, lblX, ry + 7, "Anti-Ghost", (p.selectedRow == antiGhostRowIdx) ? txtMain : txtMuted, 1.0f);
+
+                drawToggleSwitch(ctrlX + 2, ry + 7, p.antiGhost, isVice ? viceGold : UiColor::rgb(168, 124, 255), trackBg, pillRim);
+                const char* agTxt = p.antiGhost ? "On    (2X-6X)" : "Off";
+                drawText(fBody, ctrlX + 42, ry + 6, agTxt, p.antiGhost ? txtMain : txtMuted, 1.0f);
                 curY += rowH + rowGap;
             }
 

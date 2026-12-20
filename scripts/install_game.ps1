@@ -1104,7 +1104,12 @@ if (!$Uninstall) {
             $Fsr402Dll = Find-OfficialFsr402InSteamAndUserDirs
         }
         if (!$Fsr402Dll) {
-            $Fsr402Dll = Prompt-OfficialFsr402Dll
+            if ($NoGui) {
+                Write-Host "[AUTO] Official AMD FSR 4.0.2 DLL not found locally — downloading from AMD FidelityFX SDK v2.4.0..." -ForegroundColor Cyan
+                $Fsr402Dll = Download-OfficialFsr402FromSdk
+            } else {
+                $Fsr402Dll = Prompt-OfficialFsr402Dll
+            }
             if (!$Fsr402Dll -and $NoGui -and [Environment]::UserInteractive) {
                 $Fsr402Dll = Read-Host "Enter path to official AMD FSR 4.0.2 (~28.3 MB) DLL or FidelityFX-SDK .zip (leave empty to cancel)"
                 $Fsr402Dll = $Fsr402Dll.Trim('"').Trim()

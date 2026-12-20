@@ -1,7 +1,7 @@
-# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Current Core: v1.5.7.1 – v1.5.7.8; Includes v1.0.0 – v1.5.6 Baselines)
+# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Current Core: v1.5.7.1 – v1.5.7.9; Includes v1.0.0 – v1.5.6 Baselines)
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG `v1.5.7.1` through `v1.5.7.8`. Because `v1.5.7.2–v1.5.7.8` do not modify the core MLFG compute pipeline or shader packs, standalone MLFG GPU timings are identical to `v1.5.7.1` (0.00 ms delta). Each table below explicitly states the version it was measured with.
+> **Applies to:** NoExcuse-FG `v1.5.7.1` through `v1.5.7.9`. Because `v1.5.7.2–v1.5.7.9` do not modify the core MLFG compute pipeline or shader packs, standalone MLFG GPU timings are identical to `v1.5.7.1` (0.00 ms delta). Each table below explicitly states the version it was measured with.
 
 This report aggregates verified real-game and synthetic measurements across AMD RDNA 3 (RX 7800 XT) and AMD RDNA 2 (RX 6800), alongside combined NoExcuse-SR + NoExcuse-FG measurements and historical baselines.
 
@@ -139,7 +139,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 ## 3. Image Quality (PSNR) & Sustained 1440p GPU Timing (`RX 7800 XT`)
 
 ### A. 4-Scene OOD OutRGB PSNR vs. RDNA 3 HW-WMMA Reference (`ood_psnr.exe`, `2560×1440`)
-*Measured with: NoExcuse-FG `v1.5.6` (RDNA 2/3 shader packs unchanged through `v1.5.7.8`).*
+*Measured with: NoExcuse-FG `v1.5.6` (RDNA 2/3 shader packs unchanged through `v1.5.7.9`).*
 
 | Profile | Normal SDR | OOD Night | OOD HDR 1000-nit | OOD FastMotion |
 | :--- | :---: | :---: | :---: | :---: |
@@ -150,7 +150,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 | **`RDNA2 FAST 50%`** (`50%` neural + 100% `pass190`) | `26.96 dB` | `24.83 dB` | `19.00 dB` | `9.46 dB` |
 
 ### B. Sustained Isolated `FG_ONLY` 1440p GPU Timing (`RX 7800 XT`, `54`-pass RDNA 3 vs RDNA 2 Profiles)
-*Measured with: NoExcuse-FG `v1.5.6` (RDNA 2/3 shader packs unchanged through `v1.5.7.8`).*
+*Measured with: NoExcuse-FG `v1.5.6` (RDNA 2/3 shader packs unchanged through `v1.5.7.9`).*
 
 | Backend / Profile | Sustained `FG_ONLY` (1440p) | Notes |
 | :--- | :---: | :--- |
