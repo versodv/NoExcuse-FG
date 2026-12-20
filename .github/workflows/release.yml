@@ -93,7 +93,7 @@ jobs:
           $isPre = ($tag -match '-(preview|alpha|beta|rc)')
           "IS_PRERELEASE=$($isPre.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-          $notes = (Get-Content "docs\RELEASE_NOTES.md" -Raw).Replace('__TAG__', $tag).Replace('__ZIPNAME__', $zipName).Replace('__ZIPHASH__', $zipHash).Replace('__DLLHASH__', $dllHash)
+          $notes = (Get-Content ".github\release-notes.template.md" -Raw).Replace('__TAG__', $tag).Replace('__ZIPNAME__', $zipName).Replace('__ZIPHASH__', $zipHash).Replace('__DLLHASH__', $dllHash)
           Set-Content "dist\RELEASE_NOTES.md" $notes
           $titleLine = ($notes -split "`r?`n" | Where-Object { $_ -match '^#\s+' } | Select-Object -First 1) -replace '^#\s+', ''
           if ([string]::IsNullOrWhiteSpace($titleLine)) { $titleLine = "NoExcuse-FG $tag" }

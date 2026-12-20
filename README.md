@@ -171,7 +171,7 @@ Want to inspect the architecture, detailed benchmarks, or compile from source?
 
 - **Architecture & Hook Internals:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Detailed Benchmarks & Latency Reports:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
-- **Full Technical Release Notes:** [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)
+- **Full Technical Release Notes:** [GitHub Releases](https://github.com/versodv/noexcuse-fg/releases) *(populated per tag by CI with verified SHA-256 hashes)*
 
 <details>
 <summary><b>Architecture Diagram, Building From Source & Repository Layout</b></summary>
@@ -220,7 +220,7 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 ├── third_party/ffx_sdk/      # Official MIT-licensed AMD FidelityFX SDK API headers
 ├── config/                   # Documented sample rdna3_mlfg.ini
 ├── scripts/                  # build.ps1, setup_shaders.bat/.ps1, install_game.bat/.ps1
-└── docs/                     # Architecture, RX 7800 XT benchmarks, TR install guide, release notes
+└── docs/                     # Architecture, RX 7800 XT benchmarks, latency method, TR install guide
 ```
 
 ### Known Limitations
