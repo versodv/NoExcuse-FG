@@ -209,7 +209,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 ## 7. Input Latency (Hardware Measurement Template — Anti-Lag 2 ON vs. OFF)
 *Measured with: `TODO` (not yet measured).*
 
-> Real click-to-photon hardware input latency measurements (`2×–6×` with Anti-Lag 2 toggled) have **not** yet been formally captured. Rows below are intentionally left blank (`TODO`) until measured with hardware instrumentation (e.g., PresentMon PCL / AMD FLM / LDAT).
+> Real click-to-photon hardware input latency measurements (`2×–6×` with Anti-Lag 2 toggled) have **not** yet been formally captured. Rows below are intentionally left blank (`TODO`) until measured with hardware instrumentation (e.g., PresentMon PCL / AMD FLM / LDAT). See [docs/LATENCY_METHOD.md](LATENCY_METHOD.md) for the measurement procedure.
 
 | Mode | Anti-Lag 2 | Measurement Method | Tool | Result (ms) |
 | :--- | :---: | :--- | :--- | :---: |

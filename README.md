@@ -177,6 +177,7 @@ Want to inspect the architecture, detailed benchmarks, or compile from source?
 
 - **Architecture & Hook Internals:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Detailed Benchmarks & Latency Reports:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+- **Input Latency Measurement Method:** [docs/LATENCY_METHOD.md](docs/LATENCY_METHOD.md)
 - **Full Technical Release Notes:** [GitHub Releases](https://github.com/versodv/noexcuse-fg/releases) *(populated per tag by CI with verified SHA-256 hashes)*
 
 <details>
@@ -233,7 +234,7 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 
 - **RDNA 4 Formal Telemetry Pending:** Confirmed working on RX 9070 XT; formal `COLLECT LOG` reports welcome.
 - **Above 4K (`>3840×2160`):** RDNA 3/2 shadow islands target up to 4K; when `AllowAbove4K=0` (default), higher resolutions fall back cleanly.
-- **Hardware Input-Latency Measurements:** Click-to-photon Anti-Lag 2 numbers (`ON` vs `OFF`) are `TODO` in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#7-input-latency-hardware-measurement-template--anti-lag-2-on-vs-off).
+- **Hardware Input-Latency Measurements:** Click-to-photon Anti-Lag 2 numbers (`ON` vs `OFF`) are `TODO` in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#7-input-latency-hardware-measurement-template--anti-lag-2-on-vs-off) (procedure: [docs/LATENCY_METHOD.md](docs/LATENCY_METHOD.md)).
 
 </details>
 
