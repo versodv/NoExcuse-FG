@@ -63,13 +63,18 @@
 
 On RDNA 2, press `Home` → `↑` to switch between 4 profiles **live in-game with zero restart** *(RDNA 3 and RDNA 4 run in `NATIVE` mode automatically)*:
 
-| Profile | Best For | RX 6800 (`1440p` Cyberpunk 2077) |
-| :--- | :--- | :--- |
-| **`FAST 75%`** *(Default ≤1440p)* | Best everyday balance — huge speedup while keeping crisp full-res final output | `3.30 ms` (`2×`: `207 FPS` · `4×`: `311 FPS`) |
-| **`FAST 50%`** *(Default 4K / Live Toggle)* | Maximum FPS for 4K, `240–360 Hz` `4×–6×`, or RX 6600–6700 XT | `2.81 ms` (`2×`: `245 FPS` · `6×`: `398 FPS`) |
-| **`BALANCED`** | High speed at full `100%` internal neural resolution | `4.36 ms` (`2×`: `169 FPS`) |
-| **`QUALITY`** | Near-native image fidelity at `100%` resolution | `5.76 ms` (`2×`: `150 FPS`) |
-| **`NATIVE`** | Exact FP16 reference quality | `7.14 ms` (`2×`: `143 FPS`) |
+| Profile | Best For | RX 6800 (`1440p` Cyberpunk 2077) | Image fidelity (PSNR vs RDNA3 HW-WMMA ref.) |
+| :--- | :--- | :--- | :--- |
+| **`FAST 75%`** *(Default ≤1440p)* | Best everyday balance — huge speedup; final pass (`pass190`) runs at 100% full resolution | `3.30 ms` (`2×`: `207 FPS` · `4×`: `311 FPS`) | SDR `26.05 dB` · Night `27.32 dB` · HDR `19.98 dB` · FastMotion `8.29 dB` |
+| **`FAST 50%`** *(Default 4K / Live Toggle)* | Maximum FPS for 4K, `240–360 Hz` `4×–6×`, or RX 6600–6700 XT | `2.81 ms` (`2×`: `245 FPS` · `6×`: `398 FPS`) | SDR `26.96 dB` · Night `24.83 dB` · HDR `19.00 dB` · FastMotion `9.46 dB` |
+| **`BALANCED`** | High speed at full `100%` internal neural resolution | `4.36 ms` (`2×`: `169 FPS`) | SDR `35.28 dB` · Night `35.57 dB` · HDR `36.12 dB` · FastMotion `16.79 dB` |
+| **`QUALITY`** | Near-native image fidelity at `100%` resolution | `5.76 ms` (`2×`: `150 FPS`) | SDR `41.23 dB` · Night `39.85 dB` · HDR `39.60 dB` · FastMotion `19.80 dB` |
+| **`NATIVE`** | Exact FP16 reference quality | `7.14 ms` (`2×`: `143 FPS`) | SDR `49.32 dB` · Night `49.74 dB` · HDR `48.77 dB` · FastMotion `24.49 dB` |
+
+*Note: Image-fidelity values were measured on 4 synthetic scenes using PSNR (`ood_psnr.exe`, `2560×1440`; full table in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#3-image-quality-psnr--sustained-1440p-gpu-timing-rx-7800-xt)). Perceptual metrics (SSIM/FLIP) and temporal stability have not yet been measured; the speedup in `FAST` profiles comes at the expense of image quality.*
+
+<!-- TODO: stock vs FAST 75% side-by-side frame -->
+*TODO: stock vs `FAST 75%` side-by-side frame comparison planned in [docs/images/comparisons/](docs/images/comparisons/).*
 
 ---
 

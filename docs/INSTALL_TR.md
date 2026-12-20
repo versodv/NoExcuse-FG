@@ -22,11 +22,15 @@
 ### RDNA 2 (RX 6000) Canlı Hız Profilleri
 RDNA 3 ve RDNA 4 kartlar otomatik **`NATIVE`** modunda çalışır. **RDNA 2** kartlarda `[Home]` menüsünde `↑` ile sağ üstteki profile geçip **oyunu kapatmadan anında** seçim yapabilirsiniz:
 
-- **`FAST 75%`** *(1440p/1080p varsayılanı)* — En iyi denge: çok yüksek hız + tam çözünürlüklü net görüntü (`RX 6800 1440p`: `3.30 ms`, `2× 207 FPS`, `4× 311 FPS`).
-- **`FAST 50%`** *(4K varsayılanı / `Enter` ile canlı geçiş)* — 4K, `240–360 Hz` `4×–6×` veya RX 6600–6700 XT için maksimum performans (`RX 6800 1440p`: `2.81 ms`, `6× 398 FPS`).
-- **`BALANCED`** — `%100` tam nöral çözünürlükte yüksek hız (`4.36 ms`).
-- **`QUALITY`** — `%100` çözünürlükte doğala çok yakın görüntü kalitesi (`5.76 ms`).
-- **`NATIVE`** — Birebir FP16 referans kalite (`7.14 ms`).
+| Profil | Kullanım | RX 6800 (`1440p` Cyberpunk 2077) | Görüntü kalitesi (PSNR, RDNA 3 HW-WMMA ref.) |
+| :--- | :--- | :--- | :--- |
+| **`FAST 75%`** *(1440p/1080p varsayılanı)* | En iyi denge: yüksek hız; final pass (`pass190`) tam çözünürlükte çalışır | `3.30 ms`, `2× 207 FPS`, `4× 311 FPS` | SDR `26.05 dB` · Night `27.32 dB` · HDR `19.98 dB` · FastMotion `8.29 dB` |
+| **`FAST 50%`** *(4K varsayılanı / `Enter` ile canlı geçiş)* | 4K, `240–360 Hz` `4×–6×` veya RX 6600–6700 XT için maksimum performans | `2.81 ms`, `6× 398 FPS` | SDR `26.96 dB` · Night `24.83 dB` · HDR `19.00 dB` · FastMotion `9.46 dB` |
+| **`BALANCED`** | `%100` tam nöral çözünürlükte yüksek hız | `4.36 ms` | SDR `35.28 dB` · Night `35.57 dB` · HDR `36.12 dB` · FastMotion `16.79 dB` |
+| **`QUALITY`** | `%100` çözünürlükte doğala çok yakın görüntü kalitesi | `5.76 ms` | SDR `41.23 dB` · Night `39.85 dB` · HDR `39.60 dB` · FastMotion `19.80 dB` |
+| **`NATIVE`** | Birebir FP16 referans kalite | `7.14 ms` | SDR `49.32 dB` · Night `49.74 dB` · HDR `48.77 dB` · FastMotion `24.49 dB` |
+
+*Not: Ölçümler 4 sentetik sahnede ve PSNR ile yapılmıştır (`ood_psnr.exe`, `2560×1440`; ayrıntılar: [BENCHMARKS.md](BENCHMARKS.md#3-image-quality-psnr--sustained-1440p-gpu-timing-rx-7800-xt)). SSIM/FLIP ve zamansal kararlılık henüz ölçülmemiştir; `FAST` profillerindeki hız kazancı görüntü kalitesi pahasınadır.*
 
 ---
 
