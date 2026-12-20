@@ -14,10 +14,11 @@ This report aggregates verified real-game and synthetic measurements across AMD 
 
 | Scale (`Depth=OFF`, `Guard=OFF`) | `2×` Out FPS (`MLFG`) | `3×` Out FPS (`MLFG`) | `4×` Out FPS (`MLFG`) | `5×` Out FPS (`MLFG`) | `6×` Out FPS (`MLFG`) | `6×` Jitter |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`100%` (NATIVE)** | `194.3` (`1.44 ms`) | `285.8` (`1.49 ms`) | `373.8` (`1.55 ms`) | `460.1` (`1.58 ms`) | **`531.8`** (`1.64 ms`) | **`0.08 ms`** |
-| **`75%` (BALANCED)** | `200.9` (`1.06 ms`) | `294.0` (`1.12 ms`) | `388.3` (`1.14 ms`) | `478.3` (`1.17 ms`) | **`564.3`** (`1.23 ms`) | **`0.10 ms`** |
-| **`50%` (FAST)** | `207.7` (`0.82 ms`) | `305.9` (`0.88 ms`) | `400.9` (`0.92 ms`) | `492.6` (`0.94 ms`) | **`576.1`** (`0.97 ms`) | **`0.10 ms`** |
+| **`100%` (Default / NATIVE)** | `194.3` (`1.44 ms`) | `285.8` (`1.49 ms`) | `373.8` (`1.55 ms`) | `460.1` (`1.58 ms`) | **`531.8`** (`1.64 ms`) | **`0.08 ms`** |
+| **`NeuralScale=75` (RDNA 3, opt-in)** | `200.9` (`1.06 ms`) | `294.0` (`1.12 ms`) | `388.3` (`1.14 ms`) | `478.3` (`1.17 ms`) | **`564.3`** (`1.23 ms`) | **`0.10 ms`** |
+| **`NeuralScale=50` (RDNA 3, opt-in)** | `207.7` (`0.82 ms`) | `305.9` (`0.88 ms`) | `400.9` (`0.92 ms`) | `492.6` (`0.94 ms`) | **`576.1`** (`0.97 ms`) | **`0.10 ms`** |
 
+*On RDNA 3, `100%` (`NATIVE`) is the automatic default; `NeuralScale=75` and `NeuralScale=50` are opt-in `rdna3_mlfg.ini` overrides and are unrelated to RDNA 2's INT8 `BALANCED`/`FAST` profiles (`RDNA2Int8`).*
 *Moving `6×` `100%` Depth/Guard A/B:* `OFF/OFF = 1.92 ms` (`517.1 FPS`) · `Depth=ON = 2.10 ms` (`+0.18 ms`, `506.6 FPS`) · `Guard=ON = 2.49 ms` (`+0.57 ms`, `490.7 FPS`) · `ON/ON = 2.78 ms` (`+0.86 ms`, `478.3 FPS`).
 
 ### B. *Cyberpunk 2077* (`REDengine 4`, `RT=ON`, `Async=ON`, `HUDLess=NO`, `Anti-Lag 2=0x0C`, `81,427` presents, `0` crashes)
@@ -25,7 +26,7 @@ This report aggregates verified real-game and synthetic measurements across AMD 
 
 *Both `Depth-Aware` and `FG Guard` are **opt-in** and default to **`OFF`** (`0.00 ms` overhead); `FG Guard` is an optional toggle reserved for extreme 3rd-person camera whip pans:*
 
-| Moving `6×` (`RDNA3 50%`) | Base FPS (1% Low) | Out FPS (1% Low) | Avg Jitter | **MLFG GPU** | Opt-In Cost |
+| Moving `6×` (`RDNA 3, opt-in NeuralScale=50`) | Base FPS (1% Low) | Out FPS (1% Low) | Avg Jitter | **MLFG GPU** | Opt-In Cost |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`Depth=OFF, Guard=OFF`** *(Default)* | `47.4–50.4` (`40.3–45.3`) | `284.3–302.0` (`215.9`) | `0.19 ms` | **`1.95–2.31 ms`** | Baseline (`0.00 ms`) |
 | **`Depth=ON, Guard=OFF`** *(Weapon clarity)* | `48.1` (`41.2`) | `288.7` (`214.5`) | **`0.17 ms`** | **`2.38 ms`** | **`+0.07 ms`** |
