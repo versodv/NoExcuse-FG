@@ -20,6 +20,7 @@ This report aggregates verified real-game and synthetic measurements across AMD 
 
 *On RDNA 3, `100%` (`NATIVE`) is the automatic default; `NeuralScale=75` and `NeuralScale=50` are opt-in `rdna3_mlfg.ini` overrides and are unrelated to RDNA 2's INT8 `BALANCED`/`FAST` profiles (`RDNA2Int8`).*
 *Moving `6×` `100%` Depth/Guard A/B:* `OFF/OFF = 1.92 ms` (`517.1 FPS`) · `Depth=ON = 2.10 ms` (`+0.18 ms`, `506.6 FPS`) · `Guard=ON = 2.49 ms` (`+0.57 ms`, `490.7 FPS`) · `ON/ON = 2.78 ms` (`+0.86 ms`, `478.3 FPS`).
+*Neural scale: `100%` (default), `75%` (`NeuralScale=75`, opt-in), `50%` (`NeuralScale=50`, opt-in) per row; moving `6×` Depth/Guard A/B footnote: `100%`.*
 
 ### B. *Cyberpunk 2077* (`REDengine 4`, `RT=ON`, `Async=ON`, `HUDLess=NO`, `Anti-Lag 2=0x0C`, `81,427` presents, `0` crashes)
 *Measured with: NoExcuse-FG `v1.5.7 / v1.5.7.1`.*
@@ -34,6 +35,7 @@ This report aggregates verified real-game and synthetic measurements across AMD 
 | **`Depth=ON, Guard=ON`** *(Optional max protection)* | `46.0` (`41.2`) | `275.9` (`190.6`) | `0.22 ms` | `3.21 ms` | `+0.90 ms` |
 
 *213.6 s continuous Night City `6×` session (`Depth=ON`): `55.1 Base → 330.4 Out FPS` (`200.2` 1% Low, **`0.19 ms`** jitter, **`2.30 ms`** avg MLFG GPU).*
+*Neural scale: table rows `50%` (`NeuralScale=50`, opt-in); `213.6 s` continuous session footnote: `unspecified` in source log.*
 
 ### C. `v1.5.6` vs `v1.5.7.1` Dynamic-Scene Synthetic Latency (`2560×1440`, `Depth=OFF`, `Guard=OFF`, 3-round interleaved median)
 *Measured with: NoExcuse-FG `v1.5.6` vs `v1.5.7.1`.*
@@ -77,7 +79,8 @@ Measured on **AMD Radeon RX 7800 XT** (`2560×1440 @ 240 Hz`, RDNA 3 `NATIVE` FP
 | **Cyberpunk 2077** | `Async=ON` · `HUDLess=NO` · `AL2=ACTIVE` · `Borderless` | `42,696` | **`0`** *(in-game)* | `102.5 FPS` | `152.2 FPS` (`3×`) · `233.6` (`5×`) | **`267.4 FPS`** (`49.1 s` sustained) | **`0.24–0.28 ms`** |
 | **Pragmata** | `Async=OFF` · `HUDLess=YES` · `AL2=OFF` | `40,195` | **`0`** | `193.7 FPS` (`98%` GPU) | `361.5 FPS` (`0.11 ms`) | **`502.6 FPS`** (`347.1` 1%L, `94%` GPU) | **`0.11–0.19 ms`** |
 
-- **Comparison vs `v1.5.7 / v1.5.7.1` (Section 0):** Both *Pragmata* `6×` (`502.6 → 531.8–576.1 FPS`, jitter `0.11–0.19 → 0.08–0.10 ms`) and *Cyberpunk 2077* `6×` (`267.4 → 283.5–330.4 FPS`, jitter `0.24–0.28 → 0.15–0.19 ms`) improved markedly in `v1.5.7+` (minor `2×` variance reflects different Night City RT scene load).
+- **Comparison vs `v1.5.7 / v1.5.7.1` (Section 0):** Real-game numbers between Section 0 and Section 1 are **not directly comparable** due to different scene loads and neural scale settings (for example, Section 0.B *Cyberpunk 2077* ran with opt-in `NeuralScale=50`, whereas Section 1.A ran at `100%`). For the controlled comparison, see **Section 0.C** (3-round interleaved median: `v1.5.7.1` is `-0.066 ms` faster at `2×` and `+0.054–0.066 ms` slightly slower at `4×`/`6×` on `HUDLess=NO`, with `0.00 ms` delta on `HUDLess=YES`).
+*Neural scale: `100%` (RDNA 3 `NATIVE` default per Section 1 header; individual game logs do not separately list an override).*
 - **New `Auto` Mode (*Pragmata*, `v1.5.6`):** Cleanly locked `2× → 3×` with zero gap/oscillation at **`234.8 FPS`** (`0.19 ms` jitter).
 - **Live Scale Hot-Swap (*Cyberpunk 2077*, `v1.5.6`):** 5× live Neural Scale switches completed in **`0.0 ms`**; `AUTO-HUDLESS-GUARD` latched cleanly once with zero mid-gameplay re-probe flashes.
 - **VRR-Capped Sub-Frame Precision (*Cyberpunk 2077*, `RX 7800 XT` @ 240 Hz):** **`0.03 ms`** measured sub-frame jitter in `4×` (`57.9 Base → 231.6 Out FPS`).
@@ -96,6 +99,7 @@ Measured on **AMD Radeon RX 7800 XT** (`2560×1440 @ 240 Hz`, RDNA 3 `NATIVE` FP
 | `Auto` @ 240 Hz | **`217.7 FPS`** | — | — | `0.13 ms` | `1.85 ms` |
 
 *RDNA 2 Path (`ForceRDNA2=1`, Final Boss Fight, `FAST 75%`, `0` errors):* `4×` (`184.0 s`) = **`229.2 FPS`** (`186.8` 1% Low, `0.14 ms` jitter, `2.18 ms` MLFG); `5×` = **`278.2 FPS`** (`210.4` 1% Low, `0.15 ms` jitter).
+*Neural scale: `100%` (RDNA 3 `NATIVE` default) for table rows; `75%` (`FAST 75%`) for the `ForceRDNA2=1` footnote.*
 
 ---
 
@@ -114,6 +118,8 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 | **`FAST 75%`** (`3`) | **`3.30 ms`** (**`-53.8%`**, `2.16×`) | **`207.4 FPS`** (`0.22 ms`) | **`3.90 ms`** / **`311.2 FPS`** (`0.17 ms`) | **`4.43 ms`** / **`340.7 FPS`** | **`224.5 FPS`** (**`172.5` 1%L `+59.9%`** · **`0.16 ms`**) |
 | **`FAST 50%`** (`3`) | **`2.81 ms`** (**`-60.6%`**, `2.54×`) | **`244.7 FPS`** (`0.20 ms`) | **`3.35 ms`** | **`4.15 ms`** / **`398.1 FPS`** (`241.5` 1%L) | Verified live at `99% GPU` (`2.98–3.01 ms`) |
 
+*Neural scale: `100%` (`NATIVE`, `QUALITY`, `BALANCED`), `75%` (`FAST 75%`), `50%` (`FAST 50%`) per row.*
+
 ### B. Fixed-Scene Zero-Restart Live Hot-Swap (`RX 6800`, Stationary Camera, `94–99% GPU`)
 *Measured with: NoExcuse-FG `v1.5.4–v1.5.5` baseline.*
 *Cyberpunk 2077 `2560×1440`, FSR 4 Quality `67%`, `2×`, `VRR=OFF`, `110+` live hot-swaps (`97,463` presents, `0` errors, `0 MB` VRAM drift):*
@@ -125,6 +131,8 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 | **`BALANCED (INT8 HYB)`** | `69.0–69.4` (`14.0–14.5 ms`) | `138.0–138.7` (`7.2 ms`) | `5.06–5.78 ms` | **`-25%`–`-35%` MLFG** · `+9.7%` FPS |
 | **`FAST (75% INT8)`** | `72.6` (`13.8 ms`) | `145.1` (`6.8 ms`) | `4.28 ms` | **`-44.6%` MLFG** · **`+15.3%` FPS** |
 | **`FAST (50% INT8)`** | **`77.0`** (`13.0 ms`) | **`154.0`** (`6.5 ms`) | **`3.06–3.19 ms`** | **`-60.4%` MLFG (`2.53×`)** · **`+22.4%` FPS** |
+
+*Neural scale: `100%` (`NATIVE`, `QUALITY`, `BALANCED`), `75%` (`FAST 75%`), `50%` (`FAST 50%`) per row.*
 
 ---
 
