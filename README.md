@@ -168,6 +168,7 @@ Only games and GPUs backed by real test logs are listed as **Tested**:
 - **Zero AMD Binaries Distributed:** Neither this repository nor any release ZIP contains AMD DLLs, neural weights, or derived shaders. Local shader packs are built on your own PC from your own official AMD FSR 4.0.2 DLL.
 - **100% Local — Zero Network Calls:** Logs, benchmark reports, and `COLLECT LOG` snapshots never leave your PC. You can also disable telemetry (`Telemetry=0`) or logging (`DisableLog=1`) in `rdna3_mlfg.ini`.
 - **Verifiable Builds & VirusTotal:** Every release is compiled publicly on GitHub Actions from this source code with per-release `SHA256SUMS.txt` and VirusTotal links on the [Releases](https://github.com/versodv/noexcuse-fg/releases) page.
+- **Legacy names:** `rdna3_mlfg.ini` and `%LOCALAPPDATA%\RDNA3-MLFG\` retain their original RDNA 3 names strictly for backwards compatibility with existing installs, scripts, and NoExcuse Launcher. They apply to all supported GPU generations (RDNA 4, RDNA 3/3.5, and RDNA 2).
 
 ---
 

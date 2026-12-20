@@ -5,6 +5,9 @@
 
 This document explains the core engineering mechanisms behind **NoExcuse-FG** across RDNA 4, RDNA 3 / 3.5, and RDNA 2.
 
+> [!NOTE]
+> **Legacy names:** `rdna3_mlfg.ini` and `%LOCALAPPDATA%\RDNA3-MLFG\` retain their original RDNA 3 names strictly for backwards compatibility with existing installs, scripts, and NoExcuse Launcher. They apply to all supported GPU generations (RDNA 4, RDNA 3/3.5, and RDNA 2).
+
 ---
 
 ## 0. RDNA 4 Native FP8 Path (Zero Emulation, MFG-Only)
