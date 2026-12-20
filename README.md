@@ -55,7 +55,7 @@
 
 - **Supports RDNA 4, RDNA 3 / 3.5 & RDNA 2:** Works across RX 9000, RX 7000, ROG Ally / handheld RDNA 3/3.5 APUs, and RX 6000 GPUs on Windows 10 & Windows 11.
 - **`Auto` & Fixed `2×–6×` Multi-Frame Generation:** Let **`Auto`** dynamically pick the right multiplier to fill your monitor's refresh rate, or lock **`2×`, `3×`, `4×`, `5×`, or `6×`** manually.
-- **In-Game `[Home]` Menu (6 Modern Themes, `Vice Sunset` Default):** Switch multipliers, VRR cap (`AUTO / OFF / MANUAL`), tear-free mode, opt-in **Depth-Aware** & **FG Guard** (`3×–6×`), UI themes (**`Vice Sunset`**, `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`), and RDNA 2 speed profiles **live without restarting the game**.
+- **In-Game `[Home]` Menu (8 Themes, `Vice Sunset` Default):** Switch multipliers, VRR cap (`AUTO / OFF / MANUAL`), tear-free mode, opt-in **Depth-Aware** & **FG Guard** (`3×–6×`), UI themes (**`Vice Sunset`**, `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, `Crimson`, `Light`), and RDNA 2 speed profiles **live without restarting the game**.
 - **Anti-Lag 2, VRR & HDR Ready:** Works smoothly with AMD Anti-Lag 2 (even uncapped at `6×`), FreeSync / VRR displays, HDR10 / scRGB, and games with or without a HUDLess buffer.
 - **Built-In FPS Counter & Benchmark Tool:** Press **`PageUp`** for a clean 1-line FPS + FG frame-time HUD, or **`F7`** to record a full multi-mode benchmark report.
 
@@ -216,7 +216,7 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 ```text
 ├── src/                      # Wrapper DLL, MFG SwapChain engine, overlay, telemetry & zero-touch proxy
 ├── tools/                    # Source shader transpilers, HLSL generators & packers
-├── tests/                    # 720p DX12 SwapChain (2x-6x) & 17-case cross-engine stress harness
+├── tests/                    # 720p DX12 SwapChain (2x-6x) & 18-case cross-engine stress harness
 ├── third_party/ffx_sdk/      # Official MIT-licensed AMD FidelityFX SDK API headers
 ├── config/                   # Documented sample rdna3_mlfg.ini
 ├── scripts/                  # build.ps1, setup_shaders.bat/.ps1, install_game.bat/.ps1

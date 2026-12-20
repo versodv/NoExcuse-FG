@@ -34,7 +34,7 @@ RDNA 3 ve RDNA 4 kartlar otomatik **`NATIVE`** modunda çalışır. **RDNA 2** k
 
 | Tuş | İşlev |
 | :--- | :--- |
-| **`Home`** *(INI'den `MenuKey` ile değişebilir)* | Oyun içi menüyü aç / kapat (`Auto / 2×–6×`, VRR Cap, Depth-Aware / FG Guard, 6 tema [varsayılan **`Vice Sunset`**], RDNA 2 profili ve **[NoExcuse-SR `v2.1.0+`](https://github.com/versodv/noexcuse-sr)** kuruluysa **`SR Mode: FSR4+ / FSR4-`**) |
+| **`Home`** *(INI'den `MenuKey` ile değişebilir)* | Oyun içi menüyü aç / kapat (`Auto / 2×–6×`, VRR Cap, Depth-Aware / FG Guard, 8 tema [varsayılan **`Vice Sunset`**, ayrıca `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, `Crimson`, `Light`], RDNA 2 profili ve **[NoExcuse-SR `v2.1.0+`](https://github.com/versodv/noexcuse-sr)** kuruluysa **`SR Mode: FSR4+ / FSR4-`**) |
 | **`↑` / `↓` / `←` / `→` ve `Enter`** | Menüde gezin, mod/VRR/hedef FPS seç veya RDNA 2 profilini canlı değiştir |
 | **`F12` / `F9` / `F10` / `F11`** | Hızlı mod kısayolları: **`F12`**=`Auto`, **`F9`**=`2×`, **`F10`**=`3×`, **`F11`**=`4×` (`Shift+F10`=`5×`, `Shift+F11`=`6×`) |
 | **`PageUp`** *(veya `F8`)* | Ekranda sürekli kalan tek satırlık FPS + FG gecikme sayacını aç / kapat |

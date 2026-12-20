@@ -1,7 +1,7 @@
-# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Applies to v1.5.7.1 – v1.5.7.7)
+# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Current Core: v1.5.7.1 – v1.5.7.8; Includes v1.0.0 – v1.5.6 Baselines)
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG `v1.5.7.1` through `v1.5.7.7`. Because `v1.5.7.2–v1.5.7.7` do not modify the core MLFG compute pipeline or shader packs, standalone MLFG GPU timings are identical to `v1.5.7.1` (0.00 ms delta).
+> **Applies to:** NoExcuse-FG `v1.5.7.1` through `v1.5.7.8`. Because `v1.5.7.2–v1.5.7.8` do not modify the core MLFG compute pipeline or shader packs, standalone MLFG GPU timings are identical to `v1.5.7.1` (0.00 ms delta). Each table below explicitly states the version it was measured with.
 
 This report aggregates verified real-game and synthetic measurements across AMD RDNA 3 (RX 7800 XT) and AMD RDNA 2 (RX 6800), alongside combined NoExcuse-SR + NoExcuse-FG measurements and historical baselines.
 
@@ -10,6 +10,8 @@ This report aggregates verified real-game and synthetic measurements across AMD 
 ## 0. `v1.5.7 / v1.5.7.1` Verified Real-Game Benchmarks (`RX 7800 XT`, `2560×1440 @ 240 Hz`)
 
 ### A. *Pragmata* (`RE Engine`, `HDR10 PQ`, `Async=OFF`, `HUDLess=YES`, `74,949` presents, `0` crashes)
+*Measured with: NoExcuse-FG `v1.5.7 / v1.5.7.1`.*
+
 | Scale (`Depth=OFF`, `Guard=OFF`) | `2×` Out FPS (`MLFG`) | `3×` Out FPS (`MLFG`) | `4×` Out FPS (`MLFG`) | `5×` Out FPS (`MLFG`) | `6×` Out FPS (`MLFG`) | `6×` Jitter |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`100%` (NATIVE)** | `194.3` (`1.44 ms`) | `285.8` (`1.49 ms`) | `373.8` (`1.55 ms`) | `460.1` (`1.58 ms`) | **`531.8`** (`1.64 ms`) | **`0.08 ms`** |
@@ -19,6 +21,8 @@ This report aggregates verified real-game and synthetic measurements across AMD 
 *Moving `6×` `100%` Depth/Guard A/B:* `OFF/OFF = 1.92 ms` (`517.1 FPS`) · `Depth=ON = 2.10 ms` (`+0.18 ms`, `506.6 FPS`) · `Guard=ON = 2.49 ms` (`+0.57 ms`, `490.7 FPS`) · `ON/ON = 2.78 ms` (`+0.86 ms`, `478.3 FPS`).
 
 ### B. *Cyberpunk 2077* (`REDengine 4`, `RT=ON`, `Async=ON`, `HUDLess=NO`, `Anti-Lag 2=0x0C`, `81,427` presents, `0` crashes)
+*Measured with: NoExcuse-FG `v1.5.7 / v1.5.7.1`.*
+
 *Both `Depth-Aware` and `FG Guard` are **opt-in** and default to **`OFF`** (`0.00 ms` overhead); `FG Guard` is an optional toggle reserved for extreme 3rd-person camera whip pans:*
 
 | Moving `6×` (`RDNA3 50%`) | Base FPS (1% Low) | Out FPS (1% Low) | Avg Jitter | **MLFG GPU** | Opt-In Cost |
@@ -31,6 +35,8 @@ This report aggregates verified real-game and synthetic measurements across AMD 
 *213.6 s continuous Night City `6×` session (`Depth=ON`): `55.1 Base → 330.4 Out FPS` (`200.2` 1% Low, **`0.19 ms`** jitter, **`2.30 ms`** avg MLFG GPU).*
 
 ### C. `v1.5.6` vs `v1.5.7.1` Dynamic-Scene Synthetic Latency (`2560×1440`, `Depth=OFF`, `Guard=OFF`, 3-round interleaved median)
+*Measured with: NoExcuse-FG `v1.5.6` vs `v1.5.7.1`.*
+
 | Mode (`HUDLess=NO`) | `v1.5.6` Stable | **`v1.5.7.1`** | Delta | Notes |
 | :--- | :---: | :---: | :---: | :--- |
 | **2× RDNA 3 `100%`** | `1.905 ms` | **`1.839 ms`** | **`-0.066 ms`** | **Faster than `v1.5.6`** + crosshair/RT fixes |
@@ -42,6 +48,8 @@ This report aggregates verified real-game and synthetic measurements across AMD 
 *Applies **only** to `HUDLess=NO` dynamic scenes; on `HUDLess=YES` games (*Pragmata*, *The Witcher 3*, *Ghost of Tsushima*, *Resident Evil Requiem*) the latency delta vs `v1.5.6` is `0.00 ms`.*
 
 ### D. Combined NoExcuse-SR v2.1.0 + NoExcuse-FG v1.5.7.2 GPU Time (`RX 7800 XT`, 2× MLFG 100%, `HUDLess=YES`, 20 warm + 50 meas median)
+*Measured with: NoExcuse-SR `v2.1.0` + NoExcuse-FG `v1.5.7.2` (does not include `NoExcuse-SR v2.1.2+` speedups).*
+
 | Resolution & Preset | Configuration | SR Time | MLFG Time | Total (SR + FG) | Combined Delta |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | 1440p Quality + 2× MLFG | Stock AMD SR 4.1.2 + NoExcuse-FG | 1.618 ms | 1.315 ms | 2.936 ms | Baseline |
@@ -60,6 +68,7 @@ This report aggregates verified real-game and synthetic measurements across AMD 
 Measured on **AMD Radeon RX 7800 XT** (`2560×1440 @ 240 Hz`, RDNA 3 `NATIVE` FP16 WMMA, `54`-pass optimized kernels + Anti-Lag 2 `0x0C + 0x04` keepalive):
 
 ### A. `v1.5.6` Multi-Game Uncapped & Auto Verification (`0` Stalls Across `117,520` Presents)
+*Measured with: NoExcuse-FG `v1.5.6`.*
 
 | Game | Configuration (`Async` / `HUDLess` / `Anti-Lag 2`) | Presents | `MFG-STALL` | `2×` Out FPS | `4×` Out FPS | `6×` Out FPS (Uncapped) | Avg Jitter (`2×–6×`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -73,6 +82,7 @@ Measured on **AMD Radeon RX 7800 XT** (`2560×1440 @ 240 Hz`, RDNA 3 `NATIVE` FP
 - **VRR-Capped Sub-Frame Precision (*Cyberpunk 2077*, `RX 7800 XT` @ 240 Hz):** **`0.03 ms`** measured sub-frame jitter in `4×` (`57.9 Base → 231.6 Out FPS`).
 
 ### B. *Resident Evil Requiem* (`1440p @ 240 Hz`, HDR10 PQ, FSR Quality `67%`, `HUDLess=YES`, `Async=OFF`)
+*Measured with: NoExcuse-FG `v1.5.6`.*
 
 | Mode (`RX 7800 XT`) | Output FPS | Base FPS | 1% Low | Avg Jitter | MLFG GPU Time |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -93,6 +103,7 @@ Measured on **AMD Radeon RX 7800 XT** (`2560×1440 @ 240 Hz`, RDNA 3 `NATIVE` FP
 Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 240 Hz`, FSR 4 Balanced `59%`, `RT=OFF`, `Async=ON`, `Anti-Lag 2=ACTIVE`, `v1.5.4–v1.5.5` baseline):
 
 ### A. 4-Profile Performance Scaling (`NATIVE` → `QUALITY` → `BALANCED` → `FAST 75%` / `FAST 50%`)
+*Measured with: NoExcuse-FG `v1.5.4–v1.5.5` baseline.*
 
 | Profile (`RDNA2Int8`) | `2×` MLFG GPU (vs `NATIVE`) | `2×` Out FPS & Jitter | `4×` MLFG GPU / Out FPS | `6×` MLFG GPU / Out FPS | `Auto` @ 240 Hz |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -103,6 +114,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 | **`FAST 50%`** (`3`) | **`2.81 ms`** (**`-60.6%`**, `2.54×`) | **`244.7 FPS`** (`0.20 ms`) | **`3.35 ms`** | **`4.15 ms`** / **`398.1 FPS`** (`241.5` 1%L) | Verified live at `99% GPU` (`2.98–3.01 ms`) |
 
 ### B. Fixed-Scene Zero-Restart Live Hot-Swap (`RX 6800`, Stationary Camera, `94–99% GPU`)
+*Measured with: NoExcuse-FG `v1.5.4–v1.5.5` baseline.*
 *Cyberpunk 2077 `2560×1440`, FSR 4 Quality `67%`, `2×`, `VRR=OFF`, `110+` live hot-swaps (`97,463` presents, `0` errors, `0 MB` VRAM drift):*
 
 | Live Profile (Zero Restart) | Base FPS (`ms`) | Out FPS (`ms`) | `MLFG` GPU (`ms`) | Net Gain vs `NATIVE` |
@@ -118,6 +130,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 ## 3. Image Quality (PSNR) & Sustained 1440p GPU Timing (`RX 7800 XT`)
 
 ### A. 4-Scene OOD OutRGB PSNR vs. RDNA 3 HW-WMMA Reference (`ood_psnr.exe`, `2560×1440`)
+*Measured with: NoExcuse-FG `v1.5.6` (RDNA 2/3 shader packs unchanged through `v1.5.7.8`).*
 
 | Profile | Normal SDR | OOD Night | OOD HDR 1000-nit | OOD FastMotion |
 | :--- | :---: | :---: | :---: | :---: |
@@ -128,6 +141,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 | **`RDNA2 FAST 50%`** (`50%` neural + 100% `pass190`) | `26.96 dB` | `24.83 dB` | `19.00 dB` | `9.46 dB` |
 
 ### B. Sustained Isolated `FG_ONLY` 1440p GPU Timing (`RX 7800 XT`, `54`-pass RDNA 3 vs RDNA 2 Profiles)
+*Measured with: NoExcuse-FG `v1.5.6` (RDNA 2/3 shader packs unchanged through `v1.5.7.8`).*
 
 | Backend / Profile | Sustained `FG_ONLY` (1440p) | Notes |
 | :--- | :---: | :--- |
@@ -142,17 +156,20 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 
 ---
 
-## 4. Synthetic DX12 & Zero-Touch Verification Suite (`v1.5.7.1`)
+## 4. Synthetic DX12 & Zero-Touch Verification Suite (`v1.5.7.1` / `v1.5.7.6–v1.5.7.7`)
+*Measured with: NoExcuse-FG `v1.5.7.1` (17-case baseline); `v1.5.7.6` added `CASE 18` for 18 total cases (`18/18 PASS` on `v1.5.7.6–v1.5.7.7`).*
 
 | Test Suite | Target Path | Result |
 | :--- | :--- | :--- |
 | `test_mfg_swapchain.exe` (`6×` + `ResizeBuffers`) | RDNA 3 (`RX 7800 XT`) | **`ALL_TESTS_PASSED`** (`fgCallbacks=24`, `devRem=0x00000000`, `rc=0`) |
-| `test_cross_engine_stress.exe` (`17` isolated edge-case suites) | RDNA 3 & RDNA 2 | **`17/17 PASS`** (`0` crashes, `0` D3D12 errors; covers HDR10/scRGB, DRS, odd/ultrawide/>4K, `1080p @ 50%` fallback, broken HUDLess `6×`, GoT `6×`, standalone direct SwapChain `CASE16`, Depth-Aware `0/480` bleed `CASE17`) |
+| `test_cross_engine_stress.exe` (`17` isolated edge-case suites, **`v1.5.7.1`**) | RDNA 3 & RDNA 2 | **`17/17 PASS`** (`0` crashes, `0` D3D12 errors; covers HDR10/scRGB, DRS, odd/ultrawide/>4K, `1080p @ 50%` fallback, broken HUDLess `6×`, GoT `6×`, standalone direct SwapChain `CASE16`, Depth-Aware `0/480` bleed `CASE17`) |
+| `test_cross_engine_stress.exe` (`18` isolated edge-case suites, **`v1.5.7.6–v1.5.7.7`**) | RDNA 3 & RDNA 2 | **`18/18 PASS`** (`CASE 18` `hogwarts_hudfix_ring8_sync_4x` added in `v1.5.7.6`: `8×2` ring, `HUD-FIX: ACTIVE`, `MFG LIVE 4x`, `al2Tags=0`, `devRem=0x00000000`) |
 | Zero-Touch SteamStub & Adrenalin Integrity (`version.dll` & `dxgi.dll`) | Monolithic FFX (`amd_fidelityfx_dx12.dll`) | **`PASS`** (`k32GpaHook=1`, `k32Gpa=5`, `0` bytes altered in host DLL, `0` FG leaks, unload/reload rebind verified, `3/3` installer + `3/3` INI `Vice Sunset` migration cases) |
 
 ---
 
 ## 5. Historical Baseline: FSR 4.0.2 MLFG vs. FSR 3.1.6 Optical Flow (`RX 7800 XT`, `v1.0.0` Core)
+*Measured with: NoExcuse-FG `v1.0.0` core.*
 
 *Controlled synthetic AAA Direct-Queue contention benchmark (`~9.5 ms` base render pass, `±6%` variance + `+15%` spikes every 37 frames, 2 frames in flight, `1440p`, `v1.0.0` `1.89–2.01 ms` core; note that `v1.5.6` RDNA 3 core is further reduced to `~1.36 ms`):*
 
@@ -169,6 +186,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 ---
 
 ## 6. Multi-Resolution & HDR Stability (`RX 7800 XT`, 600-Frame Suite)
+*Measured with: `TODO` (exact build version not logged in original baseline; early `v1.0.0` / `v1.5.x` suite).*
 
 | Resolution / Mode | Stability (`DeviceRemoved`) |
 | :--- | :---: |
@@ -180,6 +198,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 ---
 
 ## 7. Input Latency (Hardware Measurement Template — Anti-Lag 2 ON vs. OFF)
+*Measured with: `TODO` (not yet measured).*
 
 > Real click-to-photon hardware input latency measurements (`2×–6×` with Anti-Lag 2 toggled) have **not** yet been formally captured. Rows below are intentionally left blank (`TODO`) until measured with hardware instrumentation (e.g., PresentMon PCL / AMD FLM / LDAT).
 

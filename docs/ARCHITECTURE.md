@@ -1,7 +1,7 @@
-# Technical Architecture (Applies to v1.5.6 – v1.5.7.7)
+# Technical Architecture (Applies to v1.5.6 – v1.5.7.8)
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG `v1.5.6` through `v1.5.7.7`. The core MLFG/MFG compute pipeline has remained unchanged since `v1.5.6` (`v1.5.7` added opt-in Depth-Aware / FG Guard, `v1.5.7.1` hardened Zero-Touch IAT hooking, `v1.5.7.2–v1.5.7.5` added optional `NoExcuse-SR` unified menu interop [Modular + Monolithic `SR Mode` & live `RCAS` sharpness] and overlay UI polish, `v1.5.7.6` expanded the MFG ring to 8 slots with two-stage `FIFO-SYNC`, hitch-outlier guards, `HUD-FIX` translucent UI tuning, and `vodka.exe` direct-SwapChain host support, and `v1.5.7.7` decoupled the unified `[Home]` menu via the versioned `NoExcuseSR_Menu*` ABI v1 host).
+> **Applies to:** NoExcuse-FG `v1.5.6` through `v1.5.7.8`. The core MLFG/MFG compute pipeline has remained unchanged since `v1.5.6` (`v1.5.7` added opt-in Depth-Aware / FG Guard, `v1.5.7.1` hardened Zero-Touch IAT hooking, `v1.5.7.2–v1.5.7.5` added optional `NoExcuse-SR` unified menu interop [Modular + Monolithic `SR Mode` & live `RCAS` sharpness] and overlay UI polish, `v1.5.7.6` expanded the MFG ring to 8 slots with two-stage `FIFO-SYNC`, hitch-outlier guards, `HUD-FIX` translucent UI tuning, and `vodka.exe` direct-SwapChain host support, `v1.5.7.7` decoupled the unified `[Home]` menu via the versioned `NoExcuseSR_Menu*` ABI v1 host, and `v1.5.7.8` added the `Crimson` & `Light` overlay themes plus optional bidirectional Launcher theme sync).
 
 This document explains the core engineering mechanisms behind **NoExcuse-FG** across RDNA 4, RDNA 3 / 3.5, and RDNA 2.
 
@@ -82,7 +82,7 @@ Games integrating AMD Anti-Lag 2 (`amd_ags_x64.dll`) signal frame interpolation 
 
 ---
 
-## 4. Zero-Dependency 5-Theme TrueType DX12 Compute Overlay (`src/mfg_overlay.h` & `src/mfg_overlay_ui.h`)
+## 4. Zero-Dependency 8-Theme TrueType DX12 Compute Overlay (`src/mfg_overlay.h` & `src/mfg_overlay_ui.h`)
 
-- Renders a dirty-rect-cached TrueType UI (`Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic` themes) onto a staging patch composited via a single CS 6.6 compute shader (`tools/gen_mfg_overlay.cpp`) with zero ImGui, zero D3D11On12, and zero external hook libraries.
+- Renders a dirty-rect-cached TrueType UI (`Vice Sunset` default, `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, plus `Crimson` and `Light` added in `v1.5.7.8`; `OVERLAY_THEME_COUNT = 8`) onto a staging patch composited via a single CS 6.6 compute shader (`tools/gen_mfg_overlay.cpp`) with zero ImGui, zero D3D11On12, and zero external hook libraries.
 - Supports SDR (`sRGB`, 8-bit & 10-bit), HDR10 (`PQ / ST.2084`), and scRGB (`FP16 linear`) swapchains with automatic BGRA swizzle and arrow-only input capture (`OverlayInputBlocker`).
