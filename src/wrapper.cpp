@@ -658,14 +658,14 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.7.9 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.7.10 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, modeLabel,
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.7.9", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.7.10", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
         logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d MenuKey=%s(0x%02X) FpsKey=%s(0x%02X) Theme=%s (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,

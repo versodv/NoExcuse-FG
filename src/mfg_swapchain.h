@@ -403,14 +403,16 @@ struct EngineState {
     // D3DKMT real-time GPU 3D/Compute utilization probe (zero external deps, prevents DFG CPU/GPU overlap ping-pong!)
     bool              gpuProbeInitDone = false;
     bool              gpuProbeReady = false;
+    std::atomic<bool> gpuProbeTrustworthy{false};
     LUID              gpuAdapterLuid{};
     uint32_t          gpuNodeCount = 0;
     int               gpuNodeIdOffset = 0x320;
     int64_t           gpuPrevPollQpc = 0;
-    int64_t           gpuPrevNode0Rt = 0;
+    int64_t           gpuPrevGlobalNodeRt[16] = {};
     int64_t           gpuPrevProcNodeRt[16] = {};
     double            emaGpuUtil = 0.85;
     int               gpuProbeSamples = 0;
+    uint32_t          gpuActiveGlobalMask = 0;
     uint32_t          gpuActiveNodeMask = 0;
     uint32_t          gpuPollCycle = 0;
     std::atomic<float> liveGpuUtilPct{0.0f};
@@ -866,12 +868,15 @@ static void pollGpuUtil(int64_t nowQpc) {
         g_mfg.gpuNodeIdOffset = foundOff;
         g_mfg.gpuPrevPollQpc = nowQpc;
 
-        // Baseline sample: global Node 0 (Primary 3D Engine) + per-process nodes (3D + Async Compute)
-        memset(buf, 0, sizeof(buf));
-        *(uint32_t*)(buf + 0x00) = 5u;
-        memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
-        *(uint32_t*)(buf + foundOff) = 0u;
-        if (sQueryStats(buf) == 0) g_mfg.gpuPrevNode0Rt = *(int64_t*)(buf + 0x18);
+        // Baseline sample: ALL global nodes (catches 3D + High-Priority/Compute engines like RDNA3 Node 7)
+        // + per-process nodes (3D + Async Compute)
+        for (uint32_t n = 0; n < nodeCnt; ++n) {
+            memset(buf, 0, sizeof(buf));
+            *(uint32_t*)(buf + 0x00) = 5u;
+            memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+            *(uint32_t*)(buf + foundOff) = n;
+            g_mfg.gpuPrevGlobalNodeRt[n] = (sQueryStats(buf) == 0) ? *(int64_t*)(buf + 0x18) : 0;
+        }
 
         HANDLE hCurProc = GetCurrentProcess();
         for (uint32_t n = 0; n < nodeCnt; ++n) {
@@ -884,7 +889,9 @@ static void pollGpuUtil(int64_t nowQpc) {
         }
 
         g_mfg.gpuProbeReady = true;
+        g_mfg.gpuProbeTrustworthy.store(false, std::memory_order_relaxed);
         g_mfg.gpuProbeSamples = 0;
+        g_mfg.gpuActiveGlobalMask = 1u;
         g_mfg.gpuActiveNodeMask = 0;
         g_mfg.gpuPollCycle = 0;
         if (g_mfg.log) {
@@ -902,11 +909,14 @@ static void pollGpuUtil(int64_t nowQpc) {
         // Re-baseline running-time counters after long pause / Alt-Tab so the next poll
         // does not compute a multi-second delta over 200 ms and falsely spike GPU util to 100%.
         alignas(16) uint8_t reBuf[2048] = {};
-        *(uint32_t*)(reBuf + 0x00) = 5u;
-        memcpy(reBuf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
-        *(uint32_t*)(reBuf + g_mfg.gpuNodeIdOffset) = 0u;
-        if (sQueryStats(reBuf) == 0) {
-            g_mfg.gpuPrevNode0Rt = *(int64_t*)(reBuf + 0x18);
+        for (uint32_t n = 0; n < g_mfg.gpuNodeCount; ++n) {
+            memset(reBuf, 0, sizeof(reBuf));
+            *(uint32_t*)(reBuf + 0x00) = 5u;
+            memcpy(reBuf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+            *(uint32_t*)(reBuf + g_mfg.gpuNodeIdOffset) = n;
+            if (sQueryStats(reBuf) == 0) {
+                g_mfg.gpuPrevGlobalNodeRt[n] = *(int64_t*)(reBuf + 0x18);
+            }
         }
         HANDLE hCurProcRe = GetCurrentProcess();
         for (uint32_t n = 0; n < g_mfg.gpuNodeCount; ++n) {
@@ -927,27 +937,41 @@ static void pollGpuUtil(int64_t nowQpc) {
     double maxUtil = 0.0;
 
     // 1. Global Node 0 (Primary 3D Graphics Engine) â€” captures GPU 3D load including any background compositor/capture load
-    *(uint32_t*)(buf + 0x00) = 5u;
-    memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
-    *(uint32_t*)(buf + g_mfg.gpuNodeIdOffset) = 0u;
-    if (sQueryStats(buf) == 0) {
-        int64_t rt = *(int64_t*)(buf + 0x18);
-        int64_t dRt = rt - g_mfg.gpuPrevNode0Rt;
-        g_mfg.gpuPrevNode0Rt = rt;
-        if (dRt > 0) {
-            double u = (double)dRt / dt100ns;
-            if (u > maxUtil) maxUtil = u;
+    const uint32_t cycle = g_mfg.gpuPollCycle++;
+    const bool inWarmup = (cycle < 5u);
+    const bool rescanAll = inWarmup || ((cycle % 25u) == 0u);
+    const uint32_t allNodesMask = (g_mfg.gpuNodeCount >= 32u) ? 0xFFFFFFFFu : ((1u << g_mfg.gpuNodeCount) - 1u);
+
+    // 1. Global active GPU nodes (type=5) - captures Primary 3D (Node 0) AND alternate/high-priority 3D/Compute
+    //    engines (e.g. RDNA 3 Node 7) even when per-process PROCESS_NODE counters are restricted or zeroed.
+    const uint32_t prevGlobalMask = g_mfg.gpuActiveGlobalMask;
+    const uint32_t queryGlobalMask = rescanAll ? allNodesMask : (prevGlobalMask | 1u);
+    for (uint32_t n = 0; n < g_mfg.gpuNodeCount; ++n) {
+        const uint32_t bit = 1u << n;
+        if ((queryGlobalMask & bit) == 0u) continue;
+        memset(buf, 0, sizeof(buf));
+        *(uint32_t*)(buf + 0x00) = 5u;
+        memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+        *(uint32_t*)(buf + g_mfg.gpuNodeIdOffset) = n;
+        if (sQueryStats(buf) == 0) {
+            int64_t rt = *(int64_t*)(buf + 0x18);
+            int64_t dRt = rt - g_mfg.gpuPrevGlobalNodeRt[n];
+            g_mfg.gpuPrevGlobalNodeRt[n] = rt;
+            if (dRt > 0) {
+                g_mfg.gpuActiveGlobalMask |= bit;
+                if (inWarmup || (prevGlobalMask & bit) != 0u || n == 0u) {
+                    double u = (double)dRt / dt100ns;
+                    if (u > maxUtil) maxUtil = u;
+                }
+            }
         }
     }
 
     // 2. Current process across active GPU nodes (captures Async Compute / MLFG compute engines while skipping idle nodes)
     HANDLE hCurProc = GetCurrentProcess();
-    const uint32_t cycle = g_mfg.gpuPollCycle++;
-    const bool inWarmup = (cycle < 5u);
-    const bool rescanAll = inWarmup || ((cycle % 25u) == 0u);
     const uint32_t prevMask = g_mfg.gpuActiveNodeMask;
     const uint32_t queryMask = rescanAll
-        ? ((g_mfg.gpuNodeCount >= 32u) ? 0xFFFFFFFFu : ((1u << g_mfg.gpuNodeCount) - 1u))
+        ? allNodesMask
         : (prevMask ? prevMask : 1u);
     for (uint32_t n = 0; n < g_mfg.gpuNodeCount; ++n) {
         const uint32_t bit = 1u << n;
@@ -980,6 +1004,15 @@ static void pollGpuUtil(int64_t nowQpc) {
     }
     g_mfg.gpuProbeSamples++;
     g_mfg.liveGpuUtilPct.store((float)(g_mfg.emaGpuUtil * 100.0), std::memory_order_relaxed);
+    // Hardware-timestamp sanity check: if D3D12 GPU timestamps prove MLFG alone occupies >= X% of base frame time
+    // yet D3DKMT reports below 75% of that floor, mark the probe untrustworthy so DFG and ratchetUnwind never act on bogus 2% readings!
+    const double mlfgGpuMsNow = (double)g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed);
+    const double baseDtNow    = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
+    const bool mlfgProvesBusy = (mlfgGpuMsNow >= 0.5 && baseDtNow >= 3.0 && baseDtNow <= 100.0);
+    const double minPlausibleUtil = mlfgProvesBusy ? std::min(0.50, (mlfgGpuMsNow / baseDtNow) * 0.75) : 0.0;
+    const bool probeTrustworthy = (g_mfg.gpuProbeSamples >= 2) &&
+        (!mlfgProvesBusy || g_mfg.emaGpuUtil >= minPlausibleUtil);
+    g_mfg.gpuProbeTrustworthy.store(probeTrustworthy, std::memory_order_relaxed);
 }
 
 // Called directly from ANY of the 5 AMD Interpolation Thread pacer copies once per base frame!
@@ -1100,7 +1133,7 @@ static uint32_t handleAmdPacerHookImpl(
             const bool aboveVrr = (!vrrCapped) || (g_mfg.pacerLastBaseT > vrrFloorTicks + (int64_t)(0.5 * qpcMs));
             const float gpuPctNow = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
             const float origProxyNow = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
-            const bool haveGpuNow = g_mfg.gpuProbeReady && (g_mfg.gpuProbeSamples >= 2) && (gpuPctNow > 1.0f);
+            const bool haveGpuNow = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed) && (gpuPctNow > 1.0f);
             // Unwind both genuine scene speedups (>4.5% faster) AND true self-sustaining Presenter ratchet traps
             // (where origProxyPresent actually blocks >= 6 ms waiting on Presenter while GPU has headroom).
             // Never fire on steady CPU/GPU-limited frames where origProxyNow < 6 ms (effBaseT = 99.0% would
@@ -1111,8 +1144,11 @@ static uint32_t handleAmdPacerHookImpl(
                 const bool fastSpeedup   = (dtP < (g_mfg.pacerLastBaseT * 955LL) / 1000LL);
                 const float al2ProxyThresh = (haveGpuNow && gpuPctNow < 70.0f) ? 10.0f : 14.0f;
                 const bool proxyBlocked  = (origProxyNow >= 6.0f) && (!al2Active || origProxyNow >= al2ProxyThresh);
+                // When Anti-Lag 2 is active, origProxyPresent intentionally waits for GPU pacing; only unwind
+                // ratchetLocked when a trustworthy GPU probe confirms genuine GPU headroom (< 78%)!
+                const bool gpuHasHeadroom = haveGpuNow ? (gpuPctNow < 78.0f) : !al2Active;
                 const bool ratchetLocked = proxyBlocked &&
-                    (!haveGpuNow || gpuPctNow < 78.0f) &&
+                    gpuHasHeadroom &&
                     (dtP <= (g_mfg.pacerLastBaseT * 1008LL) / 1000LL);
                 if (g_mfg.pacerUnwindGrace > 0) {
                     // 1-frame grace after an unwind: the already-in-flight previous Presenter sleep still reports
@@ -1542,7 +1578,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.7.9", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.7.10", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -2728,7 +2764,9 @@ static void releaseAllPresentObjects() {
     g_mfg.scContext = nullptr;
     g_mfg.gpuProbeInitDone = false;
     g_mfg.gpuProbeReady = false;
+    g_mfg.gpuProbeTrustworthy.store(false, std::memory_order_relaxed);
     g_mfg.gpuProbeSamples = 0;
+    g_mfg.gpuActiveGlobalMask = 0;
     g_mfg.gpuActiveNodeMask = 0;
     g_mfg.gpuPollCycle = 0;
     g_mfg.al2NegCachedSc = nullptr;
@@ -5397,18 +5435,22 @@ static HRESULT handleProxyPresent(
             (cfg.dfgAuto != prevCfg.dfgAuto) ||
             (cfg.dfgTargetFps != prevCfg.dfgTargetFps);
         if (vrrOrTargetChanged || multChanged) {
-            // Instantly release stale low-Hz VRR pacer history when VRR ceiling changes (e.g. 144Hz -> 240Hz / OFF)
-            const int newEffHz = (cfg.vrrMode == VRR_AUTO) ? (monHz >= 30 ? monHz : 144) : cfg.vrrManualHz;
-            const double newTargetOut = (cfg.selectedMode == MODE_DFG && !cfg.dfgAuto)
-                ? (double)cfg.dfgTargetFps
-                : ((cfg.vrrMode == VRR_OFF) ? 0.0 : ((double)newEffHz * 0.965));
-            const double newFloorMs = (newTargetOut >= 30.0)
-                ? std::clamp((1000.0 * (double)curMult) / newTargetOut, 3.0, 120.0)
-                : 0.0;
-            const double oldEma = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
-            const double safeFastMs = std::max(newFloorMs, std::clamp(g_mfg.emaUncappedRenderMs, 5.0, 22.0));
-            if (oldEma > safeFastMs + 0.5) {
-                g_mfg.emaGameBaseDtMs.store(safeFastMs, std::memory_order_relaxed);
+            // Only release stale low-Hz VRR pacer history when the limiter was actually throttling frames
+            // (emaVrrWaitMs >= 1.0 ms). When running below the VRR ceiling (GPU/CPU-bound), emaGameBaseDtMs
+            // is the TRUE game frame time — never clobber it downward on mode switch (which caused 2X sawtooth)!
+            if (g_mfg.emaVrrWaitMs >= 1.0) {
+                const int newEffHz = (cfg.vrrMode == VRR_AUTO) ? (monHz >= 30 ? monHz : 144) : cfg.vrrManualHz;
+                const double newTargetOut = (cfg.selectedMode == MODE_DFG && !cfg.dfgAuto)
+                    ? (double)cfg.dfgTargetFps
+                    : ((cfg.vrrMode == VRR_OFF) ? 0.0 : ((double)newEffHz * 0.965));
+                const double newFloorMs = (newTargetOut >= 30.0)
+                    ? std::clamp((1000.0 * (double)curMult) / newTargetOut, 3.0, 120.0)
+                    : 0.0;
+                const double oldEma = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
+                const double safeFastMs = std::max(newFloorMs, std::clamp(g_mfg.emaUncappedRenderMs, 5.0, 22.0));
+                if (oldEma > safeFastMs + 0.5) {
+                    g_mfg.emaGameBaseDtMs.store(safeFastMs, std::memory_order_relaxed);
+                }
             }
             g_mfg.vrrNextProxyQpc = 0;
             upgradePacerReset(1);
@@ -5462,7 +5504,9 @@ static HRESULT handleProxyPresent(
 
     // 4. Track BOTH CPU render time AND real hardware GPU 3D/Compute busy ratio (D3DKMT) for Dynamic MFG!
     pollGpuUtil(enterProxyQpc.QuadPart);
-    const double effProxyMs = (g_mfg.emaVrrWaitMs >= 0.5 || targetOutFps >= 30.0)
+    // Only clamp origProxyPresent wait when VRR limiter is ACTUALLY sleeping (emaVrrWaitMs >= 0.5 ms);
+    // when below VRR ceiling (GPU/CPU-bound), origProxyMs is real GPU/Anti-Lag-2 render wait!
+    const double effProxyMs = (g_mfg.emaVrrWaitMs >= 0.5)
         ? std::min(g_mfg.lastOrigProxyMs, 2.5)
         : g_mfg.lastOrigProxyMs;
     const double rawRenderMs = gameEngineMs + effProxyMs;
@@ -5481,7 +5525,7 @@ static HRESULT handleProxyPresent(
         const double curBaseFps     = 1000.0 / std::max(2.0, g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed));
         const double cpuUncappedFps = 1000.0 / std::max(1.5, g_mfg.emaUncappedRenderMs);
         double rawBaseFps           = cpuUncappedFps;
-        const bool haveGpu          = g_mfg.gpuProbeReady && (g_mfg.gpuProbeSamples >= 2);
+        const bool haveGpu          = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed);
         const double gpuUtilNow     = g_mfg.emaGpuUtil;
         if (haveGpu) {
             // Track actual peak GPU utilization when uncapped (Async Compute / RT titles often saturate at 88-92%, not 100%).
@@ -5646,7 +5690,8 @@ static HRESULT handleProxyPresent(
                     targetQ = curQ.QuadPart;
                 }
             }
-            if (targetQ < curQ.QuadPart - (minTicks / 4)) {
+            const int64_t maxCatchupTicks = std::min<int64_t>(minTicks / 16, (int64_t)(1.0 * qpcMs));
+            if (targetQ < curQ.QuadPart - maxCatchupTicks) {
                 targetQ = curQ.QuadPart;
             }
             g_mfg.vrrNextProxyQpc = targetQ;
@@ -6807,7 +6852,7 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
     {
         const double curBaseFps = 1000.0 / std::max(2.0, g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed));
         double rawBaseFps = curBaseFps;
-        const bool haveGpu = g_mfg.gpuProbeReady && (g_mfg.gpuProbeSamples >= 2);
+        const bool haveGpu = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed);
         const double gpuUtilNow = g_mfg.emaGpuUtil;
         if (haveGpu) {
             if (vrrWaitEma < 0.5 && gpuUtilNow >= 0.78) {
@@ -9789,7 +9834,8 @@ static uint32_t dispatchFrameGenMfg(
                         targetQ = curQ.QuadPart;
                     }
                 }
-                if (targetQ < curQ.QuadPart - (minTicks / 4)) {
+                const int64_t maxCatchupTicks = std::min<int64_t>(minTicks / 16, (int64_t)(1.0 * qpcMs));
+                if (targetQ < curQ.QuadPart - maxCatchupTicks) {
                     targetQ = curQ.QuadPart;
                 }
                 g_mfg.directVrrNextQpc = targetQ;
