@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.5.8";
+static constexpr const char* kProductVersion = "1.5.9";
 
 // Native Windows RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
@@ -290,6 +290,7 @@ static const char* kExpectedOrigSha256 = "E6843252F58B0341A0D80F6A20BC0D840643EE
 static bool g_cfgDisableLog       = false;
 static bool g_cfgForceRdna2       = false;
 static int  g_cfgRdna2Int8        = 3; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled+INT8, default on RDNA 2)
+static std::atomic<int>  g_cfgNeuralScaleAtomic{0};
 static int  g_cfgNeuralScale      = 0; // 0=auto (75% @ <=1440p / 50% @ 4K for FAST), or explicit 75 / 50 override
 static bool g_cfgForceSync        = false;
 static int  g_cfgDisableHudless   = 0; // 0=Auto black-HUDLess guard, 1=Force disable HUDLess, 2=Force keep HUDLess
@@ -404,9 +405,10 @@ static void flushPacingReport(const char* reason, bool writeCsv) {
     const double p95Jit = deltas.empty() ? 0.0 : deltas[(size_t)(0.95 * (deltas.size() - 1))];
     const double avgBaseFps = (avgMs > 0.0) ? (1000.0 / avgMs) : 0.0;
 
+    const int curMult = std::max(1, mfg::getLiveMultiplier());
     logMsg("[RDNA-MLFG] === PACING REPORT (%s, %zu frames) ===\n", reason, n);
-    logMsg("[RDNA-MLFG]   Base FPS : Avg=%.1f | 1%%Low=%.1f | 0.1%%Low=%.1f  (Output 2x FG ~%.1f FPS)\n",
-        avgBaseFps, low1Fps, low01Fps, avgBaseFps * 2.0);
+    logMsg("[RDNA-MLFG]   Base FPS : Avg=%.1f | 1%%Low=%.1f | 0.1%%Low=%.1f  (Output %dx FG ~%.1f FPS)\n",
+        avgBaseFps, low1Fps, low01Fps, curMult, avgBaseFps * (double)curMult);
     logMsg("[RDNA-MLFG]   Frametime: Avg=%.2f ms | Med=%.2f | P95=%.2f | P99=%.2f | Max=%.2f ms\n",
         avgMs, medMs, p95Ms, p99Ms, maxMs);
     logMsg("[RDNA-MLFG]   Jitter   : Avg|dDT|=%.2f ms | P95|dDT|=%.2f ms | Stutter(>1.5x=%zu, >2.0x=%zu)\n",
@@ -417,10 +419,10 @@ static void flushPacingReport(const char* reason, bool writeCsv) {
             if (p.empty()) return;
             FILE* f = fopen(p.c_str(), "w");
             if (!f) return;
-            fprintf(f, "frame,dt_ms,abs_delta_ms\n");
+            fprintf(f, "frame,dt_ms,abs_delta_ms,mult\n");
             for (size_t i = 0; i < n; ++i) {
                 float d = (i > 0) ? fabsf(g_pacingDtMs[i] - g_pacingDtMs[i - 1]) : 0.0f;
-                fprintf(f, "%zu,%.4f,%.4f\n", i + 1, g_pacingDtMs[i], d);
+                fprintf(f, "%zu,%.4f,%.4f,%d\n", i + 1, g_pacingDtMs[i], d, curMult);
             }
             fclose(f);
         };
@@ -625,7 +627,7 @@ static void ensureLoaded() {
         initOverlayCfg.dfgAuto      = readBoolEnvOrIni("MLFG_DFG_AUTO", iniPath.c_str(), "DfgAuto", true);
         initOverlayCfg.dfgTargetFps = std::clamp(readIntEnvOrIni("MLFG_DFG_TARGET_FPS", iniPath.c_str(), "DfgTargetFps", 180), 40, 600);
         initOverlayCfg.rdna2Int8    = g_cfgRdna2Int8;
-        initOverlayCfg.neuralScale  = (g_cfgNeuralScale == 50 || g_cfgNeuralScale == 75) ? g_cfgNeuralScale : 0;
+        initOverlayCfg.neuralScale  = (g_cfgNeuralScale == 50 || g_cfgNeuralScale == 75 || g_cfgNeuralScale == 100) ? g_cfgNeuralScale : 0;
         {
             char thBuf[32] = {};
             int thVal = mfg::THEME_VICE;
@@ -651,6 +653,9 @@ static void ensureLoaded() {
         if (GetEnvironmentVariableA("LOCALAPPDATA", localApp, MAX_PATH) > 0) {
             g_localDir = std::string(localApp) + "\\RDNA3-MLFG";
             CreateDirectoryA(g_localDir.c_str(), nullptr);
+            if (!g_cfgEnablePacingStats) {
+                DeleteFileA((g_localDir + "\\pacing.csv").c_str());
+            }
         }
         if (!g_cfgDisableLog) {
             std::string logPath = dir + "rdna_mlfg.log";
@@ -662,7 +667,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.8 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.9 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -688,7 +693,7 @@ static void ensureLoaded() {
                         onZeroTouchHostDiscovered(hUntouched, zero_touch::getRealGetProcAddress());
                     }
                 }
-                logMsg("[RDNA-MLFG] Zero-Touch Monolithic host: Untouched AMD-signed 'amd_fidelityfx_dx12.dll' -> %p (proxy=%s, exports=%d, chained=%d, k32GpaHook=%d, iatMods=%u, iatSlots=%u, gpa=%u, k32Gpa=%u — Adrenalin FSR 4 Upscaler upgrade preserved!)\n",
+                logMsg("[RDNA-MLFG] Zero-Touch Monolithic host: Loaded 'amd_fidelityfx_dx12.dll' -> %p (proxy=%s, exports=%d, chained=%d, k32GpaHook=%d, iatMods=%u, iatSlots=%u, gpa=%u, k32Gpa=%u)\n",
                     g_hostDll,
                     zero_touch::proxyKindName(zero_touch::getActiveKind()),
                     (g_hostCreateContext && g_hostDestroyContext && g_hostConfigure && g_hostQuery && g_hostDispatch) ? 1 : 0,

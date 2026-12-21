@@ -1627,7 +1627,7 @@ if ([System.IO.File]::Exists($iniSrc)) {
         if ([System.IO.File]::Exists($OutPath)) {
             try { [System.IO.File]::SetAttributes($OutPath, [System.IO.FileAttributes]::Normal) } catch {}
         }
-        [System.IO.File]::WriteAllLines($OutPath, $out.ToArray(), [System.Text.Encoding]::ASCII)
+        [System.IO.File]::WriteAllLines($OutPath, $out.ToArray(), [System.Text.UTF8Encoding]::new($false))
     }
 
     if (![System.IO.File]::Exists($iniDst)) {

@@ -195,7 +195,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.8";
+    std::string versionStr = "1.5.9";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -233,6 +233,8 @@ struct GraphicsProfile {
     bool        allowAsync = false;
     bool        hudlessAttached = false;
     bool        antiLag2Active = false;
+    bool        antiLag2DirectFallback = false;
+    bool        antiGhost = false;
     bool        depthAware = false;
     bool        fgGuard = false;
 
@@ -478,7 +480,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.8", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.5.9", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);
@@ -679,6 +681,14 @@ public:
     void onAntiLag2Detected() {
         std::lock_guard<std::mutex> lk(mtx);
         prof.antiLag2Active = true;
+    }
+    void onAntiLag2DirectFallbackDetected() {
+        std::lock_guard<std::mutex> lk(mtx);
+        prof.antiLag2DirectFallback = true;
+    }
+    void setAntiGhost(bool en) {
+        std::lock_guard<std::mutex> lk(mtx);
+        prof.antiGhost = en;
     }
 
     void onMfgQualityFlags(bool depthOn, bool guardOn) {
@@ -1130,10 +1140,10 @@ public:
                 vrrLabel, p->effHz, p->manualHz, vrrCeil, p->dfgAuto ? 1 : 0, p->dfgTargetFps); doc += buf;
             snprintf(buf, sizeof(buf), "  Resolution      : Render=%ux%u -> Display=%ux%u @ %dHz (%s, %s)\n",
                 p->prof.renderW, p->prof.renderH, p->prof.displayW, p->prof.displayH, p->prof.monitorHz,
-                formatName(p->prof.backBufferFmt), hdrStr); doc += buf;
+                formatName(p->prof.backBufferFmt, p->prof.transferFunc), hdrStr); doc += buf;
             snprintf(buf, sizeof(buf), "  Pipeline Flags  : Async=%s | HUDLess=%s | Anti-Lag 2=%s\n",
                 p->prof.allowAsync ? "ON" : "OFF", p->prof.hudlessAttached ? "YES" : "NO",
-                p->prof.antiLag2Active ? "ACTIVE(0x0C)" : "OFF"); doc += buf;
+                p->prof.antiLag2Active ? "ACTIVE(0x0C)" : (p->prof.antiLag2DirectFallback ? "DIRECT/FALLBACK" : "OFF")); doc += buf;
             if (!p->prof.gameConfigSummary.empty()) {
                 snprintf(buf, sizeof(buf), "  Game Settings   : [%s] %s\n",
                     p->prof.gameConfigSource.c_str(), p->prof.gameConfigSummary.c_str()); doc += buf;
@@ -1240,14 +1250,15 @@ private:
         return BUCKET_2X;
     }
 
-    static const char* formatName(DXGI_FORMAT fmt) {
+    // 1. Fixed format name without assuming HDR10 PQ when transferFunc == 0
+    static const char* formatName(DXGI_FORMAT fmt, uint32_t transferFunc = 0u) {
         switch (fmt) {
-            case DXGI_FORMAT_R8G8B8A8_UNORM:       return "RGBA8_UNORM (SDR)";
-            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:  return "RGBA8_SRGB (SDR)";
-            case DXGI_FORMAT_B8G8R8A8_UNORM:       return "BGRA8_UNORM (SDR)";
-            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:  return "BGRA8_SRGB (SDR)";
-            case DXGI_FORMAT_R10G10B10A2_UNORM:    return "RGB10A2_UNORM (HDR10 PQ)";
-            case DXGI_FORMAT_R16G16B16A16_FLOAT:   return "RGBA16F (scRGB HDR)";
+            case DXGI_FORMAT_R8G8B8A8_UNORM:       return "RGBA8_UNORM";
+            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:  return "RGBA8_SRGB";
+            case DXGI_FORMAT_B8G8R8A8_UNORM:       return "BGRA8_UNORM";
+            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:  return "BGRA8_SRGB";
+            case DXGI_FORMAT_R10G10B10A2_UNORM:    return (transferFunc == 1u) ? "RGB10A2_UNORM (PQ)" : "RGB10A2_UNORM";
+            case DXGI_FORMAT_R16G16B16A16_FLOAT:   return (transferFunc == 2u) ? "RGBA16F (scRGB)" : "RGBA16F";
             default:                               return "DXGI_FMT_OTHER";
         }
     }
@@ -1597,8 +1608,8 @@ private:
         log("[RDNA-MLFG] [GFX-LIVE] Display=%ux%u @ %dHz (%s) | Render=%ux%u [%s] | Format=%s (%s max=%.0f nits) | Async=%d HUDLess=%d AntiLag2=%d FOV=%.1fdeg\n",
             snap.displayW, snap.displayH, snap.monitorHz, snap.fullscreen ? "Fullscreen" : "Borderless/Windowed",
             snap.renderW, snap.renderH, upStr.c_str(),
-            formatName(snap.backBufferFmt), hdrStr, snap.maxLumNits,
-            snap.allowAsync ? 1 : 0, snap.hudlessAttached ? 1 : 0, snap.antiLag2Active ? 1 : 0, snap.fovDeg);
+            formatName(snap.backBufferFmt, snap.transferFunc), hdrStr, snap.maxLumNits,
+            snap.allowAsync ? 1 : 0, snap.hudlessAttached ? 1 : 0, snap.antiLag2Active ? 1 : (snap.antiLag2DirectFallback ? 2 : 0), snap.fovDeg);
     }
 
     static void appendReportRow(std::string& out, const char* rowLabel, const ModeStats& st) {
@@ -1674,14 +1685,15 @@ private:
         snprintf(buf, sizeof(buf), "  Display : %ux%u @ %dHz (%s, bufs=%u, VSync=%u, Tearing=%s) | %s (%s max=%.0f nits)\n",
             prof.displayW, prof.displayH, prof.monitorHz, prof.fullscreen ? "Fullscreen" : "Borderless",
             prof.swapChainBufs, prof.lastSyncInterval, (prof.swapChainFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? "ON" : "OFF",
-            formatName(prof.backBufferFmt), hdrStr, prof.maxLumNits);
+            formatName(prof.backBufferFmt, prof.transferFunc), hdrStr, prof.maxLumNits);
         out += buf;
-        snprintf(buf, sizeof(buf), "  Render  : %ux%u [%s]%s | Async=%s | HUDLess=%s | Anti-Lag 2=%s | Depth=%s | Guard=%s | FOV=%.1f deg\n",
+        const char* al2Str = prof.antiLag2Active ? "ACTIVE(0x0C)" : (prof.antiLag2DirectFallback ? "DIRECT/FALLBACK" : "OFF");
+        snprintf(buf, sizeof(buf), "  Render  : %ux%u [%s]%s | Async=%s | HUDLess=%s | Anti-Lag 2=%s | Depth=%s | Guard=%s | AntiGhost=%s | FOV=%.1f deg\n",
             prof.renderW, prof.renderH, upStr.c_str(),
             hasDrs ? " (DRS ACTIVE)" : "",
             prof.allowAsync ? "ON" : "OFF", prof.hudlessAttached ? "YES" : "NO",
-            prof.antiLag2Active ? "ACTIVE(0x0C)" : "OFF",
-            prof.depthAware ? "ON" : "OFF", prof.fgGuard ? "ON" : "OFF", prof.fovDeg);
+            al2Str,
+            prof.depthAware ? "ON" : "OFF", prof.fgGuard ? "ON" : "OFF", prof.antiGhost ? "ON" : "OFF", prof.fovDeg);
         out += buf;
         if (!prof.gameConfigSummary.empty()) {
             snprintf(buf, sizeof(buf), "  Settings: [%s] %s\n", prof.gameConfigSource.c_str(), prof.gameConfigSummary.c_str());
