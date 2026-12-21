@@ -5,6 +5,23 @@ EXPORTS
     ffxDispatch
     ffxQuery
     NoExcuseFG_HasMenu
+    OptiPluginInit
+
+    ; NVNGX DLSSG bridge exports (OptiScaler custom/<name>/dlssg/ & RDNA 4 Flip Meter 2x-6x)
+    NVSDK_NGX_D3D12_Init
+    NVSDK_NGX_D3D12_Init_Ext
+    NVSDK_NGX_D3D12_Shutdown
+    NVSDK_NGX_D3D12_Shutdown1
+    NVSDK_NGX_D3D12_GetScratchBufferSize
+    NVSDK_NGX_D3D12_CreateFeature
+    NVSDK_NGX_D3D12_ReleaseFeature
+    NVSDK_NGX_D3D12_GetFeatureRequirements
+    NVSDK_NGX_D3D12_EvaluateFeature
+    NVSDK_NGX_D3D12_PopulateParameters_Impl
+    NVSDK_NGX_D3D12_AllocateParameters
+    NVSDK_NGX_D3D12_GetCapabilityParameters
+    NVSDK_NGX_D3D12_GetParameters
+    NVSDK_NGX_D3D12_DestroyParameters
 
     ; version.dll Zero-Touch proxy forwarders (17)
     GetFileVersionInfoA=Proxy_GetFileVersionInfoA

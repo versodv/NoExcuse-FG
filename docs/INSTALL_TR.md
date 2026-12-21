@@ -12,11 +12,12 @@
 
 ## 1. Hızlı Kurulum (3 Adım — Derleyici Gerekmez)
 
-1. [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) sayfasından **`noexcuse-fg-v1.5.7.10-release.zip`** dosyasını indirin ve bir klasöre çıkarın (ör. `C:\NoExcuse\`).
+1. [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) sayfasından **`noexcuse-fg-v1.5.8-release.zip`** dosyasını indirin ve bir klasöre çıkarın (ör. `C:\NoExcuse\`).
 2. **`install_game.bat`** dosyasına çift tıklayın (veya oyun klasörünü üzerine sürükleyin):
-   - **İlk kurulum (bilgisayarda 1 kez, otomatik):** RDNA 4 kartlarda shader derlemesini atlar. `v1.5.6` yerel shader paketleri doğrudan yeniden kullanılır (yeniden derleme gerekmez); `v1.5.5.x` ve öncesi tek seferlik ~20 sn yenileme yapar. Mevcut `rdna3_mlfg.ini` dosyanız `ConfigVersion=158` ile güncellenir ve yeni varsayılan **`Vice Sunset`** teması aktif olur (elle seçtiğiniz diğer temalar korunur).
+   - **İlk kurulum (bilgisayarda 1 kez, otomatik):** RDNA 4 kartlarda shader derlemesini atlar. `v1.5.6–v1.5.7.10` yerel shader paketleri doğrudan yeniden kullanılır (yeniden derleme gerekmez); `v1.5.5.x` ve öncesi tek seferlik ~20 sn yenileme yapar. Mevcut `rdna3_mlfg.ini` dosyanız `ConfigVersion=158` ile güncellenir ve yeni varsayılan **`Vice Sunset`** teması aktif olur (elle seçtiğiniz diğer temalar korunur).
    - **Oyun kurulumu:** Otomatik bulunan listeden oyununuzu seçin (Steam, Epic, GOG, Xbox veya herhangi bir klasör). Orijinal dosyalar yedeklenir; istediğiniz zaman **`uninstall_game.bat`** ile tek tıkla kaldırabilirsiniz.
    - **Adrenalin FSR 4 Upscaler Korunur (SteamStub Dahil):** Tek DLL'li FSR 3.1 oyunlarında (Spider-Man vb.) güçlendirilmiş Zero-Touch modu orijinal AMD imzalı `amd_fidelityfx_dx12.dll` dosyasına dokunmaz; AMD Adrenalin'in doğal FSR 4 Upscaler yükseltmesi bozulmadan çalışmaya devam eder.
+   - **İsteğe Bağlı OptiScaler v10+ Desteği:** Bağımsız (standalone) kurulumda OptiScaler gerekmez; ancak OptiScaler v10+ ile kullanmak isterseniz DLL'i `OptiScaler\custom\NoExcuse-FG\ffx_fg\` (ve/veya `dlssg\nvngx_dlssg.dll`) klasörüne koyduğunuzda `[Insert]` → `PLUGINS → NoExcuse-FG` sekmesi otomatik açılır ve yerleşik `[Home]` menüsü çakışmaması için otomatik gizlenir.
 3. Oyunu açın, grafik ayarlarından **FSR Frame Generation**'ı aktif edin ve oyun içinde **`Home`** tuşuna basın!
 
 ### RDNA 2 (RX 6000) Canlı Hız Profilleri

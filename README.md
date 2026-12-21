@@ -13,10 +13,11 @@
 **NoExcuse** (`noexcuse-fg`) brings AMD FSR 4.0.2 Machine-Learning Frame Generation and smooth **`Auto` / `2×–6×` Multi-Frame Generation** to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean in-game `[Home]` menu and one-click installer.
 
 > [!NOTE]
-> **What's New in [`v1.5.7.10`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.10):**
-> - **VRR Cap Jitter & Sawtooth Fix (`FFX-SC` + `Direct-SC`):** Tightens phase-lock catch-up slack (`minTicks / 4` → `min(minTicks / 16, 1.0 ms)`) to prevent `Anti-Lag 2` beat-jitter when hovering near the VRR ceiling, only clamps `origProxyPresent` wait (`effProxyMs`) and releases `emaGameBaseDtMs` on mode switch when VRR is actually sleeping (`emaVrrWaitMs >= 0.5 / 1.0 ms`) — eliminating `2×` sawtooth and `3×` mode-switch stutters under `VRR=AUTO`.
-> - **Multi-Node `D3DKMT` GPU Probe & Anti-Lag 2 Pacer Guard:** Polls all active global GPU nodes (`type=5`, catching RDNA 3 high-priority/compute engines such as Node 7) and cross-checks utilization against D3D12 hardware MLFG timestamps (`liveMlfgGpuMs / baseDt`) so under-reported GPU readings can no longer trigger false `AUTO MFG` downshifts or false `-%10` `ratchetUnwind` spikes under Anti-Lag 2.
-> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.7.10` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.7.10) *(no shader generator changes — reuses existing `v1.5.6–v1.5.7.9` local shader packs immediately with zero re-compilation wait!)*.
+> **What's New in [`v1.5.8`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.8):**
+> - **OptiScaler Plugin SDK v3 (`custom/NoExcuse-FG/ffx_fg/`):** Exports `OptiPluginInit` registering a native **`PLUGINS → NoExcuse-FG`** tab inside OptiScaler v10+ (`Auto / 2×–6×`, VRR Cap, Quality Guards, RDNA 2 profile, Save Settings) and automatically suppresses the built-in `[Home]` overlay when hosted by OptiScaler (`NoExcuseFG_HasMenu()` returns `0` under OptiScaler, `1` standalone).
+> - **14-Export NVNGX DLSSG Bridge (`custom/NoExcuse-FG/dlssg/`):** Translates `NVSDK_NGX_D3D12_*` calls (`DLSSG.MultiFrameCountMax = 5`, `2×–6×` Flip Meter ready) directly onto NoExcuse-FG's pure-compute MLFG + `pass190_multi` engine with reset anti-leak, render-res MV handling, size/format copy guards, and clean detach teardown.
+> - **Anti-Lag 2 Proxy Guard & Verified 4-Suite Gate:** Restricts extra-subframe `0x0C + 0x04` keepalive calls to native `amdxc64.dll` targets and adds the 36-check `test_optiscaler_dlssg` DX12 GPU verification suite (`4/4` suites PASS on RX 7800 XT; live *Crimson Desert* OptiScaler verified at `5× @ 231.6 FPS`, `2.00 ms` MLFG GPU).
+> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.8` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.8) *(no shader generator changes — reuses existing `v1.5.6–v1.5.7.10` local shader packs immediately with zero re-compilation wait!)*.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
@@ -43,7 +44,7 @@
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
 
-1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.7.10-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
+1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.8-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
 2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
    - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer automatically locates your official AMD FSR 4.0.2 DLL (or guides you to download the official AMD FidelityFX SDK) and prepares your local shader cache once.
    - **Game setup:** Pick your game from the detected list (Steam, Epic, GOG, Xbox, or any folder). Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
@@ -59,6 +60,7 @@
 - **In-Game `[Home]` Menu (8 Themes, `Vice Sunset` Default):** Switch multipliers, VRR cap (`AUTO / OFF / MANUAL`), tear-free mode, opt-in **Depth-Aware**, **Halo Guard** (`3×–6×`) & **Anti-Ghost** (`2×–6×`), UI themes (**`Vice Sunset`**, `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, `Crimson`, `Light`), and RDNA 2 speed profiles **live without restarting the game**.
 - **Anti-Lag 2, VRR & HDR Ready:** Works smoothly with AMD Anti-Lag 2 (even uncapped at `6×`), FreeSync / VRR displays, HDR10 / scRGB, and games with or without a HUDLess buffer.
 - **Built-In FPS Counter & Benchmark Tool:** Press **`PageUp`** for a clean 1-line FPS + FG frame-time HUD, or **`F7`** to record a full multi-mode benchmark report.
+- **Standalone OR Optional OptiScaler v10+ Plugin:** Works completely standalone with zero external tools, and also works seamlessly as an OptiScaler v10+ custom `ffx_fg` / `dlssg` provider with its own `PLUGINS → NoExcuse-FG` tab and automatic `[Home]` overlay suppression.
 
 ### RDNA 2 Live Speed Profiles (RX 6000)
 
@@ -79,9 +81,9 @@ On RDNA 2, press `Home` → `↑` to switch between 4 profiles **live in-game wi
 
 ---
 
-## Verified Real-Game & Latency Benchmarks (Applies to v1.5.7.1 – v1.5.7.10)
+## Verified Real-Game & Latency Benchmarks (Applies to v1.5.7.1 – v1.5.8)
 
-All figures below come from verified real-game `F7` benchmark sessions and interleaved synthetic GPU timestamp runs at 2560×1440 @ 240 Hz (`v1.5.7.2–v1.5.7.10` preserve standalone MLFG GPU timings with 0.00 ms delta; full historical & PSNR tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+All figures below come from verified real-game `F7` benchmark sessions and interleaved synthetic GPU timestamp runs at 2560×1440 @ 240 Hz (`v1.5.7.2–v1.5.8` preserve standalone MLFG GPU timings with 0.00 ms delta; full historical & PSNR tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 
 ### Combined NoExcuse-SR v2.1.0 + NoExcuse-FG v1.5.7.2 (RX 7800 XT, 2× MLFG 100%, `HUDLess=YES`)
 
@@ -142,7 +144,7 @@ Only games and GPUs backed by real test logs are listed as **Tested**:
 | **The Witcher 3: Wild Hunt** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `VRR=OFF`, `0` stalls across `34,629` presents, `446 FPS @ 6×` (`0.24 ms` jitter) |
 | **Pragmata** | RX 7800 XT | `Auto / 2×–6×` | HDR10 PQ, `0` crashes across `74,949` presents, **`532–576 FPS @ 6×`** (`0.82–1.64 ms`, `0.08–0.10 ms` jitter) |
 | **Ghost of Tsushima** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `HUDLess=YES`, `5×/6×` pacing verified |
-| **Crimson Desert** | RX 7800 XT | `Auto / 2×–6×` | FSR Quality, Anti-Lag 2 ON, smooth `2×–6×` |
+| **Crimson Desert** | RX 7800 XT | `Auto / 2×–6×` | FSR Quality, Anti-Lag 2 ON, smooth `2×–6×` standalone & OptiScaler v10 (`5× @ 231.6 FPS`, `2.00 ms` MLFG GPU) |
 | **Resident Evil Requiem** | RX 7800 XT (RDNA 3 & RDNA 2 mode) | `Auto / 2×–6×` | HDR10 PQ, `381 FPS @ 6×` (`0.10 ms` jitter) on RDNA 3; `278 FPS @ 5×` in RDNA 2 `FAST 75%` |
 | **Marvel's Spider-Man Remastered** | RX 6800 XT | `Auto / 2×–6×` | Monolithic FFX (`236 FPS @ 3×`, `221 FPS @ 4×` on RX 6800 XT); Zero-Touch SteamStub & Adrenalin FSR 4 Upscaler path hardened in `v1.5.7.1` |
 
@@ -225,7 +227,7 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 ```text
 ├── src/                      # Wrapper DLL, MFG SwapChain engine, overlay, telemetry & zero-touch proxy
 ├── tools/                    # Source shader transpilers, HLSL generators & packers
-├── tests/                    # 720p DX12 SwapChain (2x-6x) & 18-case cross-engine stress harness
+├── tests/                    # DX12 SwapChain (2x-6x), 19-case cross-engine stress & 36-check OptiScaler/DLSSG suites
 ├── third_party/ffx_sdk/      # Official MIT-licensed AMD FidelityFX SDK API headers
 ├── config/                   # Documented sample rdna3_mlfg.ini
 ├── scripts/                  # build.ps1, setup_shaders.bat/.ps1, install_game.bat/.ps1

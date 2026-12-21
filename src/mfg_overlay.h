@@ -1283,19 +1283,28 @@ public:
         int activeRdna2Int8 = -1,
         int activeNeuralScalePct = 0,
         int knownTransferFunc = -1,
-        int hudStatus = 0)
+        int hudStatus = 0,
+        D3D12_RESOURCE_STATES bbEntryState = D3D12_RESOURCE_STATE_PRESENT)
     {
+        auto restoreBbIfEarlyExit = [&]() {
+            if (cl && backBuffer && bbEntryState != D3D12_RESOURCE_STATE_PRESENT) {
+                D3D12_RESOURCE_BARRIER rb{};
+                rb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                rb.Transition = {backBuffer, 0, bbEntryState, D3D12_RESOURCE_STATE_PRESENT};
+                cl->ResourceBarrier(1, &rb);
+            }
+        };
         m_benchRecVisual = benchRec;
-        if (!dev || !cl || !backBuffer || !shouldDraw()) return;
+        if (!dev || !cl || !backBuffer || !shouldDraw()) { restoreBbIfEarlyExit(); return; }
 
         D3D12_RESOURCE_DESC bbDesc = backBuffer->GetDesc();
         m_lastDispW = (uint32_t)bbDesc.Width;
-        if (bbDesc.Width < OVERLAY_POS_X + 64 || bbDesc.Height < OVERLAY_POS_Y + 32) return;
+        if (bbDesc.Width < OVERLAY_POS_X + 64 || bbDesc.Height < OVERLAY_POS_Y + 32) { restoreBbIfEarlyExit(); return; }
 
         DXGI_FORMAT uavFmt = stripSrgb(bbDesc.Format);
-        if (!isSupportedUavFormat(uavFmt)) return;
+        if (!isSupportedUavFormat(uavFmt)) { restoreBbIfEarlyExit(); return; }
 
-        if (!ensureResources(dev, uavFmt)) return;
+        if (!ensureResources(dev, uavFmt)) { restoreBbIfEarlyExit(); return; }
 
         const uint64_t nowTick = GetTickCount64();
         const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
@@ -1456,7 +1465,7 @@ public:
             m_uiValid = false;
         }
 
-        if (bbDesc.Width < OVERLAY_POS_X + pw + 4 || bbDesc.Height < OVERLAY_POS_Y + ph + 4) return;
+        if (bbDesc.Width < OVERLAY_POS_X + pw + 4 || bbDesc.Height < OVERLAY_POS_Y + ph + 4) { restoreBbIfEarlyExit(); return; }
 
         OverlayCB cb = {};
         cb.panelW = pw;
@@ -1606,7 +1615,7 @@ public:
                 writeRow(cb, 5u + rOff, line);
                 snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %.2fX [%dX]  %4.1fMS", outFps, realMult, activeMult, outMs);
                 writeRow(cb, 6u + rOff, line);
-                snprintf(line, sizeof(line), "JIT : %5.2f MS    |  GPU : %3.0f%%", jitterMs, gpuUtilPct);
+                snprintf(line, sizeof(line), "MLFG JIT: %5.2fMS |  GPU : %3.0f%%", jitterMs, gpuUtilPct);
                 writeRow(cb, 7u + rOff, line);
                 if (mlfgGpuMs > 0.05f) {
                     snprintf(line, sizeof(line), "MLFG: %5.2f MS    |  HUD:%-4s  %3dHZ", mlfgGpuMs, hudTag, dispMonHz);
@@ -1754,10 +1763,10 @@ public:
             }
         }
 
-        // 1. Copy region from backBuffer (PRESENT -> COPY_SOURCE) into m_patchTex
+        // 1. Copy region from backBuffer (bbEntryState -> COPY_SOURCE) into m_patchTex
         D3D12_RESOURCE_BARRIER b1[2] = {};
         b1[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b1[0].Transition = {backBuffer, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        b1[0].Transition = {backBuffer, 0, bbEntryState, D3D12_RESOURCE_STATE_COPY_SOURCE};
         b1[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b1[1].Transition = {m_patchTex, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
         cl->ResourceBarrier(2, b1);

@@ -1332,9 +1332,9 @@ public:
             char subStats[112];
             if (p.fgActive) {
                 if (p.mlfgGpuMs > 0.05f)
-                    snprintf(subStats, sizeof(subStats), "MLFG %.2f ms  \x03  Jit %.2f ms  \x03  GPU %.0f%%  \x03  %s", p.mlfgGpuMs, p.jitterMs, p.gpuUtilPct, hudTxt);
+                    snprintf(subStats, sizeof(subStats), "MLFG %.2f ms  \x03  MLFG Jit %.2f ms  \x03  GPU %.0f%%  \x03  %s", p.mlfgGpuMs, p.jitterMs, p.gpuUtilPct, hudTxt);
                 else
-                    snprintf(subStats, sizeof(subStats), "MLFG -- ms  \x03  Jit %.2f ms  \x03  GPU %.0f%%  \x03  %s", p.jitterMs, p.gpuUtilPct, hudTxt);
+                    snprintf(subStats, sizeof(subStats), "MLFG -- ms  \x03  MLFG Jit %.2f ms  \x03  GPU %.0f%%  \x03  %s", p.jitterMs, p.gpuUtilPct, hudTxt);
             } else {
                 snprintf(subStats, sizeof(subStats), "GPU %.0f%%  \x03  %d Hz  \x03  %s  \x03  %s", p.gpuUtilPct, p.dispMonHz, hudTxt, p.benchRec ? "REC LIVE" : "F7 Bench");
             }
@@ -1376,7 +1376,7 @@ public:
             }
             drawCol(0, "BASE FPS", v0, s0, txtMain, txtMuted);
             drawCol(1, p.fgActive && realMult > 0.05f ? "OUTPUT (EFF/SET)" : "OUTPUT", v1, s1, multCol, multDegraded ? multCol : txtMuted);
-            drawCol(2, "JITTER",   v2, s2, txtMain, txtMuted);
+            drawCol(2, p.fgActive ? "MLFG JITTER" : "GPU", v2, s2, txtMain, txtMuted);
             drawCol(3, "MLFG GPU", v3, s3, txtMain, p.fgActive ? hudCol : txtMuted);
             hitMap.multBadge = p.fgActive ? UiRect{bx0 + colW, m_teleY0, bx0 + colW * 2, m_teleY0 + 50} : UiRect{};
         } else {
@@ -1412,7 +1412,7 @@ public:
                 w2 = fMicro.measureWidth(b2);
                 drawText(fMicro, c10.x1 - 10 - w2, c10.y0 + 21, b2, txtMuted, 0.95f);
 
-                drawText(fMicro, c01.x0 + 10, c01.y0 + 4, "JITTER / GPU", txtDim, 1.0f);
+                drawText(fMicro, c01.x0 + 10, c01.y0 + 4, "MLFG JITTER / GPU", txtDim, 1.0f);
                 snprintf(b1, sizeof(b1), "%.2f ms", p.jitterMs);
                 drawText(fNum,   c01.x0 + 10, c01.y0 + 16, b1, txtMain, 1.0f);
                 snprintf(b2, sizeof(b2), "%.0f%%", p.gpuUtilPct);

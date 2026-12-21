@@ -1,7 +1,7 @@
-# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Current Core: v1.5.7.1 – v1.5.7.9; Includes v1.0.0 – v1.5.6 Baselines)
+# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Current Core: v1.5.7.1 – v1.5.8; Includes v1.0.0 – v1.5.6 Baselines)
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG `v1.5.7.1` through `v1.5.7.9`. Because `v1.5.7.2–v1.5.7.9` do not modify the core MLFG compute pipeline or shader packs, standalone MLFG GPU timings are identical to `v1.5.7.1` (0.00 ms delta). Each table below explicitly states the version it was measured with.
+> **Applies to:** NoExcuse-FG `v1.5.7.1` through `v1.5.8`. Because `v1.5.7.2–v1.5.8` do not modify the core MLFG compute pipeline or shader packs, standalone MLFG GPU timings are identical to `v1.5.7.1` (0.00 ms delta). Each table below explicitly states the version it was measured with.
 
 This report aggregates verified real-game and synthetic measurements across AMD RDNA 3 (RX 7800 XT) and AMD RDNA 2 (RX 6800), alongside combined NoExcuse-SR + NoExcuse-FG measurements and historical baselines.
 
@@ -139,7 +139,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 ## 3. Image Quality (PSNR) & Sustained 1440p GPU Timing (`RX 7800 XT`)
 
 ### A. 4-Scene OOD OutRGB PSNR vs. RDNA 3 HW-WMMA Reference (`ood_psnr.exe`, `2560×1440`)
-*Measured with: NoExcuse-FG `v1.5.6` (RDNA 2/3 shader packs unchanged through `v1.5.7.9`).*
+*Measured with: NoExcuse-FG `v1.5.6` (RDNA 2/3 shader packs unchanged through `v1.5.8`).*
 
 | Profile | Normal SDR | OOD Night | OOD HDR 1000-nit | OOD FastMotion |
 | :--- | :---: | :---: | :---: | :---: |
@@ -150,7 +150,7 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 | **`RDNA2 FAST 50%`** (`50%` neural + 100% `pass190`) | `26.96 dB` | `24.83 dB` | `19.00 dB` | `9.46 dB` |
 
 ### B. Sustained Isolated `FG_ONLY` 1440p GPU Timing (`RX 7800 XT`, `54`-pass RDNA 3 vs RDNA 2 Profiles)
-*Measured with: NoExcuse-FG `v1.5.6` (RDNA 2/3 shader packs unchanged through `v1.5.7.9`).*
+*Measured with: NoExcuse-FG `v1.5.6` (RDNA 2/3 shader packs unchanged through `v1.5.8`).*
 
 | Backend / Profile | Sustained `FG_ONLY` (1440p) | Notes |
 | :--- | :---: | :--- |
@@ -165,14 +165,15 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 
 ---
 
-## 4. Synthetic DX12 & Zero-Touch Verification Suite (`v1.5.7.1` / `v1.5.7.6–v1.5.7.7`)
-*Measured with: NoExcuse-FG `v1.5.7.1` (17-case baseline); `v1.5.7.6` added `CASE 18` for 18 total cases (`18/18 PASS` on `v1.5.7.6–v1.5.7.7`).*
+## 4. Synthetic DX12, OptiScaler/DLSSG & Zero-Touch Verification Suite (`v1.5.7.1` – `v1.5.8`)
+*Measured with: NoExcuse-FG `v1.5.7.1` (17-case baseline), `v1.5.7.6` (`CASE 18`), `v1.5.7.9–v1.5.8` (`CASE 19` + 4th suite `test_optiscaler_dlssg.exe`).*
 
 | Test Suite | Target Path | Result |
 | :--- | :--- | :--- |
-| `test_mfg_swapchain.exe` (`6×` + `ResizeBuffers`) | RDNA 3 (`RX 7800 XT`) | **`ALL_TESTS_PASSED`** (`fgCallbacks=24`, `devRem=0x00000000`, `rc=0`) |
-| `test_cross_engine_stress.exe` (`17` isolated edge-case suites, **`v1.5.7.1`**) | RDNA 3 & RDNA 2 | **`17/17 PASS`** (`0` crashes, `0` D3D12 errors; covers HDR10/scRGB, DRS, odd/ultrawide/>4K, `1080p @ 50%` fallback, broken HUDLess `6×`, GoT `6×`, standalone direct SwapChain `CASE16`, Depth-Aware `0/480` bleed `CASE17`) |
-| `test_cross_engine_stress.exe` (`18` isolated edge-case suites, **`v1.5.7.6–v1.5.7.7`**) | RDNA 3 & RDNA 2 | **`18/18 PASS`** (`CASE 18` `hogwarts_hudfix_ring8_sync_4x` added in `v1.5.7.6`: `8×2` ring, `HUD-FIX: ACTIVE`, `MFG LIVE 4x`, `al2Tags=0`, `devRem=0x00000000`) |
+| `test_mfg_swapchain.exe` (`6×` + `ResizeBuffers` & RDNA 2 `FAST` HotSwap) | RDNA 3 & RDNA 2 (`RX 7800 XT`, **`v1.5.8`**) | **`ALL_TESTS_PASSED`** (`devRem=0x00000000`, `rc=0` on both RDNA 3 `6×` and RDNA 2 `FAST`) |
+| `test_cross_engine_stress.exe` (`19` isolated edge-case suites, **`v1.5.7.9–v1.5.8`**) | RDNA 3 & RDNA 2 | **`19/19 PASS`** (`0` crashes, `0` D3D12 errors; covers HDR10/scRGB, DRS, odd/ultrawide/>4K, `1080p @ 50%` fallback, broken HUDLess `6×`, GoT `6×`, standalone direct SwapChain `CASE16`, Depth-Aware `CASE17`, Hogwarts 8×2 `HUD-FIX` `CASE18`, Direct-SC `reset=1` double-Real `CASE19`) |
+| `test_optiscaler_dlssg.exe` (`36` checks, **`v1.5.8`**) | OptiScaler Plugin v3 + 14-export NVNGX DLSSG (`RX 7800 XT`) | **`36/36 PASS`** (`OPTISCALER_DLSSG_ALL_PASSED`, `devRem=0x00000000`; verifies `OptiPluginInit`, `NoExcuseFG_HasMenu` `1→0`, `2×`/`4×`/`6×` GPU readback, reset anti-leak, `640×360` render-res MV, `960×540`/`RGBA16F` copy guards, clean detach) |
+| Live OptiScaler Validation (*Crimson Desert*, **`v1.5.8`**) | `OptiScaler v10.0.0-pre1` (`FGInput/FGOutput=fsrfg`, `Provider=NoExcuse-FG`) | **`PASS`** (`5×: 46.3 Base → 231.6 Out FPS`, `subDt=4.28 ms`, `mlfgGpu=2.00 ms`, `17,000+` presents, live `3×`/`5×`/`6×` switches) |
 | Zero-Touch SteamStub & Adrenalin Integrity (`version.dll` & `dxgi.dll`) | Monolithic FFX (`amd_fidelityfx_dx12.dll`) | **`PASS`** (`k32GpaHook=1`, `k32Gpa=5`, `0` bytes altered in host DLL, `0` FG leaks, unload/reload rebind verified, `3/3` installer + `3/3` INI `Vice Sunset` migration cases) |
 
 ---

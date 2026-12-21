@@ -416,6 +416,10 @@ struct EngineState {
     uint32_t          gpuActiveNodeMask = 0;
     uint32_t          gpuPollCycle = 0;
     std::atomic<float> liveGpuUtilPct{0.0f};
+    std::atomic<bool> dlssgBridgeActive{false};
+    std::atomic<int>  lastDlssgSlot{-1};
+    std::atomic<int>  lastDlssgExtraCnt{0};
+    std::atomic<bool> optiPluginHosted{false};
     bool              pacerHookActive = false;
     std::atomic<int>  requestPacerReset{0}; // 1 = reset if slow (>11.5ms halfDelta), 2 = force reset (hitch)
     std::atomic<int64_t> amdBaseTicks{0};
@@ -463,6 +467,7 @@ struct EngineState {
     std::atomic<float> liveBaseMs{0.0f};
     std::atomic<float> liveOutMs{0.0f};
     std::atomic<float> liveJitterMs{0.0f};
+    float              prevOutPresentDtMs = 0.0f;
     std::atomic<uint64_t> totalRealPresents{0};
     std::atomic<uint64_t> totalMfgBursts{0};
     std::atomic<int> diagPresentLogsLeft{0};
@@ -1130,6 +1135,13 @@ static uint32_t handleAmdPacerHookImpl(
                 g_mfg.pacerHitchStreak = 0;
             }
             int64_t sampleT = hitchOutlier ? g_mfg.pacerLastBaseT : dtP;
+            // Cap single-frame upward spikes to +15% so transient 1-frame hitches / mode-switch spikes
+            // (e.g. 27-32 ms) cannot inflate baseT into a 4X-6X Presenter ratchet; sustained slowdowns
+            // still adapt cleanly within 2-3 frames.
+            if (g_mfg.pacerLastBaseT > loTicks && g_mfg.pacerRingCount >= 2 && !hitchOutlier) {
+                const int64_t maxStepUpT = (g_mfg.pacerLastBaseT * 1150LL) / 1000LL;
+                if (sampleT > maxStepUpT) sampleT = maxStepUpT;
+            }
             const bool aboveVrr = (!vrrCapped) || (g_mfg.pacerLastBaseT > vrrFloorTicks + (int64_t)(0.5 * qpcMs));
             const float gpuPctNow = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
             const float origProxyNow = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
@@ -1145,8 +1157,9 @@ static uint32_t handleAmdPacerHookImpl(
                 const float al2ProxyThresh = (haveGpuNow && gpuPctNow < 70.0f) ? 10.0f : 14.0f;
                 const bool proxyBlocked  = (origProxyNow >= 6.0f) && (!al2Active || origProxyNow >= al2ProxyThresh);
                 // When Anti-Lag 2 is active, origProxyPresent intentionally waits for GPU pacing; only unwind
-                // ratchetLocked when a trustworthy GPU probe confirms genuine GPU headroom (< 78%)!
-                const bool gpuHasHeadroom = haveGpuNow ? (gpuPctNow < 78.0f) : !al2Active;
+                // ratchetLocked when a trustworthy GPU probe confirms genuine GPU headroom (< 89%, catching
+                // 4X-6X 80-88% Presenter ratchet traps without false-firing at 92-98% GPU saturation).
+                const bool gpuHasHeadroom = haveGpuNow ? (gpuPctNow < 89.0f) : !al2Active;
                 const bool ratchetLocked = proxyBlocked &&
                     gpuHasHeadroom &&
                     (dtP <= (g_mfg.pacerLastBaseT * 1008LL) / 1000LL);
@@ -1154,7 +1167,7 @@ static uint32_t handleAmdPacerHookImpl(
                     // 1-frame grace after an unwind: the already-in-flight previous Presenter sleep still reports
                     // pre-unwind dtP; do not wipe pacerDecayStreak or re-poison pacerRing with the stale slow sample!
                     g_mfg.pacerUnwindGrace--;
-                    if (proxyBlocked && (!haveGpuNow || gpuPctNow < 78.0f)) {
+                    if (proxyBlocked && gpuHasHeadroom) {
                         sampleT = std::min(sampleT, g_mfg.pacerLastBaseT);
                     }
                 } else if (bigSpeedup) {
@@ -1169,7 +1182,7 @@ static uint32_t handleAmdPacerHookImpl(
                 g_mfg.pacerUnwindGrace = 0;
             }
             if (g_mfg.pacerDecayStreak >= 8) {
-                const int64_t pullPct = (origProxyNow >= 6.0f && haveGpuNow && gpuPctNow < 78.0f) ? 90LL : 94LL;
+                const int64_t pullPct = (origProxyNow >= 6.0f && haveGpuNow && gpuPctNow < 78.0f) ? 90LL : 95LL;
                 int64_t pullT = std::clamp((g_mfg.pacerLastBaseT * pullPct) / 100LL, std::max(loTicks, vrrFloorTicks), hiTicks);
                 if (origProxyNow < 6.0f && dtP > pullT) pullT = dtP; // on genuine speedup, never undershoot real dtP
                 sampleT = pullT;
@@ -1203,12 +1216,13 @@ static uint32_t handleAmdPacerHookImpl(
             if (rCnt >= 6) {
                 trueBaseT = (sum - mn - mx) / (int64_t)(rCnt - 2); // outlier-immune trimmed mean
             } else {
-                // Blend early post-switch samples with game EMA so a single short frame after mode switch
-                // can never collapse baseT (e.g. 22.8ms -> 16.9ms -> 9.5ms dtR2G0 spike).
+                // Blend early post-switch samples with game EMA, trimming the single highest outlier
+                // once rCnt >= 3 so a mode-switch transition spike never inflates 5X/6X baseT!
                 const double earlySeedMs = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 3.0, 120.0);
                 const int64_t earlySeedT = std::max(vrrFloorTicks, (int64_t)(earlySeedMs * qpcMs));
-                const int64_t ringMeanT  = sum / (int64_t)rCnt;
-                trueBaseT = (ringMeanT * (int64_t)rCnt + earlySeedT * 2LL) / (int64_t)(rCnt + 2);
+                const int64_t ringMeanT  = (rCnt >= 3) ? ((sum - mx) / (int64_t)(rCnt - 1)) : (sum / (int64_t)rCnt);
+                const int64_t effCnt     = (rCnt >= 3) ? (int64_t)(rCnt - 1) : (int64_t)rCnt;
+                trueBaseT = (ringMeanT * effCnt + earlySeedT * 2LL) / (effCnt + 2LL);
             }
         }
     }
@@ -1235,10 +1249,10 @@ static uint32_t handleAmdPacerHookImpl(
         const bool al2ActiveCur  = (g_mfg.antiLag2TagCount.load(std::memory_order_relaxed) > 0);
         int64_t phaseAddT = 0;
         if (mult >= 3 && qpcMs > 0.0) {
-            // Require BOTH low Presenter FIFO depth AND non-stalled origProxyPresent (<6ms under Anti-Lag 2, <3.5ms otherwise)
-            // so Anti-Lag 2 1-frame-deep stalls (40-52ms origProxyMs) NEVER feed +1.1ms/frame into an upward ratchet!
-            const float phaseProxyLimit = al2ActiveCur ? 6.0f : 3.5f;
-            const bool hasPhaseRoom = (pacerFifoSize <= 2u) && (origProxyCur < phaseProxyLimit);
+            // Require BOTH low Presenter FIFO depth AND non-blocking origProxyPresent (<3.5ms)
+            // so Anti-Lag 2 stalls (10-50ms origProxyMs) NEVER feed into an upward ratchet, while
+            // healthy frames still pull G0 out of persistent GPU lag.
+            const bool hasPhaseRoom = (pacerFifoSize <= 2u) && (origProxyCur < 3.5f);
             if (hasPhaseRoom) {
                 const double g0Lag = (double)g_mfg.emaG0GpuLagMs.load(std::memory_order_relaxed);
                 const double g1Lag = (double)g_mfg.emaG1GpuLagMs.load(std::memory_order_relaxed);
@@ -1246,7 +1260,7 @@ static uint32_t handleAmdPacerHookImpl(
                 const double excessLag = std::max(0.0, g0Lag - refLag);
                 if (excessLag > 0.35) {
                     const double baseMsNow = (double)baseT / qpcMs;
-                    const double addMs = std::min(excessLag * 0.30, std::min(1.10, baseMsNow * 0.08));
+                    const double addMs = std::min(excessLag * 0.25, std::min(0.60, baseMsNow * 0.04));
                     phaseAddT = (int64_t)(addMs * qpcMs);
                 }
             }
@@ -1455,6 +1469,30 @@ static void* acquireDirectAmdAntiLag2Ext() {
     return nullptr;
 }
 
+static bool isNativeAmdAntiLag2Ext(void* pExt, char* outModName = nullptr, size_t outModCap = 0) {
+    if (outModName && outModCap > 0) outModName[0] = '\0';
+    if (!pExt) return false;
+    void** vt = *(void***)pExt;
+    if (!vt || !vt[3]) return false;
+    HMODULE hMod = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(vt[3]), &hMod) || !hMod) {
+        return false;
+    }
+    char modPath[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameA(hMod, modPath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    const char* base = modPath;
+    for (const char* p = modPath; *p; ++p) {
+        if (*p == '\\' || *p == '/') base = p + 1;
+    }
+    if (outModName && outModCap > 0) {
+        snprintf(outModName, outModCap, "%s", base);
+    }
+    return (_stricmp(base, "amdxc64.dll") == 0 || _stricmp(base, "amdxcstub64.dll") == 0);
+}
+
 static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nullptr, bool allowDirectFallback = true) {
     if (outSource) *outSource = Al2Source::None;
     if (!sc) return nullptr;
@@ -1465,14 +1503,26 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
         UINT sz = sizeof(data);
         HRESULT hrPd = sc->GetPrivateData(kAmdAntiLag2PrivateDataGuid, &sz, &data);
         if (SUCCEEDED(hrPd) && sz >= 9 && data.enabled && data.pCtx) {
-            g_mfg.al2NegCachedSc = nullptr;
-            g_mfg.al2NegProbeTick = 0;
-            static std::atomic<bool> sTeleNotified{false};
-            if (!sTeleNotified.exchange(true, std::memory_order_relaxed)) {
-                g_mfg.tele.onAntiLag2Detected();
+            void* pExt = *(void* const*)data.pCtx;
+            char modName[64] = {};
+            if (isNativeAmdAntiLag2Ext(pExt, modName, sizeof(modName))) {
+                g_mfg.al2NegCachedSc = nullptr;
+                g_mfg.al2NegProbeTick = 0;
+                static std::atomic<bool> sTeleNotified{false};
+                if (!sTeleNotified.exchange(true, std::memory_order_relaxed)) {
+                    g_mfg.tele.onAntiLag2Detected();
+                }
+                if (outSource) *outSource = Al2Source::RealScPrivData;
+                return pExt;
             }
-            if (outSource) *outSource = Al2Source::RealScPrivData;
-            return *(void* const*)data.pCtx;
+            g_mfg.al2NegCachedSc = sc;
+            g_mfg.al2NegProbeTick = nowTick;
+            static std::atomic<bool> sLoggedNonNativeReal{false};
+            if (!sLoggedNonNativeReal.exchange(true, std::memory_order_relaxed) && g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: Skipping non-native Anti-Lag 2 proxy on realSC (ext=%p mod=%s, expected amdxc64.dll)\n",
+                    pExt, modName[0] ? modName : "unknown");
+            }
+            return nullptr;
         }
         // Fallback 1: check proxySC (games integrating Anti-Lag 2 against the FFX proxy swapchain)
         if (g_mfg.proxySC && g_mfg.proxySC != sc) {
@@ -1480,17 +1530,29 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
             UINT psz = sizeof(pdata);
             HRESULT hrPxy = g_mfg.proxySC->GetPrivateData(kAmdAntiLag2PrivateDataGuid, &psz, &pdata);
             if (SUCCEEDED(hrPxy) && psz >= 9 && pdata.enabled && pdata.pCtx) {
-                g_mfg.al2NegCachedSc = nullptr;
-                g_mfg.al2NegProbeTick = 0;
-                static std::atomic<bool> sLoggedPxy{false};
-                if (!sLoggedPxy.exchange(true, std::memory_order_relaxed)) {
-                    g_mfg.tele.onAntiLag2Detected();
-                    if (g_mfg.log) {
-                        g_mfg.log("[RDNA-MLFG] MFG: Detected AMD Anti-Lag 2 PrivateData on proxySC (ctx=%p)!\n", pdata.pCtx);
+                void* pExt = *(void* const*)pdata.pCtx;
+                char modName[64] = {};
+                if (isNativeAmdAntiLag2Ext(pExt, modName, sizeof(modName))) {
+                    g_mfg.al2NegCachedSc = nullptr;
+                    g_mfg.al2NegProbeTick = 0;
+                    static std::atomic<bool> sLoggedPxy{false};
+                    if (!sLoggedPxy.exchange(true, std::memory_order_relaxed)) {
+                        g_mfg.tele.onAntiLag2Detected();
+                        if (g_mfg.log) {
+                            g_mfg.log("[RDNA-MLFG] MFG: Detected AMD Anti-Lag 2 PrivateData on proxySC (ctx=%p)!\n", pdata.pCtx);
+                        }
                     }
+                    if (outSource) *outSource = Al2Source::ProxyScPrivData;
+                    return pExt;
                 }
-                if (outSource) *outSource = Al2Source::ProxyScPrivData;
-                return *(void* const*)pdata.pCtx;
+                g_mfg.al2NegCachedSc = sc;
+                g_mfg.al2NegProbeTick = nowTick;
+                static std::atomic<bool> sLoggedNonNativePxy{false};
+                if (!sLoggedNonNativePxy.exchange(true, std::memory_order_relaxed) && g_mfg.log) {
+                    g_mfg.log("[RDNA-MLFG] MFG: Skipping non-native Anti-Lag 2 proxy on proxySC (ext=%p mod=%s, expected amdxc64.dll)\n",
+                        pExt, modName[0] ? modName : "unknown");
+                }
+                return nullptr;
             }
         }
         g_mfg.al2NegCachedSc = sc;
@@ -1504,8 +1566,16 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
     // Fallback 2: direct IAmdExtAntiLagApi from amdxc64.dll (protects games with SDK/driver Delag active without SwapChain PrivateData)
     if (allowDirectFallback) {
         if (void* directExt = acquireDirectAmdAntiLag2Ext()) {
-            if (outSource) *outSource = Al2Source::DirectFallback;
-            return directExt;
+            char modName[64] = {};
+            if (isNativeAmdAntiLag2Ext(directExt, modName, sizeof(modName))) {
+                if (outSource) *outSource = Al2Source::DirectFallback;
+                return directExt;
+            }
+            static std::atomic<bool> sLoggedNonNativeDir{false};
+            if (!sLoggedNonNativeDir.exchange(true, std::memory_order_relaxed) && g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: Skipping non-native direct Anti-Lag 2 proxy (ext=%p mod=%s, expected amdxc64.dll)\n",
+                    directExt, modName[0] ? modName : "unknown");
+            }
         }
     }
     return nullptr;
@@ -1578,7 +1648,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.7.10", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.8", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1696,7 +1766,7 @@ static void initEngine(
             g_mfg.tearFreeMailbox.load(std::memory_order_relaxed) ? 1 : 0,
             g_mfg.directBufBumpCfg, g_mfg.isLarpHost ? 1 : 0, g_mfg.larpPostHudActive ? 1 : 0, depthEff, fgGuardEff, antiGhostEff);
     }
-    g_mfg.overlay.setInputBlockEnabled(blockInputInMenu);
+    g_mfg.overlay.setInputBlockEnabled(blockInputInMenu && !g_mfg.optiPluginHosted.load(std::memory_order_acquire));
     {
         char kbuf[32] = {};
         if (GetEnvironmentVariableA("MLFG_MENU_KEY", kbuf, sizeof(kbuf)) == 0) {
@@ -2203,6 +2273,8 @@ static void releaseExtraTextures() {
     g_mfg.extraLayersAlloc = 0;
     g_mfg.extraW = g_mfg.extraH = 0;
     g_mfg.extraFmt = DXGI_FORMAT_UNKNOWN;
+    g_mfg.lastDlssgSlot.store(-1, std::memory_order_release);
+    g_mfg.lastDlssgExtraCnt.store(0, std::memory_order_release);
 }
 
 static void drainPresentQueueGpu() {
@@ -2290,6 +2362,7 @@ static void releasePresentGpuResources() {
     g_mfg.realPresentTargetQpc = 0;
     g_mfg.realPresentMaxWaitMs = 0.0;
     g_mfg.lastOutPresentQpc = 0;
+    g_mfg.prevOutPresentDtMs = 0.0f;
     g_mfg.cachedBbValid = false;
     g_mfg.lastSeenDispatchSeq.store(g_mfg.dispatchedFrameSeq.load(std::memory_order_acquire), std::memory_order_release);
     g_mfg.directPendingGenBb.store(nullptr, std::memory_order_release);
@@ -4160,6 +4233,7 @@ static void submitSubFrameBlitAsync(
     uint32_t slot = 0;
     ID3D12GraphicsCommandList* cl = beginPresentCmd(slot);
 
+    const bool willDrawOverlay = drawOverlay && !g_mfg.optiPluginHosted.load(std::memory_order_acquire) && g_mfg.overlay.shouldDraw();
     if (srcTex) {
         D3D12_RESOURCE_BARRIER b1[2] = {};
         b1[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -4170,15 +4244,24 @@ static void submitSubFrameBlitAsync(
 
         recordCopy(cl, bb, srcTex);
 
-        D3D12_RESOURCE_BARRIER b2[2] = {};
-        b2[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b2[0].Transition = {srcTex, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, srcRestState};
-        b2[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b2[1].Transition = {bb, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT};
-        cl->ResourceBarrier(2, b2);
+        if (willDrawOverlay) {
+            // Keep bb in COPY_DEST and let drawOntoBackBuffer transition directly COPY_DEST -> COPY_SOURCE
+            // (eliminates a redundant PRESENT barrier + flush on every extra sub-frame G1..G4!).
+            D3D12_RESOURCE_BARRIER bSrc{};
+            bSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bSrc.Transition = {srcTex, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, srcRestState};
+            cl->ResourceBarrier(1, &bSrc);
+        } else {
+            D3D12_RESOURCE_BARRIER b2[2] = {};
+            b2[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b2[0].Transition = {srcTex, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, srcRestState};
+            b2[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b2[1].Transition = {bb, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT};
+            cl->ResourceBarrier(2, b2);
+        }
     }
 
-    if (drawOverlay && g_mfg.overlay.shouldDraw()) {
+    if (willDrawOverlay) {
         OverlaySettings snap{};
         { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); snap = g_mfg.uiCfg; }
         g_mfg.overlay.drawOntoBackBuffer(
@@ -4202,7 +4285,8 @@ static void submitSubFrameBlitAsync(
             g_mfg.activeRdna2Int8.load(std::memory_order_relaxed),
             g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed),
             g_mfg.lastKnownTransferFunc.load(std::memory_order_relaxed),
-            g_mfg.hudlessGuardStatus.load(std::memory_order_relaxed));
+            g_mfg.hudlessGuardStatus.load(std::memory_order_relaxed),
+            srcTex ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PRESENT);
     }
 
     submitPresentCmdAsync(slot);
@@ -5398,7 +5482,9 @@ static HRESULT handleProxyPresent(
     const int curArchGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
     const int curLiveI8  = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);
     const int curLiveSc  = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
-    bool uiChanged = g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog, curArchGen, curLiveI8, curLiveSc);
+    const bool optiHosted = g_mfg.optiPluginHosted.load(std::memory_order_acquire);
+    if (optiHosted) g_mfg.overlay.m_menuOpen = false;
+    bool uiChanged = optiHosted ? false : g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog, curArchGen, curLiveI8, curLiveSc);
     static const bool s_testHotSwap = (GetEnvironmentVariableA("MLFG_TEST_HOTSWAP", nullptr, 0) > 0);
     if (s_testHotSwap) {
         static int s_hsFrame = 0;
@@ -5447,7 +5533,12 @@ static HRESULT handleProxyPresent(
                     ? std::clamp((1000.0 * (double)curMult) / newTargetOut, 3.0, 120.0)
                     : 0.0;
                 const double oldEma = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
-                const double safeFastMs = std::max(newFloorMs, std::clamp(g_mfg.emaUncappedRenderMs, 5.0, 22.0));
+                // Under VRR cap, emaUncappedRenderMs clamps origProxyMs to 2.5ms (CPU submit only on Async=OFF);
+                // anchor against GPU-scaled frame time so switching 6X VRR -> 2X never collapses emaGameBaseDtMs to 8.6ms!
+                const double gpuFloorMs = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed)
+                    ? std::clamp(oldEma * std::clamp(g_mfg.emaGpuUtil, 0.25, 1.0), 4.0, 40.0)
+                    : 0.0;
+                const double safeFastMs = std::max(newFloorMs, std::max(std::clamp(g_mfg.emaUncappedRenderMs, 5.0, 22.0), gpuFloorMs));
                 if (oldEma > safeFastMs + 0.5) {
                     g_mfg.emaGameBaseDtMs.store(safeFastMs, std::memory_order_relaxed);
                 }
@@ -5734,11 +5825,6 @@ static HRESULT handleProxyPresent(
         if (dtMs > 0.25 && dtMs < 1000.0) {
             double dispAlpha = (dtMs > 45.0) ? 0.30 : 0.15;
             g_mfg.dispEmaBaseDtMs = g_mfg.dispEmaBaseDtMs * (1.0 - dispAlpha) + dtMs * dispAlpha;
-            if (g_mfg.prevGameDtMs > 0.0) {
-                float jit = (float)fabs(dtMs - g_mfg.prevGameDtMs);
-                float oldJ = g_mfg.liveJitterMs.load(std::memory_order_relaxed);
-                g_mfg.liveJitterMs.store(oldJ * 0.90f + jit * 0.10f, std::memory_order_relaxed);
-            }
             g_mfg.prevGameDtMs = dtMs;
 
             const bool fgCfgOn = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire);
@@ -5791,12 +5877,12 @@ static HRESULT handleProxyPresent(
         const double dispMs = g_mfg.lastDispatchMs.load(std::memory_order_relaxed);
         const bool isPsoCompileStall = (dispMs > 30.0);
         const bool lockedProxyStall = (origProxyMs > 35.0 && gameEngineMs < 4.0 && gpuNow > 1.0f && gpuNow < 75.0f);
-        if (origProxyMs > 60.0 || lockedProxyStall) {
+        if (origProxyMs > 250.0 || lockedProxyStall) {
             g_mfg.requestPacerReset.store(2, std::memory_order_release);
-        } else if (isPsoCompileStall || dtMs > stallResetThreshMs) {
-            // Game-side hitch or lazy PSO compile stall (non-blocking origProxyMs): NEVER hard-zero
-            // amdBaseTicks/amdDelay1Ticks (req=2), which causes base=0.00ms on the next frame and
-            // triggers a self-sustaining 145-200ms DXGI/waitable backpressure freeze (e.g. Hogwarts Legacy)!
+        } else if (origProxyMs > 60.0 || isPsoCompileStall || dtMs > stallResetThreshMs) {
+            // Game-side hitch, transient AL2 stall, or lazy PSO compile: NEVER hard-zero
+            // amdBaseTicks/amdDelay1Ticks (req=2), which collapses the next frame's subDt to 1.5-2.6ms
+            // and triggers secondary G0 spikes / DXGI backpressure stalls!
             upgradePacerReset(1);
         }
         UINT64 pqLag = 0;
@@ -6747,7 +6833,9 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
     const int curArchGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
     const int curLiveI8  = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);
     const int curLiveSc  = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
-    bool uiChanged = g_mfg.overlay.pollInput(
+    const bool optiHosted = g_mfg.optiPluginHosted.load(std::memory_order_acquire);
+    if (optiHosted) g_mfg.overlay.m_menuOpen = false;
+    bool uiChanged = optiHosted ? false : g_mfg.overlay.pollInput(
         g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog,
         curArchGen, curLiveI8, curLiveSc, g_mfg.isLarpHost);
 
@@ -6822,11 +6910,6 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
         if (dtMs > 0.25 && dtMs < 1000.0) {
             double dispAlpha = (dtMs > 45.0) ? 0.30 : 0.15;
             g_mfg.dispEmaBaseDtMs = g_mfg.dispEmaBaseDtMs * (1.0 - dispAlpha) + dtMs * dispAlpha;
-            if (g_mfg.prevGameDtMs > 0.0) {
-                float jit = (float)fabs(dtMs - g_mfg.prevGameDtMs);
-                float oldJ = g_mfg.liveJitterMs.load(std::memory_order_relaxed);
-                g_mfg.liveJitterMs.store(oldJ * 0.90f + jit * 0.10f, std::memory_order_relaxed);
-            }
             g_mfg.prevGameDtMs = dtMs;
             const int mShow = fgOn ? curMult : 1;
             float baseFps = (float)(1000.0 / g_mfg.dispEmaBaseDtMs);
@@ -6947,6 +7030,15 @@ static HRESULT handleRealPresent(
                                    (GetTickCount64() - g_mfg.lastFgDispatchTick.load(std::memory_order_relaxed) < 500ULL);
                 int selM = g_mfg.atomicSelectedMode.load(std::memory_order_relaxed);
                 g_mfg.tele.recordOutputPresent(fgNow, selM, g_mfg.multiplier.load(std::memory_order_relaxed), outDtMs);
+                if (outDtMs > 0.25f && outDtMs < 250.0f) {
+                    if (g_mfg.prevOutPresentDtMs > 0.25f) {
+                        const float jit = std::min(fabsf(outDtMs - g_mfg.prevOutPresentDtMs), 50.0f);
+                        const float oldJ = g_mfg.liveJitterMs.load(std::memory_order_relaxed);
+                        const float alpha = fgNow ? 0.05f : 0.10f;
+                        g_mfg.liveJitterMs.store(oldJ * (1.0f - alpha) + jit * alpha, std::memory_order_relaxed);
+                    }
+                    g_mfg.prevOutPresentDtMs = outDtMs;
+                }
             }
             g_mfg.lastOutPresentQpc = pq.QuadPart;
         }
@@ -7079,7 +7171,7 @@ static HRESULT handleRealPresent(
     const bool doDiag = (g_mfg.diagPresentLogsLeft.load(std::memory_order_relaxed) > 0) &&
                         (g_mfg.diagPresentLogsLeft.fetch_sub(1, std::memory_order_relaxed) > 0);
 
-    bool needOverlay = g_mfg.overlay.shouldDraw();
+    bool needOverlay = !g_mfg.optiPluginHosted.load(std::memory_order_acquire) && g_mfg.overlay.shouldDraw();
 
     // Format compatibility guard for direct-mode CopyResource extra-frame blits (avoids blank backbuffers on format mismatch)
     bool directCanCopyExtra = true;
@@ -7327,8 +7419,11 @@ static HRESULT handleRealPresent(
                     }
 
                     const double g1BaseMs = (double)g_mfg.emaG1GpuLagMs.load(std::memory_order_relaxed);
-                    const double refLagMs = (mult >= 4 && g1BaseMs > 0.05) ? std::clamp(g1BaseMs, 0.35, 1.20) : 0.80;
-                    if (!g0TimedOut && !g0AlreadyDoneOnEntry && g0DoneQpc > 0 && measMs > refLagMs + 0.50 && g0DoneQpc < exitLimitQpc) {
+                    const double refLagMs = (mult >= 4 && g1BaseMs > 0.05) ? std::clamp(g1BaseMs, 0.25, 1.20) : 0.70;
+                    // Re-anchor G1..G_{N-2} whenever G0 finishes late on GPU (> refLagMs + 0.50ms) so G0->G1
+                    // never clumps on monitor scanout (e.g. 5.1ms -> 1.4ms judder under Async=OFF).
+                    const double reanchorThreshMs = refLagMs + 0.50;
+                    if (!g0TimedOut && !g0AlreadyDoneOnEntry && g0DoneQpc > 0 && measMs > reanchorThreshMs && g0DoneQpc < exitLimitQpc) {
                         // G0 finished late on GPU: anchor G1..G_{N-2} evenly across [G0_gpu_done, R_n_gpu_est]
                         // while strictly staying <= exitLimitQpc so R_n is NEVER delayed!
                         const int64_t rGpuEstQpc = directMode
@@ -7460,7 +7555,7 @@ static HRESULT handleRealPresent(
                 g_mfg.directPrevRealBaseQpc = 0;
             }
             tickDirectModeBaseFrame(syncInterval, fgActive, enterQpc.QuadPart);
-            needOverlay = g_mfg.overlay.shouldDraw();
+            needOverlay = !g_mfg.optiPluginHosted.load(std::memory_order_acquire) && g_mfg.overlay.shouldDraw();
             if (g_mfg.directHaveRealTarget) {
                 g_mfg.directHaveRealTarget = false;
                 hybridWaitUntil(g_mfg.directRealTargetQpc, g_mfg.directRealMaxWaitMs);
@@ -7817,7 +7912,9 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
     }
     if (hwnd) {
         g_mfg.gameHwnd = hwnd;
-        OverlayInputBlocker::instance().ensureAttached(hwnd);
+        if (!g_mfg.optiPluginHosted.load(std::memory_order_acquire)) {
+            OverlayInputBlocker::instance().ensureAttached(hwnd);
+        }
     }
     g_mfg.lastMonitorPollTick = GetTickCount64();
     refreshMonitorHz(g_mfg.gameHwnd, true);
@@ -8219,6 +8316,15 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
                 float outDtMs = (float)(1000.0 * double(pq.QuadPart - g_mfg.lastOutPresentQpc) / double(g_mfg.qpcFreq.QuadPart));
                 int selM = g_mfg.atomicSelectedMode.load(std::memory_order_relaxed);
                 g_mfg.tele.recordOutputPresent(fgNow, selM, g_mfg.multiplier.load(std::memory_order_relaxed), outDtMs);
+                if (outDtMs > 0.25f && outDtMs < 250.0f) {
+                    if (g_mfg.prevOutPresentDtMs > 0.25f) {
+                        const float jit = std::min(fabsf(outDtMs - g_mfg.prevOutPresentDtMs), 50.0f);
+                        const float oldJ = g_mfg.liveJitterMs.load(std::memory_order_relaxed);
+                        const float alpha = fgNow ? 0.05f : 0.10f;
+                        g_mfg.liveJitterMs.store(oldJ * (1.0f - alpha) + jit * alpha, std::memory_order_relaxed);
+                    }
+                    g_mfg.prevOutPresentDtMs = outDtMs;
+                }
             }
             g_mfg.lastOutPresentQpc = pq.QuadPart;
         }
@@ -8240,7 +8346,7 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
         const UINT baseFlags = wantTearFree ? (flags & ~DXGI_PRESENT_ALLOW_TEARING) : (flags & DXGI_PRESENT_ALLOW_TEARING);
         UINT useFlags = (!wantTearFree && baseFlags == 0 && canInjectTearing) ? DXGI_PRESENT_ALLOW_TEARING : baseFlags;
         const UINT useSi = fgNow ? 0u : syncInterval;
-        const bool needOverlay = g_mfg.overlay.shouldDraw();
+        const bool needOverlay = !g_mfg.optiPluginHosted.load(std::memory_order_acquire) && g_mfg.overlay.shouldDraw();
 
         std::lock_guard<std::mutex> qlk(g_mfg.presentQueueMtx);
         if (g_mfg.scShuttingDown.load(std::memory_order_acquire) ||
@@ -8643,7 +8749,7 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
             tickDirectModeBaseFrame(si, false, enterQpc.QuadPart);
             HRESULT hr = S_OK;
             if (srcProxy && g_mfg.presentQueue) {
-                const bool needOverlay = g_mfg.overlay.shouldDraw();
+                const bool needOverlay = !g_mfg.optiPluginHosted.load(std::memory_order_acquire) && g_mfg.overlay.shouldDraw();
                 std::lock_guard<std::mutex> qlk(g_mfg.presentQueueMtx);
                 if (g_mfg.directPresClRedirected.exchange(false, std::memory_order_acq_rel)) {
                     if (g_mfg.directStagingQueue && g_mfg.directSyncFence) {
@@ -9878,7 +9984,12 @@ static uint32_t dispatchFrameGenMfg(
         if (g_mfg.qpcFreq.QuadPart > 0) {
             g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
         }
-        if (rc == 0) pushFgPair(2, -1, 0);
+        if (g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed)) {
+            g_mfg.lastDlssgSlot.store(-1, std::memory_order_release);
+            g_mfg.lastDlssgExtraCnt.store(0, std::memory_order_release);
+        } else if (rc == 0) {
+            pushFgPair(2, -1, 0);
+        }
         return rc;
     }
 
@@ -9951,7 +10062,12 @@ static uint32_t dispatchFrameGenMfg(
         if (g_mfg.qpcFreq.QuadPart > 0) {
             g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
         }
-        if (rc == 0) pushFgPair(2, -1, 0);
+        if (g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed)) {
+            g_mfg.lastDlssgSlot.store(-1, std::memory_order_release);
+            g_mfg.lastDlssgExtraCnt.store(0, std::memory_order_release);
+        } else if (rc == 0) {
+            pushFgPair(2, -1, 0);
+        }
         return rc;
     }
 
@@ -9998,11 +10114,121 @@ static uint32_t dispatchFrameGenMfg(
         g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
     }
 
-    if (rc == 0) {
-        if (g_mfg.dispatchedExtra) pushFgPair(effMult, slot, effMult - 2);
-        else                       pushFgPair(2, -1, 0);
+    if (g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed)) {
+        if (rc == 0 && g_mfg.dispatchedExtra && slot >= 0 && slot < RING_SLOTS) {
+            g_mfg.lastDlssgExtraCnt.store(std::max(0, effMult - 2), std::memory_order_relaxed);
+            g_mfg.lastDlssgSlot.store(slot, std::memory_order_release);
+        } else {
+            g_mfg.lastDlssgSlot.store(-1, std::memory_order_release);
+            g_mfg.lastDlssgExtraCnt.store(0, std::memory_order_release);
+        }
+    } else if (rc == 0) {
+        if (g_mfg.dispatchedExtra) {
+            pushFgPair(effMult, slot, effMult - 2);
+        } else {
+            pushFgPair(2, -1, 0);
+        }
     }
     return rc;
+}
+
+static void setDlssgBridgeMode(bool active, int mult) {
+    g_mfg.dlssgBridgeActive.store(active, std::memory_order_release);
+    if (!active || mult <= 2) {
+        g_mfg.lastDlssgSlot.store(-1, std::memory_order_release);
+        g_mfg.lastDlssgExtraCnt.store(0, std::memory_order_release);
+    }
+    if (active && mult >= 2 && mult <= 6) {
+        g_mfg.multiplier.store(mult, std::memory_order_release);
+    }
+}
+
+static ID3D12Resource* getLastDlssgExtraFrame(int extraIdx) {
+    if (extraIdx < 0 || extraIdx >= 4) return nullptr;
+    int slot = g_mfg.lastDlssgSlot.load(std::memory_order_acquire);
+    int cnt  = g_mfg.lastDlssgExtraCnt.load(std::memory_order_relaxed);
+    if (slot < 0 || slot >= RING_SLOTS || extraIdx >= cnt) return nullptr;
+    return g_mfg.extraRing[slot][extraIdx];
+}
+
+static void setOptiPluginHosted(bool hosted) {
+    g_mfg.optiPluginHosted.store(hosted, std::memory_order_release);
+    if (hosted) {
+        g_mfg.overlay.m_menuOpen = false;
+        g_mfg.overlay.m_compactBadge = false;
+        g_mfg.overlay.m_toastUntilTick = 0;
+        g_mfg.overlay.setInputBlockEnabled(false);
+        OverlayInputBlocker::instance().detachAll();
+    }
+}
+
+static bool isOptiPluginHosted() {
+    return g_mfg.optiPluginHosted.load(std::memory_order_acquire);
+}
+
+// Thread-safe OptiScaler Plugin SDK bridge (called from OptiScaler's render thread while menu is open)
+struct OptiFgSnapshot {
+    OverlaySettings cfg{};
+    int   activeMult = 2;
+    bool  tearFree = false;
+    int   archGen = 3;
+    int   monHz = 0;
+    float baseFps = 0.0f;
+    float outFps = 0.0f;
+    float mlfgGpuMs = 0.0f;
+};
+
+static void getOptiUiSnapshot(OptiFgSnapshot& out) {
+    {
+        std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
+        out.cfg = g_mfg.uiCfg;
+    }
+    out.activeMult = g_mfg.multiplier.load(std::memory_order_relaxed);
+    out.tearFree   = g_mfg.tearFreeMailbox.load(std::memory_order_relaxed);
+    out.archGen    = g_mfg.backendArchGen.load(std::memory_order_relaxed);
+    out.monHz      = g_mfg.cachedMonitorHz.load(std::memory_order_relaxed);
+    out.baseFps    = g_mfg.liveBaseFps.load(std::memory_order_relaxed);
+    out.outFps     = g_mfg.liveOutFps.load(std::memory_order_relaxed);
+    out.mlfgGpuMs  = g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed);
+}
+
+static void applyOptiUiSettings(const OverlaySettings& newCfg, bool tearFree) {
+    OverlaySettings prevCfg{};
+    int curMult = g_mfg.multiplier.load(std::memory_order_acquire);
+    bool multChanged = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
+        prevCfg = g_mfg.uiCfg;
+        if (newCfg.selectedMode != MODE_DFG && curMult != newCfg.selectedMode) {
+            curMult = std::clamp(newCfg.selectedMode, 2, 6);
+            g_mfg.multiplier.store(curMult, std::memory_order_release);
+            multChanged = true;
+        }
+        g_mfg.uiCfg = newCfg;
+    }
+    g_mfg.tearFreeMailbox.store(tearFree, std::memory_order_release);
+    const bool vrrOrTargetChanged =
+        (newCfg.vrrMode != prevCfg.vrrMode) ||
+        (newCfg.vrrManualHz != prevCfg.vrrManualHz) ||
+        (newCfg.dfgAuto != prevCfg.dfgAuto) ||
+        (newCfg.dfgTargetFps != prevCfg.dfgTargetFps);
+    if (vrrOrTargetChanged || multChanged) {
+        g_mfg.vrrNextProxyQpc = 0;
+        g_mfg.directVrrNextQpc = 0;
+        upgradePacerReset(1);
+    }
+    const uint64_t nowTick = GetTickCount64();
+    g_mfg.dfgUpSinceTick = 0;
+    g_mfg.dfgDownSinceTick = 0;
+    g_mfg.dfgLastDownTick = 0;
+    g_mfg.dfgDownBackoffMs = 2500ULL;
+    g_mfg.dfgProbeBackoffMs = 10000ULL;
+    g_mfg.dfgProbeReadySinceTick = 0;
+    g_mfg.dfgLightSceneSinceTick = 0;
+    g_mfg.dfgSwitchGraceUntilTick = nowTick + 2000ULL;
+    g_mfg.dfgBlockedDownMult = 0;
+    g_mfg.dfgProbeFailUtil = 0.0;
+    saveSettingsToIni(newCfg, curMult, multChanged);
 }
 
 } // namespace mfg
