@@ -122,13 +122,13 @@ cbuffer OverlayCB : register(b0) {
     uint  compactMode;
     uint  transferMode;
     uint  numRows;
-    uint  selectedRow;      // RDNA4: 0=MFG,1=VRR,2=DFG,3=THEME,4=LOG | RDNA3/2: 0=MFG,1=VRR,2=DFG,3=MODE,4=THEME,5=LOG
+    uint  selectedRow;      // 0=MFG,1=VRR,2=DFG,[3=MODE],DEPTH,HALO,AG,[SR...],THEME
     uint  activeMult;       // 2..6 (live scale when DFG active)
-    uint  telemetryEnabled; // 1=enabled, 0=disabled (dims COLLECT LOG row)
+    uint  telemetryEnabled; // 1=enabled, 0=disabled
     uint  headerPillX0;     // right-aligned header badge left X (0=disabled)
-    uint  headerPillFlags;  // bit2=canLiveScale, bits5..6=liveScaleOpt(0=100%,1=75%,2=50%,3=INI), bits8..11=themeId(0=CLASSIC,1..4=Modern SRV)
+    uint  headerPillFlags;  // bit2=canLiveScale, bits5..6=liveScaleOpt, bits8..11=themeId, bit12=depth, bit13=fgGuard, bit14=antiGhost, bit15=themeSync, bits16..18=srCount
     uint  headerPillX1;     // right-aligned header badge right X
-    uint4 textPacked[65];   // 1040 bytes = 13 rows x 80 chars (total CB = 1088 B <= 1280 B)
+    uint4 textPacked[70];   // 1120 bytes = 14 rows x 80 chars (total CB = 1168 B <= 1280 B)
 };
 RWTexture2D<float4> g_patch : register(u0);
 Texture2D<float4>   g_uiTex : register(t0);
@@ -195,19 +195,32 @@ void main(uint3 tid : SV_DispatchThreadID) {
     }
 
     // =========================================================================
-    // THEME 0: CLASSIC (Exact saved original pixel-art NoExcuse HUD)
+    // THEME 0: CLASSIC (Complete feature parity pixel-art NoExcuse HUD)
     // =========================================================================
     uint x = tid.x, y = tid.y;
     bool canScale   = ((headerPillFlags & 4u) != 0u);
     uint scaleOpt   = (headerPillFlags >> 5u) & 3u;
+    bool depthOn    = ((headerPillFlags & (1u << 12u)) != 0u);
+    bool fgGuardOn  = ((headerPillFlags & (1u << 13u)) != 0u);
+    bool antiGhostOn= ((headerPillFlags & (1u << 14u)) != 0u);
+    bool themeSyncOn= ((headerPillFlags & (1u << 15u)) != 0u);
+    uint srCount    = (headerPillFlags >> 16u) & 7u;
+
     uint yShift     = canScale ? 26u : 0u;
-    uint themeRowY0 = 114u + yShift;
-    uint themeRowSel = canScale ? 4u : 3u;
-    uint maxBodySel = canScale ? 5u : 4u;
+    uint optRowY0   = 114u + yShift;
+    uint themeRowY0 = 140u + yShift;
+    uint depthSel   = canScale ? 4u : 3u;
+    uint fgGuardSel = depthSel + 1u;
+    uint agSel      = depthSel + 2u;
+    uint srRowBase  = depthSel + 3u;
+    uint themeRowSel= srRowBase + srCount;
+    bool onOptRow   = (selectedRow == depthSel || selectedRow == fgGuardSel || selectedRow == agSel);
+    bool onSrRow    = (srCount > 0u && selectedRow >= srRowBase && selectedRow < themeRowSel);
+    bool onThemeRow = (selectedRow == themeRowSel);
 
     bool isBorder  = (x < 2u || y < 2u || x + 2u >= panelW || y + 2u >= panelH);
     bool isHeader  = (compactMode == 0u && y >= 2u && y < 30u);
-    bool isDivider = (compactMode == 0u && (y == 30u || y == (142u + yShift) || y == (246u + yShift)));
+    bool isDivider = (compactMode == 0u && (y == 30u || y == (168u + yShift) || y == (272u + yShift)));
 
     float3 accent = (selectedMode == 0u) ? float3(0.76f, 0.40f, 0.98f)
                   : ((selectedMode == 2u) ? float3(0.20f, 0.72f, 0.98f)
@@ -237,20 +250,23 @@ void main(uint3 tid : SV_DispatchThreadID) {
             cardCol = pb ? badgeBdr : float3(0.08f, 0.17f, 0.27f);
             cardAlpha = 0.95f;
         }
-        if (selectedRow < maxBodySel) {
-            uint hlY0 = (selectedRow == 0u) ? 34u
-                      : ((selectedRow == 1u) ? 62u
-                      : ((selectedRow == 2u) ? 88u
-                      : ((selectedRow == 3u) ? 114u : 140u)));
-            uint hlY1 = hlY0 + 24u;
-            if (y >= hlY0 && y < hlY1 && x >= 4u && x + 4u < panelW) {
-                if (x < 8u) {
-                    cardCol = accent;
-                    cardAlpha = 0.98f;
-                } else {
-                    cardCol = float3(0.10f, 0.17f, 0.25f);
-                    cardAlpha = 0.92f;
-                }
+        bool hasHl = false;
+        uint hlY0 = 0u, hlY1 = 0u;
+        if (selectedRow == 0u)                 { hlY0 = 34u; hlY1 = 58u; hasHl = true; }
+        else if (selectedRow == 1u)            { hlY0 = 62u; hlY1 = 86u; hasHl = true; }
+        else if (selectedRow == 2u)            { hlY0 = 88u; hlY1 = 112u; hasHl = true; }
+        else if (canScale && selectedRow == 3u){ hlY0 = 114u; hlY1 = 138u; hasHl = true; }
+        else if (onOptRow)                     { hlY0 = optRowY0; hlY1 = optRowY0 + 24u; hasHl = true; }
+        else if (onThemeRow)                   { hlY0 = themeRowY0; hlY1 = themeRowY0 + 24u; hasHl = true; }
+        else if (onSrRow)                      { hlY0 = 277u + yShift; hlY1 = 291u + yShift; hasHl = true; }
+
+        if (hasHl && y >= hlY0 && y < hlY1 && x >= 4u && x + 4u < panelW) {
+            if (x < 8u) {
+                cardCol = accent;
+                cardAlpha = 0.98f;
+            } else {
+                cardCol = float3(0.10f, 0.17f, 0.25f);
+                cardAlpha = 0.92f;
             }
         }
     }
@@ -311,17 +327,48 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // THEME pills: "THEME: [<]  CLASSIC  [>]"
+    // OPT pills: "OPT : [DEPTH:OFF] [HALO:OFF] [AG:OFF]"
+    if (compactMode == 0u && y >= (optRowY0 + 1u) && y < (optRowY0 + 23u)) {
+        uint ox0 = 0u, ox1 = 0u, oIdx = 99u;
+        if      (x >=  82u && x < 220u) { ox0 =  82u; ox1 = 220u; oIdx = 0u; }
+        else if (x >= 226u && x < 352u) { ox0 = 226u; ox1 = 352u; oIdx = 1u; }
+        else if (x >= 358u && x < 460u) { ox0 = 358u; ox1 = 460u; oIdx = 2u; }
+        if (oIdx < 3u) {
+            bool pb = (x == ox0 || x + 1u == ox1 || y == (optRowY0 + 1u) || y == (optRowY0 + 22u));
+            bool isOn = (oIdx == 0u) ? depthOn : ((oIdx == 1u) ? fgGuardOn : antiGhostOn);
+            bool isFoc = (oIdx == 0u && selectedRow == depthSel)
+                      || (oIdx == 1u && selectedRow == fgGuardSel)
+                      || (oIdx == 2u && selectedRow == agSel);
+            if (isOn) {
+                float3 ac = (oIdx == 0u) ? float3(0.08f, 0.56f, 0.72f)
+                          : ((oIdx == 1u) ? float3(0.10f, 0.62f, 0.40f)
+                                          : float3(0.76f, 0.42f, 0.10f));
+                cardCol = pb ? (isFoc ? float3(1.0f, 1.0f, 1.0f) : accent) : ac;
+                cardAlpha = 0.96f;
+            } else {
+                cardCol = pb ? (isFoc ? float3(0.95f, 0.98f, 1.0f) : float3(0.32f, 0.46f, 0.62f))
+                             : float3(0.07f, 0.12f, 0.19f);
+                cardAlpha = 0.94f;
+            }
+        }
+    }
+
+    // THEME pills: "THEME: [<]  CLASSIC  [>]  1/8 [SYNC]"
     if (compactMode == 0u && y >= (themeRowY0 + 1u) && y < (themeRowY0 + 23u)) {
         uint tx0 = 0u, tx1 = 0u, tPart = 0u;
         if      (x >=  94u && x < 136u) { tx0 =  94u; tx1 = 136u; tPart = 1u; }
         else if (x >= 140u && x < 258u) { tx0 = 140u; tx1 = 258u; tPart = 2u; }
         else if (x >= 262u && x < 304u) { tx0 = 262u; tx1 = 304u; tPart = 3u; }
+        else if (x >= 370u && x < 448u) { tx0 = 370u; tx1 = 448u; tPart = 4u; }
         if (tPart > 0u) {
             bool pb = (x == tx0 || x + 1u == tx1 || y == (themeRowY0 + 1u) || y == (themeRowY0 + 22u));
             if (tPart == 2u) {
                 cardCol = pb ? accent : float3(0.08f, 0.16f, 0.24f);
                 cardAlpha = 0.95f;
+            } else if (tPart == 4u) {
+                cardCol = pb ? (themeSyncOn ? accent : float3(0.34f, 0.46f, 0.60f))
+                             : (themeSyncOn ? float3(0.10f, 0.36f, 0.46f) : float3(0.07f, 0.12f, 0.18f));
+                cardAlpha = 0.94f;
             } else {
                 cardCol = pb ? float3(0.36f, 0.52f, 0.68f) : float3(0.07f, 0.13f, 0.20f);
                 cardAlpha = 0.93f;
@@ -346,6 +393,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
         else if (y >=  93u && y < 107u) { rowIdx =  3u; rowY0 =  93u; charScale = 2u; }
         else if (y >= 119u && y < 133u) { rowIdx =  4u; rowY0 = 119u; charScale = 2u; }
         else if (y >= 145u && y < 159u) { rowIdx =  5u; rowY0 = 145u; charScale = 2u; }
+        else if (y >= 171u && y < 185u) { rowIdx =  6u; rowY0 = 171u; charScale = 2u; }
+        else if (y >= 202u && y < 216u) { rowIdx =  7u; rowY0 = 202u; charScale = 2u; }
+        else if (y >= 226u && y < 240u) { rowIdx =  8u; rowY0 = 226u; charScale = 2u; }
+        else if (y >= 250u && y < 264u) { rowIdx =  9u; rowY0 = 250u; charScale = 2u; }
+        else if (y >= 274u && y < 288u) { rowIdx = 10u; rowY0 = 274u; charScale = 2u; }
+        else if (y >= 306u && y < 313u) { rowIdx = 11u; rowY0 = 306u; charScale = 1u; }
+        else if (y >= 320u && y < 327u) { rowIdx = 12u; rowY0 = 320u; charScale = 1u; }
+        else if (y >= 334u && y < 341u) { rowIdx = 13u; rowY0 = 334u; charScale = 1u; }
+    } else {
+        if      (y >=   9u && y <  23u) { rowIdx =  0u; rowY0 =   9u; charScale = 2u; }
+        else if (y >=  39u && y <  53u) { rowIdx =  1u; rowY0 =  39u; charScale = 2u; }
+        else if (y >=  67u && y <  81u) { rowIdx =  2u; rowY0 =  67u; charScale = 2u; }
+        else if (y >=  93u && y < 107u) { rowIdx =  3u; rowY0 =  93u; charScale = 2u; }
+        else if (y >= 119u && y < 133u) { rowIdx =  4u; rowY0 = 119u; charScale = 2u; }
+        else if (y >= 145u && y < 159u) { rowIdx =  5u; rowY0 = 145u; charScale = 2u; }
         else if (y >= 176u && y < 190u) { rowIdx =  6u; rowY0 = 176u; charScale = 2u; }
         else if (y >= 200u && y < 214u) { rowIdx =  7u; rowY0 = 200u; charScale = 2u; }
         else if (y >= 224u && y < 238u) { rowIdx =  8u; rowY0 = 224u; charScale = 2u; }
@@ -353,24 +415,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
         else if (y >= 280u && y < 287u) { rowIdx = 10u; rowY0 = 280u; charScale = 1u; }
         else if (y >= 294u && y < 301u) { rowIdx = 11u; rowY0 = 294u; charScale = 1u; }
         else if (y >= 308u && y < 315u) { rowIdx = 12u; rowY0 = 308u; charScale = 1u; }
-    } else {
-        if      (y >=   9u && y <  23u) { rowIdx =  0u; rowY0 =   9u; charScale = 2u; }
-        else if (y >=  39u && y <  53u) { rowIdx =  1u; rowY0 =  39u; charScale = 2u; }
-        else if (y >=  67u && y <  81u) { rowIdx =  2u; rowY0 =  67u; charScale = 2u; }
-        else if (y >=  93u && y < 107u) { rowIdx =  3u; rowY0 =  93u; charScale = 2u; }
-        else if (y >= 119u && y < 133u) { rowIdx =  4u; rowY0 = 119u; charScale = 2u; }
-        else if (y >= 150u && y < 164u) { rowIdx =  5u; rowY0 = 150u; charScale = 2u; }
-        else if (y >= 174u && y < 188u) { rowIdx =  6u; rowY0 = 174u; charScale = 2u; }
-        else if (y >= 198u && y < 212u) { rowIdx =  7u; rowY0 = 198u; charScale = 2u; }
-        else if (y >= 222u && y < 236u) { rowIdx =  8u; rowY0 = 222u; charScale = 2u; }
-        else if (y >= 254u && y < 261u) { rowIdx =  9u; rowY0 = 254u; charScale = 1u; }
-        else if (y >= 268u && y < 275u) { rowIdx = 10u; rowY0 = 268u; charScale = 1u; }
-        else if (y >= 282u && y < 289u) { rowIdx = 11u; rowY0 = 282u; charScale = 1u; }
     }
 
-    uint themeTextRow = canScale ? 5u : 4u;
-    uint helpRow0     = canScale ? 10u : 9u;
-    uint botRow       = canScale ? 12u : 11u;
+    uint optTextRow   = canScale ? 5u : 4u;
+    uint themeTextRow = canScale ? 6u : 5u;
+    uint helpRow0     = canScale ? 11u : 10u;
+    uint botRow       = canScale ? 13u : 12u;
     if (rowIdx < numRows && x >= startX) {
         uint pitch = 6u * charScale;
         uint relX = x - startX;
@@ -388,13 +438,18 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     textCol = (scaleOpt == 0u) ? float3(0.45f, 0.82f, 1.00f)
                             : ((scaleOpt == 1u) ? float3(0.35f, 0.96f, 0.65f)
                             : ((scaleOpt == 2u) ? float3(1.00f, 0.78f, 0.30f) : float3(0.82f, 0.88f, 0.94f)));
+                } else if (compactMode == 0u && rowIdx == optTextRow) {
+                    if (col >= 6u && col <= 16u)       textCol = depthOn ? float3(1.0f, 1.0f, 1.0f) : float3(0.76f, 0.84f, 0.92f);
+                    else if (col >= 18u && col <= 27u) textCol = fgGuardOn ? float3(1.0f, 1.0f, 1.0f) : float3(0.76f, 0.84f, 0.92f);
+                    else if (col >= 29u && col <= 36u) textCol = antiGhostOn ? float3(1.0f, 1.0f, 1.0f) : float3(0.76f, 0.84f, 0.92f);
                 } else if (compactMode == 0u && rowIdx == themeTextRow) {
-                    if (col >= 11u && col <= 19u) textCol = accent;
-                    else if (col >= 25u)          textCol = float3(0.72f, 0.80f, 0.88f);
+                    if (col >= 11u && col <= 19u)      textCol = accent;
+                    else if (col >= 30u && col <= 35u) textCol = themeSyncOn ? float3(0.45f, 0.96f, 0.88f) : float3(0.68f, 0.76f, 0.86f);
+                    else if (col >= 25u)               textCol = float3(0.72f, 0.80f, 0.88f);
                 } else if (compactMode == 0u && rowIdx == botRow && col >= 56u) {
                     textCol = accent;
                 } else if (compactMode == 0u && rowIdx >= helpRow0) {
-                    bool hiHelp = (rowIdx == helpRow0) && ((canScale && selectedRow == 3u) || selectedRow == themeRowSel);
+                    bool hiHelp = (rowIdx == helpRow0) && ((canScale && selectedRow == 3u) || onOptRow || onSrRow || onThemeRow);
                     textCol = hiHelp ? accent : float3(0.72f, 0.80f, 0.88f);
                 }
                 outRgb = encodeOutput(textCol);

@@ -426,13 +426,13 @@ struct OverlayCB {
     uint32_t compactMode;
     uint32_t transferMode;
     uint32_t numRows;
-    uint32_t selectedRow;      // RDNA4: 0=MFG,1=VRR,2=DFG,3=THEME,4=LOG | RDNA3/2: 0=MFG,1=VRR,2=DFG,3=MODE,4=THEME,5=LOG
+    uint32_t selectedRow;      // 0=MFG,1=VRR,2=DFG,[3=MODE],DEPTH,HALO,AG,[SR...],THEME
     uint32_t activeMult;       // 2..6
     uint32_t telemetryEnabled; // 1=enabled, 0=disabled
     uint32_t headerPillX0;     // right-aligned header badge left X (0=disabled)
-    uint32_t headerPillFlags;  // bit2=canLiveScale, bits5..6=liveScaleOpt, bits8..11=themeId(0..5)
+    uint32_t headerPillFlags;  // bit2=canLiveScale, bits5..6=liveScaleOpt, bits8..11=themeId, bit12=depth, bit13=fgGuard, bit14=antiGhost, bit15=themeSync, bits16..18=srCount
     uint32_t headerPillX1;     // right-aligned header badge right X
-    uint32_t textPacked[260];  // 65 x uint4 = 1040 bytes (13 rows x 80 chars, total CB = 1088 B <= 1280 B)
+    uint32_t textPacked[280];  // 70 x uint4 = 1120 bytes (14 rows x 80 chars, total CB = 1168 B <= 1280 B)
 };
 
 static inline uint8_t parseHotkeyName(const char* raw, uint8_t defaultVk, char* outLabel, size_t labelSz, bool allowDisable = false) {
@@ -995,7 +995,8 @@ public:
                             m_selectedRow = 3;
                         }
                     } else {
-                        const int themeY0 = canLiveScale ? 140 : 114;
+                        const int optY0   = canLiveScale ? 140 : 114;
+                        const int themeY0 = canLiveScale ? 166 : 140;
                         if (ly >= 34 && ly < 58) {
                             int mClick = -1;
                             if      (lx >=  82 && lx < 160) mClick = MODE_DFG;
@@ -1032,6 +1033,23 @@ public:
                                 m_selectedRow = 3;
                                 applyLiveScaleOpt(rClick);
                             }
+                        } else if (ly >= optY0 && ly < optY0 + 24) {
+                            if (lx >= 82 && lx < 220) {
+                                commitTyping(changed);
+                                m_selectedRow = depthRowIdx;
+                                cfg.depthAware = !cfg.depthAware;
+                                changed = true;
+                            } else if (lx >= 226 && lx < 352) {
+                                commitTyping(changed);
+                                m_selectedRow = fgGuardRowIdx;
+                                cfg.fgGuard = !cfg.fgGuard;
+                                changed = true;
+                            } else if (lx >= 358 && lx < 460) {
+                                commitTyping(changed);
+                                m_selectedRow = antiGhostRowIdx;
+                                cfg.antiGhost = !cfg.antiGhost;
+                                changed = true;
+                            }
                         } else if (ly >= themeY0 && ly < themeY0 + 24) {
                             if (lx >= 94 && lx < 136) {
                                 commitTyping(changed);
@@ -1043,17 +1061,10 @@ public:
                                 m_selectedRow = themeRowIdx;
                                 cfg.overlayTheme = (curTh + 1) % OVERLAY_THEME_COUNT;
                                 changed = true;
-                            }
-                        } else if (ly >= (canLiveScale ? 266 : 240) && ly < (canLiveScale ? 292 : 266)) {
-                            if (lx >= 12 && lx < 196) {
+                            } else if (lx >= 370 && lx < 448) {
                                 commitTyping(changed);
-                                m_selectedRow = depthRowIdx;
-                                cfg.depthAware = !cfg.depthAware;
-                                changed = true;
-                            } else if (lx >= 200 && lx < 396) {
-                                commitTyping(changed);
-                                m_selectedRow = fgGuardRowIdx;
-                                cfg.fgGuard = !cfg.fgGuard;
+                                m_selectedRow = themeRowIdx;
+                                cfg.themeSync = !cfg.themeSync;
                                 changed = true;
                             }
                         } else if (canLiveScale && lx >= (int)m_lastHeaderPillX0 && lx < (int)m_lastHeaderPillX1 && ly >= 4 && ly < 28) {
@@ -1334,7 +1345,7 @@ public:
               : (benchRec ? 416u
               : (fgActive ? ((cfg.selectedMode == MODE_DFG) ? 448u : 400u) : 368u)))
             : OVERLAY_MAX_W;
-        UINT ph = compact ? 32u : (canLiveScale ? 332u : 306u);
+        UINT ph = compact ? 32u : (canLiveScale ? 358u : 332u);
 
         const int dispInt8     = (activeRdna2Int8 >= 0) ? liveInt8 : selInt8;
         const int dispScalePct = (activeNeuralScalePct == 50 || activeNeuralScalePct == 75 || activeNeuralScalePct == 100)
@@ -1473,14 +1484,19 @@ public:
         cb.selectedMode = (uint32_t)cfg.selectedMode;
         cb.compactMode = compact ? 1u : 0u;
         cb.transferMode = detectTransferMode(bbDesc.Format, knownTransferFunc);
-        cb.numRows = compact ? 1u : (canLiveScale ? 13u : 12u);
+        cb.numRows = compact ? 1u : (canLiveScale ? 14u : 13u);
         cb.selectedRow = (uint32_t)m_selectedRow;
         cb.activeMult = (uint32_t)activeMult;
         cb.telemetryEnabled = telemetryEnabled ? 1u : 0u;
         cb.headerPillFlags =
             (canLiveScale ? 4u : 0u) |
             ((liveScaleOpt & 3u) << 5u) |
-            (((uint32_t)themeIdx & 15u) << 8u);
+            (((uint32_t)themeIdx & 15u) << 8u) |
+            (cfg.depthAware ? (1u << 12u) : 0u) |
+            (cfg.fgGuard    ? (1u << 13u) : 0u) |
+            (cfg.antiGhost  ? (1u << 14u) : 0u) |
+            (cfg.themeSync  ? (1u << 15u) : 0u) |
+            (((uint32_t)std::clamp(srCount, 0, 6) & 7u) << 16u);
         memset(cb.textPacked, ' ', sizeof(cb.textPacked));
 
         char line[96];
@@ -1558,7 +1574,12 @@ public:
             cb.headerPillFlags =
                 (canLiveScale ? 4u : 0u) |
                 ((liveScaleOpt & 3u) << 5u) |
-                (((uint32_t)themeIdx & 15u) << 8u);
+                (((uint32_t)themeIdx & 15u) << 8u) |
+                (cfg.depthAware ? (1u << 12u) : 0u) |
+                (cfg.fgGuard    ? (1u << 13u) : 0u) |
+                (cfg.antiGhost  ? (1u << 14u) : 0u) |
+                (cfg.themeSync  ? (1u << 15u) : 0u) |
+                (((uint32_t)std::clamp(srCount, 0, 6) & 7u) << 16u);
             m_lastHeaderPillX0 = pillX0;
             m_lastHeaderPillX1 = pillX1;
             writeRow(cb, 1, "MFG : [AUTO] [2X] [3X] [4X] [5X] [6X]");
@@ -1603,81 +1624,93 @@ public:
                 rOff = 1u;
             }
 
-            // Live Overlay Theme switcher (all GPUs — 0=CLASSIC saved, 1..4 modern TrueType layouts)
-            snprintf(line, sizeof(line), "THEME: [<] %9s [>]  %d/%d %s",
-                overlayThemeDisplay9(themeIdx), themeIdx + 1, OVERLAY_THEME_COUNT, overlayThemeTag(themeIdx));
+            // Dedicated OPT row (all GPUs — Depth-Aware, Halo Guard, Anti-Ghost live toggles)
+            snprintf(line, sizeof(line), "OPT : [DEPTH:%-3s] [HALO:%-3s] [AG:%-3s]",
+                cfg.depthAware ? "ON" : "OFF", cfg.fgGuard ? "ON" : "OFF", cfg.antiGhost ? "ON" : "OFF");
             writeRow(cb, 4u + rOff, line);
+
+            // Live Overlay Theme switcher (all GPUs — 0=CLASSIC saved, 1..7 modern TrueType layouts)
+            snprintf(line, sizeof(line), "THEME: [<] %9s [>]  %d/%d [%s]",
+                overlayThemeDisplay9(themeIdx), themeIdx + 1, OVERLAY_THEME_COUNT, cfg.themeSync ? "SYNC" : "FREE");
+            writeRow(cb, 5u + rOff, line);
 
             if (fgActive) {
                 const float realMult = (baseFps > 1.0f && outFps > 1.0f) ? (outFps / baseFps) : 0.0f;
                 const char* hudTag = (hudStatus == 1) ? "OK" : (hudStatus == 2 ? "FBCK" : (hudStatus == 4 ? "FIX" : (hudStatus == 3 ? "CHK" : "OFF")));
                 snprintf(line, sizeof(line), "BASE: %5.1f FPS   |  %5.1f MS", baseFps, baseMs);
-                writeRow(cb, 5u + rOff, line);
-                snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %.2fX [%dX]  %4.1fMS", outFps, realMult, activeMult, outMs);
                 writeRow(cb, 6u + rOff, line);
-                snprintf(line, sizeof(line), "MLFG JIT: %5.2fMS |  GPU : %3.0f%%", jitterMs, gpuUtilPct);
+                snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %.2fX [%dX]  %4.1fMS", outFps, realMult, activeMult, outMs);
                 writeRow(cb, 7u + rOff, line);
+                snprintf(line, sizeof(line), "MLFG JIT: %5.2fMS |  GPU : %3.0f%%", jitterMs, gpuUtilPct);
+                writeRow(cb, 8u + rOff, line);
                 if (mlfgGpuMs > 0.05f) {
                     snprintf(line, sizeof(line), "MLFG: %5.2f MS    |  HUD:%-4s  %3dHZ", mlfgGpuMs, hudTag, dispMonHz);
                 } else {
                     snprintf(line, sizeof(line), "MLFG:   --  MS    |  HUD:%-4s  %3dHZ", hudTag, dispMonHz);
                 }
-                writeRow(cb, 8u + rOff, line);
+                writeRow(cb, 9u + rOff, line);
             } else {
                 snprintf(line, sizeof(line), "STAT: FG OFF      |  %5.1f FPS", baseFps);
-                writeRow(cb, 5u + rOff, line);
+                writeRow(cb, 6u + rOff, line);
                 if (cfg.selectedMode == MODE_DFG) {
                     snprintf(line, sizeof(line), "NEXT: AUTO        |  %3d FPS", cfg.dfgAuto ? vrrOutInt : cfg.dfgTargetFps);
                 } else {
                     snprintf(line, sizeof(line), "NEXT: FIXED %dX    |  FRAME GEN", cfg.selectedMode);
                 }
-                writeRow(cb, 6u + rOff, line);
-                snprintf(line, sizeof(line), "GPU : %3.0f%%        |  MON : %3d HZ", gpuUtilPct, dispMonHz);
                 writeRow(cb, 7u + rOff, line);
+                snprintf(line, sizeof(line), "GPU : %3.0f%%        |  MON : %3d HZ", gpuUtilPct, dispMonHz);
+                writeRow(cb, 8u + rOff, line);
                 if (benchRec) {
                     int sec = (int)benchSec;
                     snprintf(line, sizeof(line), "REC : %02d:%02d LIVE  |  [F7] SAVE", sec / 60, sec % 60);
                 } else {
                     snprintf(line, sizeof(line), "REC : [F7] BENCH  |  CSV EXPORT");
                 }
-                writeRow(cb, 8u + rOff, line);
+                writeRow(cb, 9u + rOff, line);
             }
 
             if (canLiveScale && m_selectedRow == 3) {
                 if (isRdna3) {
-                    writeRow(cb, 9u + rOff, "[L/R/1-3] RDNA3 MODE: [100%] NATIVE  [75%] BALANCED  [50%] FAST");
+                    writeRow(cb, 10u + rOff, "[L/R/1-3] RDNA3 MODE: [100%] NATIVE  [75%] BALANCED  [50%] FAST");
                 } else {
-                    writeRow(cb, 9u + rOff, "[L/R/1-3] RDNA2 MODE: [100%] BALANCED  [75%] FAST 75%  [50%] FAST 50%");
+                    writeRow(cb, 10u + rOff, "[L/R/1-3] RDNA2 MODE: [100%] BALANCED  [75%] FAST 75%  [50%] FAST 50%");
                 }
             } else if (m_selectedRow == depthRowIdx) {
                 snprintf(line, sizeof(line), "[L/R/ENTER] DEPTH AWARE: [%s]  (Z-BUFFER OCCLUSION)", cfg.depthAware ? "ON" : "OFF");
-                writeRow(cb, 9u + rOff, line);
+                writeRow(cb, 10u + rOff, line);
             } else if (m_selectedRow == fgGuardRowIdx) {
                 snprintf(line, sizeof(line), "[L/R/ENTER] HALO GUARD: [%s]  (HEAD + WHIP PROTECTION)", cfg.fgGuard ? "ON" : "OFF");
-                writeRow(cb, 9u + rOff, line);
+                writeRow(cb, 10u + rOff, line);
             } else if (m_selectedRow == antiGhostRowIdx) {
                 snprintf(line, sizeof(line), "[L/R/ENTER] ANTI-GHOST: [%s]  (2X-6X ROTOR + HAIR)", cfg.antiGhost ? "ON" : "OFF");
-                writeRow(cb, 9u + rOff, line);
+                writeRow(cb, 10u + rOff, line);
             } else if (srCount > 0 && m_selectedRow >= srRowBase && m_selectedRow < srRowBase + srCount) {
                 NoExcuseMenuRowV1 srRow{};
                 if (getSrMenuRow(m_selectedRow - srRowBase, -1, srRow)) {
                     if (srRow.kind == NE_MENU_KIND_SEGMENTS && srRow.optCount > 0) {
                         int ai = std::clamp(srRow.activeOpt, 0, srRow.optCount - 1);
-                        snprintf(line, sizeof(line), "[L/R/ENTER] %s: [%s]  %s", srRow.label, srRow.optLabels[ai], srRow.tooltip);
+                        snprintf(line, sizeof(line), "[L/R/ENTER] SR %s: [%s]  %s", srRow.label, srRow.optLabels[ai], srRow.tooltip);
                     } else {
-                        snprintf(line, sizeof(line), "[L/R/ENTER] %s: [%s]  %s", srRow.label, srRow.valueText, srRow.tooltip);
+                        snprintf(line, sizeof(line), "[L/R/ENTER] SR %s: [%s]  %s", srRow.label, srRow.valueText, srRow.tooltip);
                     }
-                    writeRow(cb, 9u + rOff, line);
+                    writeRow(cb, 10u + rOff, line);
                 }
             } else if (m_selectedRow == themeRowIdx) {
-                writeRow(cb, 9u + rOff, "[L/R/1-8] THEME: 1:CLS 2:FLU 3:TAC 4:MIN 5:CMP 6:VICE 7:CRIM 8:LGT");
+                writeRow(cb, 10u + rOff, "[L/R/1-8] THEME: 1:CLS 2:FLU 3:TAC 4:MIN 5:CMP 6:VICE 7:CRIM 8:LGT");
+            } else if (srCount > 0) {
+                NoExcuseMenuRowV1 srRow{};
+                if (getSrMenuRow(0, -1, srRow)) {
+                    const char* val = (srRow.kind == NE_MENU_KIND_SEGMENTS && srRow.optCount > 0)
+                        ? srRow.optLabels[std::clamp(srRow.activeOpt, 0, srRow.optCount - 1)]
+                        : srRow.valueText;
+                    snprintf(line, sizeof(line), "SR (%d): %s [%s]  |  [UP/DN] SELECT  [L/R/ENTER] CHANGE", srCount, srRow.label, val);
+                    writeRow(cb, 10u + rOff, line);
+                }
             } else {
-                snprintf(line, sizeof(line), "DEPTH:[%-3s] HALO:[%-3s] AG:[%-3s] [UP/DN] [ENTER]",
-                    cfg.depthAware ? "ON" : "OFF", cfg.fgGuard ? "ON" : "OFF", cfg.antiGhost ? "ON" : "OFF");
-                writeRow(cb, 9u + rOff, line);
+                writeRow(cb, 10u + rOff, "[UP/DN] SELECT  [L/R/ENTER] ADJUST  [CLICK] PILLS  [SHIFT] STEP");
             }
             snprintf(line, sizeof(line), "[1-6] MFG  [%s] FPS HUD  [F6] COLLECT LOG  [F7] BENCH  [SHIFT] STEP", m_fpsKeyLabel);
-            writeRow(cb, 10u + rOff, line);
+            writeRow(cb, 11u + rOff, line);
             {
                 char bot[96];
                 memset(bot, ' ', 80);
@@ -1708,7 +1741,7 @@ public:
                     size_t cpy  = std::min<size_t>(rlen, 80u - rcol);
                     memcpy(bot + rcol, rightBuf, cpy);
                 }
-                writeRow(cb, 11u + rOff, bot);
+                writeRow(cb, 12u + rOff, bot);
             }
         }
 
@@ -2138,7 +2171,7 @@ private:
         return 0u;
     }
     static void writeRow(OverlayCB& cb, uint32_t row, const char* s) {
-        if (row >= 13u || !s) return;
+        if (row >= 14u || !s) return;
         uint8_t* dst = (uint8_t*)cb.textPacked + row * 80u;
         for (uint32_t i = 0; i < 80u && s[i] != '\0'; i++) {
             char c = s[i];
