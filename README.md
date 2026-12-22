@@ -32,13 +32,13 @@
   <img src="docs/images/cyberpunk_2x_4x_5x_6x_preview.gif" alt="Cyberpunk 2077 4-panel live 2x, 4x, 5x, and 6x Multi-Frame Generation preview on RX 7800 XT 1440p" width="820">
 </p>
 
-*4-panel live preview in **Cyberpunk 2077** (`1440p`, Ray Tracing ON, FSR4 Balanced, `Depth-Aware ON`, RX 7800 XT) with the unified `[Home]` Compact Pro overlay (**NoExcuse-FG v1.5.9.2** + **NoExcuse-SR v2.2.2**).*
+*4-panel live preview in **Cyberpunk 2077** (`2K / 2560×1440`, **Max Settings + Ray Tracing: Psycho**, FSR4 Balanced, `Depth-Aware ON`, RX 7800 XT) with the unified `[Home]` Compact Pro overlay (**NoExcuse-FG v1.5.9.2** + **NoExcuse-SR v2.2.2**).*
 
 <p align="center">
   <img src="docs/images/cyberpunk_2x_4x_5x_6x_grid.jpg" alt="Cyberpunk 2077 2x, 4x, 5x, and 6x live HUD comparison grid on RX 7800 XT 1440p" width="880">
 </p>
 
-*Side-by-side live captures on RX 7800 XT (`1440p`, RT ON, FSR4+ Balanced, Anti-Lag 2 ON): **`2×` (`50 → 100 FPS`, `0.21 ms` jit)** · **`4×` (`48 → 190 FPS`, `0.14 ms` jit)** · **`5×` (`43 → 217 FPS`, `0.24 ms` jit)** · **`6×` (`43 → 259 FPS`, `0.11 ms` jit)**. Recorded via AMD Radeon ReLive (1440p @ 120 FPS AV1).*
+*Side-by-side live captures on RX 7800 XT (`2K / 2560×1440`, **Max Settings + Ray Tracing: Psycho**, FSR4+ Balanced, Anti-Lag 2 ON): **`2×` (`50 → 100 FPS`, `0.21 ms` jit)** · **`4×` (`48 → 190 FPS`, `0.14 ms` jit)** · **`5×` (`43 → 217 FPS`, `0.24 ms` jit)** · **`6×` (`43 → 259 FPS`, `0.11 ms` jit)**. Recorded via AMD Radeon ReLive (1440p @ 120 FPS AV1).*
 
 ---
 
@@ -95,7 +95,7 @@ All figures below come from verified real-game `F7` benchmark sessions and inter
 
 ### Combined NoExcuse-FG v1.5.9.2 (`4×`, `Depth=ON`) + NoExcuse-SR v2.2.2 — *Cyberpunk 2077* Built-In Benchmark
 
-*RX 7800 XT + 7800X3D · `2560×1440 @ 240 Hz` · FSR4 Balanced (`1506×847 / 59%`) · Ray Tracing ON (Reflections + Shadows + Lighting 3, VolFog Ultra) · `Async=ON`, `Anti-Lag 2=ON`, `VRR=OFF` · 68.3 s `F7` runs:*
+*RX 7800 XT + 7800X3D · `2K (2560×1440 @ 240 Hz)` · **Max Settings + Ray Tracing: Psycho** (Reflections + Shadows + Psycho Lighting, VolFog Ultra) · FSR4 Balanced (`1506×847 / 59%`) · `Async=ON`, `Anti-Lag 2=ON`, `VRR=OFF` · 68.3 s `F7` runs:*
 
 | NoExcuse-SR Mode | Base Avg / 1% Low | Out Avg / 1% Low / 0.1% | Out P99 | Jitter | MLFG GPU | GPU% (Est ms) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
