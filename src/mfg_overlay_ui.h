@@ -17,7 +17,7 @@
 
 namespace mfg {
 
-// Modern layout themes (0 = saved CLASSIC pixel-shader HUD; 1..7 = TrueType modern UI layouts)
+// Modern layout themes (0 = saved CLASSIC pixel-shader HUD; 1..11 = TrueType modern UI layouts)
 static constexpr int THEME_CLASSIC  = 0;
 static constexpr int THEME_FLUENT   = 1;
 static constexpr int THEME_TACTICAL = 2;
@@ -26,7 +26,11 @@ static constexpr int THEME_COMPACT  = 4;
 static constexpr int THEME_VICE     = 5;
 static constexpr int THEME_CRIMSON  = 6;
 static constexpr int THEME_LIGHT    = 7;
-static constexpr int OVERLAY_THEME_COUNT = 8;
+static constexpr int THEME_AURORA   = 8;
+static constexpr int THEME_EMERALD  = 9;
+static constexpr int THEME_AMBER    = 10;
+static constexpr int THEME_SAKURA   = 11;
+static constexpr int OVERLAY_THEME_COUNT = 12;
 
 static inline const char* overlayThemeIniName(int id) {
     switch (id) {
@@ -38,6 +42,10 @@ static inline const char* overlayThemeIniName(int id) {
         case THEME_VICE:     return "vice";
         case THEME_CRIMSON:  return "crimson";
         case THEME_LIGHT:    return "light";
+        case THEME_AURORA:   return "aurora";
+        case THEME_EMERALD:  return "emerald";
+        case THEME_AMBER:    return "amber";
+        case THEME_SAKURA:   return "sakura";
         default:             return "vice";
     }
 }
@@ -52,6 +60,10 @@ static inline const char* overlayThemeTitle(int id) {
         case THEME_VICE:     return "Vice Sunset";
         case THEME_CRIMSON:  return "Crimson";
         case THEME_LIGHT:    return "Minimal Light";
+        case THEME_AURORA:   return "Aurora Violet";
+        case THEME_EMERALD:  return "Emerald Carbon";
+        case THEME_AMBER:    return "Amber Forge";
+        case THEME_SAKURA:   return "Sakura Dusk";
         default:             return "Vice Sunset";
     }
 }
@@ -66,6 +78,10 @@ static inline const char* overlayThemeDisplay9(int id) {
         case THEME_VICE:     return "  VICE   ";
         case THEME_CRIMSON:  return " CRIMSON ";
         case THEME_LIGHT:    return "  LIGHT  ";
+        case THEME_AURORA:   return " AURORA  ";
+        case THEME_EMERALD:  return " EMERALD ";
+        case THEME_AMBER:    return "  AMBER  ";
+        case THEME_SAKURA:   return " SAKURA  ";
         default:             return "  VICE   ";
     }
 }
@@ -80,6 +96,10 @@ static inline const char* overlayThemeTag(int id) {
         case THEME_VICE:     return "VI";
         case THEME_CRIMSON:  return "RED";
         case THEME_LIGHT:    return "DAY";
+        case THEME_AURORA:   return "AUR";
+        case THEME_EMERALD:  return "EMR";
+        case THEME_AMBER:    return "AMB";
+        case THEME_SAKURA:   return "SKR";
         default:             return "VI";
     }
 }
@@ -104,6 +124,10 @@ static inline int parseOverlayTheme(const char* raw, int defVal = THEME_VICE) {
     if (strcmp(buf, "5") == 0 || strcmp(buf, "vice") == 0 || strcmp(buf, "gta6") == 0 || strcmp(buf, "gta") == 0 || strcmp(buf, "leonida") == 0 || strcmp(buf, "sunset") == 0 || strcmp(buf, "neon") == 0) return THEME_VICE;
     if (strcmp(buf, "6") == 0 || strcmp(buf, "crimson") == 0 || strcmp(buf, "ruby") == 0 || strcmp(buf, "red") == 0) return THEME_CRIMSON;
     if (strcmp(buf, "7") == 0 || strcmp(buf, "light") == 0 || strcmp(buf, "day") == 0 || strcmp(buf, "bright") == 0 || strcmp(buf, "paper") == 0) return THEME_LIGHT;
+    if (strcmp(buf, "8") == 0 || strcmp(buf, "aurora") == 0) return THEME_AURORA;
+    if (strcmp(buf, "9") == 0 || strcmp(buf, "emerald") == 0 || strcmp(buf, "matrix") == 0) return THEME_EMERALD;
+    if (strcmp(buf, "10") == 0 || strcmp(buf, "amber") == 0 || strcmp(buf, "studio") == 0) return THEME_AMBER;
+    if (strcmp(buf, "11") == 0 || strcmp(buf, "sakura") == 0 || strcmp(buf, "dusk") == 0) return THEME_SAKURA;
     return defVal;
 }
 
@@ -482,20 +506,21 @@ public:
             return;
         }
 
-        const bool isTact  = (p.themeId == THEME_TACTICAL);
-        const bool isMin   = (p.themeId == THEME_MINIMAL);
-        const bool isCmp   = (p.themeId == THEME_COMPACT);
-        const bool isVice  = (p.themeId == THEME_VICE);
-        const bool isCrim  = (p.themeId == THEME_CRIMSON);
-        const bool isLight = (p.themeId == THEME_LIGHT);
-        const bool isHeroTop = (isCmp || isVice);
+        const bool isTact    = (p.themeId == THEME_TACTICAL);
+        const bool isMin     = (p.themeId == THEME_MINIMAL);
+        const bool isCmp     = (p.themeId == THEME_COMPACT);
+        const bool isVice    = (p.themeId == THEME_VICE);
+        const bool isCrim    = (p.themeId == THEME_CRIMSON);
+        const bool isLight   = (p.themeId == THEME_LIGHT);
+        const bool isAurora  = (p.themeId == THEME_AURORA);
+        const bool isEmerald = (p.themeId == THEME_EMERALD);
+        const bool isAmber   = (p.themeId == THEME_AMBER);
+        const bool isSakura  = (p.themeId == THEME_SAKURA);
+        // Unified modern Hero-Top layout (Compact Pro / Vice Sunset design language) for ALL modern themes!
+        const bool isHeroTop = true;
 
-        const int pw = isCmp ? 496 : (isVice ? 506 : 512);
-        int ph = 460;
-        if (isMin)       ph = p.canLiveScale ? 432 : 402;
-        else if (isCmp)  ph = p.canLiveScale ? 430 : 400;
-        else if (isVice) ph = p.canLiveScale ? 442 : 412;
-        else             ph = p.canLiveScale ? 460 : 430;
+        const int pw = isVice ? 506 : 496;
+        int ph = isVice ? (p.canLiveScale ? 442 : 412) : (p.canLiveScale ? 430 : 400);
         const int srCount = std::clamp(p.srRowCount, 0, NE_SR_MENU_MAX_ROWS);
         ph += srCount * 32;
         outW = (UINT)pw;
@@ -607,6 +632,74 @@ public:
             txtFooterSub = UiColor::rgb(182, 190, 204);
             bgAlpha      = 0.95f;
             cardRad      = 12.0f;
+        } else if (isAurora) {
+            bgTop        = UiColor::rgb(9, 13, 24);
+            bgBot        = UiColor::rgb(13, 20, 38);
+            hdrTop       = UiColor::rgb(18, 28, 52);
+            hdrBot       = UiColor::rgb(12, 18, 34);
+            cardBg       = UiColor::rgb(17, 25, 44);
+            cardRim      = UiColor::rgb(64, 92, 152);
+            trackBg      = UiColor::rgb(8, 12, 22);
+            pillBg       = UiColor::rgb(24, 36, 62);
+            pillRim      = UiColor::rgb(92, 128, 200);
+            txtMain      = UiColor::rgb(242, 248, 255);
+            txtMuted     = UiColor::rgb(154, 182, 214);
+            txtDim       = UiColor::rgb(114, 142, 178);
+            txtFooter    = UiColor::rgb(206, 224, 248);
+            txtFooterSub = UiColor::rgb(168, 192, 224);
+            bgAlpha      = 0.93f;
+            cardRad      = 14.0f;
+        } else if (isEmerald) {
+            bgTop        = UiColor::rgb(7, 15, 13);
+            bgBot        = UiColor::rgb(11, 24, 20);
+            hdrTop       = UiColor::rgb(16, 36, 30);
+            hdrBot       = UiColor::rgb(10, 22, 18);
+            cardBg       = UiColor::rgb(14, 30, 25);
+            cardRim      = UiColor::rgb(42, 108, 86);
+            trackBg      = UiColor::rgb(6, 12, 10);
+            pillBg       = UiColor::rgb(20, 42, 35);
+            pillRim      = UiColor::rgb(56, 138, 110);
+            txtMain      = UiColor::rgb(240, 255, 248);
+            txtMuted     = UiColor::rgb(142, 196, 176);
+            txtDim       = UiColor::rgb(104, 152, 134);
+            txtFooter    = UiColor::rgb(198, 236, 220);
+            txtFooterSub = UiColor::rgb(156, 204, 186);
+            bgAlpha      = 0.93f;
+            cardRad      = 13.0f;
+        } else if (isAmber) {
+            bgTop        = UiColor::rgb(18, 14, 10);
+            bgBot        = UiColor::rgb(29, 22, 15);
+            hdrTop       = UiColor::rgb(44, 32, 20);
+            hdrBot       = UiColor::rgb(24, 18, 12);
+            cardBg       = UiColor::rgb(33, 25, 17);
+            cardRim      = UiColor::rgb(118, 86, 48);
+            trackBg      = UiColor::rgb(14, 11, 8);
+            pillBg       = UiColor::rgb(46, 34, 22);
+            pillRim      = UiColor::rgb(148, 108, 60);
+            txtMain      = UiColor::rgb(255, 248, 238);
+            txtMuted     = UiColor::rgb(206, 182, 154);
+            txtDim       = UiColor::rgb(162, 138, 112);
+            txtFooter    = UiColor::rgb(238, 218, 192);
+            txtFooterSub = UiColor::rgb(206, 182, 154);
+            bgAlpha      = 0.93f;
+            cardRad      = 13.0f;
+        } else if (isSakura) {
+            bgTop        = UiColor::rgb(21, 13, 23);
+            bgBot        = UiColor::rgb(35, 19, 36);
+            hdrTop       = UiColor::rgb(52, 26, 52);
+            hdrBot       = UiColor::rgb(28, 16, 30);
+            cardBg       = UiColor::rgb(38, 22, 42);
+            cardRim      = UiColor::rgb(138, 76, 132);
+            trackBg      = UiColor::rgb(16, 10, 18);
+            pillBg       = UiColor::rgb(52, 30, 56);
+            pillRim      = UiColor::rgb(168, 94, 158);
+            txtMain      = UiColor::rgb(255, 244, 252);
+            txtMuted     = UiColor::rgb(214, 176, 206);
+            txtDim       = UiColor::rgb(172, 134, 164);
+            txtFooter    = UiColor::rgb(238, 206, 232);
+            txtFooterSub = UiColor::rgb(210, 176, 204);
+            bgAlpha      = 0.93f;
+            cardRad      = 14.0f;
         } else if (isCmp) {
             bgTop        = UiColor::rgb(13, 16, 24);
             bgBot        = UiColor::rgb(19, 24, 36);
@@ -1240,7 +1333,7 @@ public:
                     snprintf(hint1, sizeof(hint1), "%s: Adjust with Left/Right or Click", srRow.label);
                 hint1Col = resolveSrAccent(srRow.accent, srRow.activeOpt);
             } else if (p.selectedRow == themeRowIdx) {
-                snprintf(hint1, sizeof(hint1), "Theme (1-8 / \x04\x05): Classic \x03 Fluent \x03 Tact \x03 OLED \x03 Cmp \x03 Vice \x03 Crim \x03 Light");
+                snprintf(hint1, sizeof(hint1), "Theme (\x04\x05): %s (%d/%d)  \x03  Click Sync to toggle Launcher sync", overlayThemeTitle(p.themeId), p.themeId + 1, OVERLAY_THEME_COUNT);
                 hint1Col = isVice ? viceCyan : (isCrim ? crimAmb : (isLight ? lightMag : acc));
             } else {
                 snprintf(hint1, sizeof(hint1), "Arrows: Nav \x03 Enter: Toggle \x03 %s: FPS HUD \x03 %s: Hide", p.fpsKeyLabel, p.menuKeyLabel);
