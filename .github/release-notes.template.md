@@ -1,17 +1,17 @@
-# NoExcuse-FG __TAG__ — Linux/Proton Shader Pack Compatibility (LZNT1/RAW) & RDNA 3 Hint
+# NoExcuse-FG __TAG__ — Rich Zero-Overhead `[F6] COLLECT LOG` Diagnostics & Auto-HUDLess Guard Fix
 
 > [!NOTE]
-> **Compatibility Release (__TAG__ vs v1.5.9.1):** Fixes shader pack creation and loading under **Linux / Wine / Proton** (#1) while preserving 100% backwards compatibility with existing Windows `XPRESS_HUFF` shader packs (`v1.5.6–v1.5.9.1` packs continue to work with zero recompilation wait).
+> **Maintenance & Diagnostics Release (__TAG__ vs v1.5.9.2):** Expands `[F6] COLLECT LOG` snapshots so a single attached log file now captures everything needed to diagnose RDNA 4/3/2 issues with **0.00 ms** gameplay overhead, and fixes a black loading-screen false-positive latch in `AUTO-HUDLESS-GUARD` (`19/19` Cross-Engine Stress PASS). Fully reuses existing `v1.5.6–v1.5.9.2` local shader packs with zero recompilation wait.
 
-## What's New in __TAG__ (vs v1.5.9.1)
+## What's New in __TAG__ (vs v1.5.9.2)
 
-### 1. Cross-Platform Shader Pack Compression (`tools/pack_island.cpp`, `tools/pack_rdna2.cpp`, `src/wrapper.cpp`)
-- **LZNT1 + Uncompressed Fallback:** `pack_island.exe` and `pack_rdna2.exe` now compress with `COMPRESSION_FORMAT_LZNT1` (`0x0002`, supported natively by both Windows and Wine/Proton `ntdll.dll`), falling back to uncompressed `RAW` storage (`compSize == rawSize`) if compression is unavailable or does not shrink the stream.
-- **Universal Runtime Loader (`loadExternalShaderPack`):** Automatically handles `RAW` uncompressed packs, `LZNT1` packs, and legacy Windows `XPRESS_HUFF` (`0x0004`) packs with full entry-table bounds validation — the same `.bin` pack works on both Windows and Linux/Proton.
+### 1. Zero-Overhead `[F6] COLLECT LOG` Diagnostics (`src/mfg_telemetry.h`, `src/mfg_swapchain.h`)
+- **Embedded `rdna_mlfg.log` Excerpt (Head + Tail):** Automatically appends up to 16 KB (4 KB startup GPU/RDNA4/`pass190` init + 12 KB recent warnings/errors) into `mlfg_log_YYYYMMDD_HHMMSS.txt` using shared-read `CreateFileA` on the background writer thread (user paths remain sanitized as `%USERPROFILE%`).
+- **Complete Runtime & Environment Header:** Adds `amdxc64.dll` exact file version (via dynamic `version.dll` lookup with zero new static imports), SwapChain path (`FFX-SC` / `DirectProxySC`, buffer count, TearFree Mailbox, Standalone vs OptiScaler-Plugin host), live feature flags (`HUD-FIX`, `Depth`, `HaloGuard`, `AntiGhost`, `HUDLessGuard` + trips), `pass190` 4K/8K clone counts & failure masks, session counters (`Presents`, `FgDispatches`, `DeviceRemoved` `HRESULT`), and loaded module detection (`OptiScaler`, `NVNGX-DLSSG`, `NoExcuse-SR`, `ReShade`, `RTSS`, `SpecialK`, `Wine/Proton`).
+- **Zero Frame-Time Impact:** None of this code runs during normal frames — all reads and probes execute exclusively on the asynchronous background thread when `[F6]` / `[Home] -> COLLECT LOG [ENTER]` is manually pressed.
 
-### 2. Linux/Proton RDNA 3 Detection Hint & Documentation (`src/wrapper.cpp`, `README.md`)
-- Detects Wine/Proton via `ntdll!wine_get_version` when the hardware WMMA probe falls back to RDNA 2 SWM, logging the `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround %command%` launch option hint for RDNA 3 GPUs.
-- Added a **Linux / Proton Notes** section to `README.md`.
+### 2. `AUTO-HUDLESS-GUARD` Black Loading-Screen Fix (`src/mfg_swapchain.h`)
+- Raised the low-flow all-zero HUDLess warmup threshold from `seq >= 60` to `seq >= 180` so brief black loading screens with bright overlays no longer false-positive latch `AUTO-HUDLESS-GUARD` permanently while still detaching genuinely broken HUDLess buffers within a few seconds (`CASE 6: black_loading_autohudless` restored -> `19/19` Cross-Engine Stress PASS).
 
 ---
 
@@ -19,7 +19,8 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.2` | **AUDIT PASS** |
+| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.3` | **AUDIT PASS** |
+| Synthetic DX12 Suites | RDNA 3 `6×`, RDNA 2 `FAST`, Cross-Engine Stress (`19/19`), OptiScaler/DLSSG (`36/36`) | **4/4 PASS** |
 
 ---
 

@@ -12,8 +12,8 @@ body:
     id: version
     attributes:
       label: NoExcuse-FG Version & Install Method
-      description: e.g. v1.5.9.2 via NoExcuse Launcher / Manual Install / OptiScaler Plugin
-      placeholder: v1.5.9.2 (NoExcuse Launcher)
+      description: e.g. v1.5.9.3 via NoExcuse Launcher / Manual Install / OptiScaler Plugin
+      placeholder: v1.5.9.3 (NoExcuse Launcher)
     validations:
       required: true
   - type: input

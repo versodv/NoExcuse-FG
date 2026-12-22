@@ -1654,7 +1654,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.9.2", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.9.3", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -4792,10 +4792,11 @@ static bool runDiagPass190Inspector(
                         g_mfg.hudlessGuardStatus.store(1, std::memory_order_release); // OK
                     }
                 } else if (uiLit >= 10u && hiCnt >= 20u && !isReset &&
-                           ((std::isfinite(maxFlow) && maxFlow > 0.0032f) || (seq >= 60ULL && rgb1Lit == 0u))) {
+                           ((std::isfinite(maxFlow) && maxFlow > 0.0032f) || (seq >= 180ULL && rgb1Lit == 0u))) {
                     // Exact 0.0000 across all 25 grid points (rgb1Any==0) while presentColor is brightly lit (>=10/25)
                     // and hudAlpha>=0.999 across >=20/25 points -> broken all-black HUDLess (e.g. Cyberpunk 2077)!
-                    // After warmup (seq>=60), don't wait 4,500 frames for maxFlow when HUDLess is persistently all-zero.
+                    // After warmup (seq>=180, avoids false-positive permanent latch during short black loading screens),
+                    // don't wait 4,500 frames for maxFlow when HUDLess is persistently all-zero.
                     g_mfg.hudlessGuardOkStreak = 0;
                     g_mfg.hudlessGuardBlackStreak++;
                     if (g_mfg.hudlessGuardBlackStreak >= 4) {
