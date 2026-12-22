@@ -39,6 +39,12 @@
 
 ---
 
+## Supported Games & Requirements
+
+- **DirectX 12 + Native FSR 3.1+ Frame Generation (FidelityFX API):** Standalone mode requires a **DX12** game with native AMD FSR 3.1+ Frame Generation (`amd_fidelityfx_framegeneration_dx12.dll`, `amd_fidelityfx_dx12.dll`, or `amd_fidelityfx_loader_dx12.dll`).
+- **Enable Frame Generation In-Game:** The in-game `[Home]` menu and `PageUp` HUD only activate after **FSR Frame Generation** is turned on in the game's graphics settings.
+- **DLSS-Only / Legacy FSR 3.0 Games:** Games without native FSR 3.1+ FG (or games that default to DX11) require **DX12** (e.g., `-dx12`) and **OptiScaler** to bridge DLSS/FSR inputs to NoExcuse-FG.
+
 ## Quick Install (3 Steps — No Technical Setup)
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
