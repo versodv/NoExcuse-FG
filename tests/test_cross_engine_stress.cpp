@@ -1855,6 +1855,57 @@ static int case_direct_sc_reset1_double_real_4x() {
     return (failed || FAILED(devRem) || !hasProxySc || !hasBypass || !hasDepthAct || !hasLive4x || hasStall) ? 27 : 0;
 }
 
+// =========================================================================
+// CASE 20: 3X + Manual 144Hz VRR Cap (Issue #3 Pragmata RX 9060 XT repro)
+//   - FFX-SwapChain 3X + AutoVrrCap=0 ManualVrrHz=144 + HUDLess=YES + Async=OFF
+//   - Fast game frames (~4ms) throttled by VRR cap (vrrWait ~17ms, rem ~14.3ms)
+//   - Verifies ZERO false-positive inverted G0/R phase self-heal spam loop!
+// =========================================================================
+static int case_3x_vrr_cap_no_inverted_phase_loop() {
+    writeIni("[Settings]\nFrameGenMode=3\nAutoVrrCap=0\nManualVrrHz=144\nAntiGhostMfg=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* validHud = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    std::vector<uint8_t> hudPx(W * H * 4, 140);
+    env.uploadRgba8(validHud, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hudPx);
+    std::vector<uint8_t> bb(W * H * 4, 150);
+    bool presentFailed = false;
+    for (int f = 1; f <= 45; f++) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = mkRes(validHud, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(4);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    validHud->Release();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasLive3x = (log.find("MFG LIVE 3x") != std::string::npos);
+    int invCount = 0;
+    size_t pos = 0;
+    while ((pos = log.find("Detected inverted G0/R phase", pos)) != std::string::npos) {
+        ++invCount;
+        pos += 28;
+    }
+    printf("[CASE20 3x_vrr_cap_no_inverted_phase_loop] fgCallbacks=%d live3x=%d invCount=%d devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasLive3x ? 1 : 0, invCount, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasLive3x || invCount > 1) ? 28 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -1902,6 +1953,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "depth_aware_disocclusion_4x") == 0)    return case_depth_aware_disocclusion_4x();
         if (strcmp(c, "hogwarts_hudfix_ring8_sync_4x") == 0)  return case_hogwarts_hudfix_ring8_sync_4x();
         if (strcmp(c, "direct_sc_reset1_double_real_4x") == 0) return case_direct_sc_reset1_double_real_4x();
+        if (strcmp(c, "3x_vrr_cap_no_inverted_phase_loop") == 0) return case_3x_vrr_cap_no_inverted_phase_loop();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -1927,9 +1979,10 @@ int main(int argc, char** argv) {
         "standalone_direct_sc_larp_4x",
         "depth_aware_disocclusion_4x",
         "hogwarts_hudfix_ring8_sync_4x",
-        "direct_sc_reset1_double_real_4x"
+        "direct_sc_reset1_double_real_4x",
+        "3x_vrr_cap_no_inverted_phase_loop"
     };
-    printf("=== NoExcuse v1.5.7.9 Cross-Engine Stress Suite (19 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (20 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

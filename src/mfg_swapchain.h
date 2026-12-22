@@ -450,6 +450,12 @@ struct EngineState {
     int               lastGenMult     = 0;
     int               phaseInvertStreak = 0;
     bool              phaseSkipNextGen  = false;
+    bool              phaseFixJustApplied = false;
+    bool              phaseFixEmptyFollowup = false;
+    int               phaseFixVerifyBursts = 0;
+    int               phaseInvertSuppressBursts = 0;
+    int               phaseHealthyStreak = 0;
+    std::atomic<float> atomicVrrWaitMs{0.0f};
     std::atomic<uint64_t> antiLag2TagCount{0};
     std::atomic<uint64_t> antiLag2FallbackTagCount{0};
     IDXGISwapChain*   al2NegCachedSc = nullptr;
@@ -5870,6 +5876,7 @@ static HRESULT handleProxyPresent(
         g_mfg.vrrNextProxyQpc = 0;
     }
     g_mfg.emaVrrWaitMs = g_mfg.emaVrrWaitMs * 0.80 + vrrWaitMs * 0.20;
+    g_mfg.atomicVrrWaitMs.store((float)std::max(g_mfg.emaVrrWaitMs, vrrWaitMs), std::memory_order_relaxed);
 
     // 3. Measure TRUE game base frame time on Game Thread (zero feedback loop from Present Thread sleeps!)
     LARGE_INTEGER now{};
@@ -7237,6 +7244,11 @@ static HRESULT handleRealPresent(
                 g_mfg.fifoEpoch++;
                 g_mfg.phaseSkipNextGen = false;
                 g_mfg.phaseInvertStreak = 0;
+                g_mfg.phaseFixJustApplied = false;
+                g_mfg.phaseFixEmptyFollowup = false;
+                g_mfg.phaseFixVerifyBursts = 0;
+                g_mfg.phaseInvertSuppressBursts = 0;
+                g_mfg.phaseHealthyStreak = 0;
             }
             g_mfg.directPendingGenBb.store(nullptr, std::memory_order_release);
             g_mfg.directHaveRealTarget = false;
@@ -7292,12 +7304,18 @@ static HRESULT handleRealPresent(
         fifoSyncMaybeResolve();
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         if (!g_mfg.presentQueueFifo.empty()) {
+            if (g_mfg.phaseFixJustApplied) {
+                g_mfg.phaseFixJustApplied = false;
+            }
             if (g_mfg.phaseSkipNextGen && g_mfg.presentQueueFifo.front().isGenerated) {
                 // Self-heal inverted G0/R FIFO phase in 1 frame WITHOUT shifting extraRing 1 base frame behind G0:
                 // Prev call was AMD's G0(k) (popped {false, k-1}); THIS call is AMD's R(k), while front() is {true, k}, {false, k}.
                 // On HUD-Fix deep-FIFO titles, discard ONLY the single inverted {true, k}/{false, k} pair so live
                 // buffered pairs are preserved; on non-HUD-Fix games, drain down to <= 2 as in v1.5.6.
                 g_mfg.phaseSkipNextGen = false;
+                g_mfg.phaseFixJustApplied = true;
+                g_mfg.phaseFixEmptyFollowup = false;
+                g_mfg.phaseFixVerifyBursts = 8;
                 g_mfg.presentQueueFifo.pop_front();
                 if (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated) {
                     g_mfg.presentQueueFifo.pop_front();
@@ -7316,6 +7334,11 @@ static HRESULT handleRealPresent(
                 ent = g_mfg.presentQueueFifo.front();
                 g_mfg.presentQueueFifo.pop_front();
             }
+        } else if (g_mfg.phaseFixJustApplied) {
+            // Immediate empty FIFO right after phaseSkipNextGen proves we discarded an in-phase G0(k) pair
+            // and the follow-up call is AMD's R(k) hitting an empty queue -> mark false positive!
+            g_mfg.phaseFixJustApplied = false;
+            g_mfg.phaseFixEmptyFollowup = true;
         }
         fifoLeft = g_mfg.presentQueueFifo.size();
     }
@@ -7666,6 +7689,8 @@ static HRESULT handleRealPresent(
             g_mfg.lastGenRemMs    = remMs;
             g_mfg.lastGenSubDtMs  = subDtMs;
             g_mfg.lastGenMult     = mult;
+            if (g_mfg.phaseFixVerifyBursts > 0)      --g_mfg.phaseFixVerifyBursts;
+            if (g_mfg.phaseInvertSuppressBursts > 0) --g_mfg.phaseInvertSuppressBursts;
 
             if (doDiag && g_mfg.log) {
                 g_mfg.log("[RDNA-MLFG] MFG-DIAG GEN %dx: fifo=%zu bb0=%u dtR2G0=%.2fms base=%.2fms rem=%.2fms subDt=%.2fms callMs=(%.2f,%.2f,%.2f)\n",
@@ -7827,23 +7852,50 @@ static HRESULT handleRealPresent(
         // Presenter-thread-local inverted-phase detector:
         // If G0/R ever invert (e.g. after a loading stall or reset frame), CASE 1 mistakenly runs on R after AMD's
         // full *outDelay1 sleep (dtR2G0 >= 0.72 * rem) and AMD's next G0 arrives immediately (< 0.90ms -> gapG2R < 0.90ms).
-        // Self-heal in 1 frame + reset pacerRing so baseT never spirals to 8 FPS!
+        // Under VRR / Target FPS cap in 3x (e.g. 180 FPS target or 144Hz manual cap), normal in-phase frames also sleep
+        // vrrWaitMs before G0, making raw dtR2G0 ~ rem and gapG2R < 0.90ms. Subtract active VRR wait and verify that any
+        // phaseSkipNextGen actually heals the phase (circuit-breaker prevents infinite 2-frame skip + pacerReset=2 loops!).
+        const float vrrWaitNow = g_mfg.atomicVrrWaitMs.load(std::memory_order_relaxed);
+        const double effDtR2G0Ms = (vrrWaitNow >= 0.5f)
+            ? std::max(0.0, g_mfg.lastGenDtR2G0Ms - (double)vrrWaitNow)
+            : g_mfg.lastGenDtR2G0Ms;
         const bool invertedSig = (g_mfg.lastGenMult >= 3) && (g_mfg.lastGenSubDtMs >= 2.0) &&
                                  (g_mfg.lastGenRemMs >= 8.0) &&
-                                 (g_mfg.lastGenDtR2G0Ms >= g_mfg.lastGenRemMs * 0.72) &&
+                                 (effDtR2G0Ms >= g_mfg.lastGenRemMs * 0.72) &&
                                  (gapLastToRealMs < 0.90);
         if (invertedSig) {
-            if (++g_mfg.phaseInvertStreak >= 2) {
-                g_mfg.phaseSkipNextGen = true;
+            g_mfg.phaseHealthyStreak = 0;
+            if (g_mfg.phaseInvertSuppressBursts > 0) {
                 g_mfg.phaseInvertStreak = 0;
-                g_mfg.requestPacerReset.store(2, std::memory_order_release);
-                if (g_mfg.log) {
-                    g_mfg.log("[RDNA-MLFG] MFG: Detected inverted G0/R phase (dtR2G0=%.1fms rem=%.1fms gapG2R=%.2fms) -> self-healing in 1 frame!\n",
-                        g_mfg.lastGenDtR2G0Ms, g_mfg.lastGenRemMs, gapLastToRealMs);
+            } else if (++g_mfg.phaseInvertStreak >= 2) {
+                if (g_mfg.phaseFixVerifyBursts > 0 || g_mfg.phaseFixEmptyFollowup) {
+                    g_mfg.phaseInvertSuppressBursts = 120;
+                    g_mfg.phaseFixVerifyBursts = 0;
+                    g_mfg.phaseFixEmptyFollowup = false;
+                    g_mfg.phaseInvertStreak = 0;
+                    if (g_mfg.log) {
+                        g_mfg.log("[RDNA-MLFG] MFG: Suppressed false-positive inverted-phase loop (dtR2G0=%.1fms vrrWait=%.1fms rem=%.1fms gapG2R=%.2fms)\n",
+                            g_mfg.lastGenDtR2G0Ms, (double)vrrWaitNow, g_mfg.lastGenRemMs, gapLastToRealMs);
+                    }
+                } else {
+                    g_mfg.phaseSkipNextGen = true;
+                    g_mfg.phaseInvertStreak = 0;
+                    g_mfg.requestPacerReset.store(2, std::memory_order_release);
+                    if (g_mfg.log) {
+                        g_mfg.log("[RDNA-MLFG] MFG: Detected inverted G0/R phase (dtR2G0=%.1fms rem=%.1fms gapG2R=%.2fms) -> self-healing in 1 frame!\n",
+                            g_mfg.lastGenDtR2G0Ms, g_mfg.lastGenRemMs, gapLastToRealMs);
+                    }
                 }
             }
         } else {
             g_mfg.phaseInvertStreak = 0;
+            g_mfg.phaseFixEmptyFollowup = false;
+            if (gapLastToRealMs >= 1.20) {
+                if (++g_mfg.phaseHealthyStreak >= 4) {
+                    g_mfg.phaseInvertSuppressBursts = 0;
+                    g_mfg.phaseFixVerifyBursts = 0;
+                }
+            }
         }
     }
     if (doDiag && g_mfg.log) {
