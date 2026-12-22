@@ -29,16 +29,16 @@
 ## Live In-Game Preview
 
 <p align="center">
-  <img src="docs/images/crimson_desert_mfg_preview.webp" alt="Crimson Desert live 2x to 6x Multi-Frame Generation preview on RX 7800 XT 1440p" width="800">
+  <img src="docs/images/cyberpunk_2x_4x_5x_6x_preview.gif" alt="Cyberpunk 2077 4-panel live 2x, 4x, 5x, and 6x Multi-Frame Generation preview on RX 7800 XT 1440p" width="820">
 </p>
 
-*Switching live from `2× → 4× → 5× → 6×` in **Crimson Desert** (`1440p`, RX 7800 XT) using the built-in `[Home]` overlay.*
+*4-panel live preview in **Cyberpunk 2077** (`1440p`, Ray Tracing ON, FSR4 Balanced, `Depth-Aware ON`, RX 7800 XT) with the unified `[Home]` Compact Pro overlay (**NoExcuse-FG v1.5.9.2** + **NoExcuse-SR v2.2.2**).*
 
 <p align="center">
-  <img src="docs/images/crimson_desert_2x_4x_5x_6x_grid.jpg" alt="Crimson Desert 2x, 4x, 5x, and 6x live HUD comparison grid on RX 7800 XT 1440p" width="880">
+  <img src="docs/images/cyberpunk_2x_4x_5x_6x_grid.jpg" alt="Cyberpunk 2077 2x, 4x, 5x, and 6x live HUD comparison grid on RX 7800 XT 1440p" width="880">
 </p>
 
-*Side-by-side live captures on RX 7800 XT (`1440p`, FSR Quality, Anti-Lag 2 ON): **`2×` (`133.2 FPS`)** · **`4×` (`223.5 FPS`)** · **`5×` (`281.5 FPS`)** · **`6×` (`287.4 FPS`)**. Recorded via AMD Radeon ReLive (real gameplay FPS without recording overhead is higher).*
+*Side-by-side live captures on RX 7800 XT (`1440p`, RT ON, FSR4+ Balanced, Anti-Lag 2 ON): **`2×` (`50 → 100 FPS`, `0.21 ms` jit)** · **`4×` (`48 → 190 FPS`, `0.14 ms` jit)** · **`5×` (`43 → 217 FPS`, `0.24 ms` jit)** · **`6×` (`43 → 259 FPS`, `0.11 ms` jit)**. Recorded via AMD Radeon ReLive (1440p @ 120 FPS AV1).*
 
 ---
 
@@ -92,6 +92,18 @@ On RDNA 2, press `Home` → `↑` to switch between 4 profiles **live in-game wi
 ## Verified Real-Game & Latency Benchmarks (Applies to v1.5.7.1 – v1.5.9.2)
 
 All figures below come from verified real-game `F7` benchmark sessions and interleaved synthetic GPU timestamp runs at 2560×1440 @ 240 Hz (`v1.5.7.2–v1.5.9.2` preserve standalone MLFG GPU timings with 0.00 ms delta; full historical & PSNR tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+
+### Combined NoExcuse-FG v1.5.9.2 (`4×`, `Depth=ON`) + NoExcuse-SR v2.2.2 — *Cyberpunk 2077* Built-In Benchmark
+
+*RX 7800 XT + 7800X3D · `2560×1440 @ 240 Hz` · FSR4 Balanced (`1506×847 / 59%`) · Ray Tracing ON (Reflections + Shadows + Lighting 3, VolFog Ultra) · `Async=ON`, `Anti-Lag 2=ON`, `VRR=OFF` · 68.3 s `F7` runs:*
+
+| NoExcuse-SR Mode | Base Avg / 1% Low | Out Avg / 1% Low / 0.1% | Out P99 | Jitter | MLFG GPU | GPU% (Est ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`FSR4+`** *(Exact Hybrid)* | `49.7` / `39.6` | **`198.8`** / `157.8` / `86.2` | `6.34 ms` | `0.25 ms` | `2.77 ms` | `92%` (`18.5 ms`) |
+| **`FSR4-`** *(Half-Width 12P)* | `50.8` / `39.9` | **`203.2`** / `158.5` / `85.6` | `6.31 ms` | **`0.24 ms`** | `2.72 ms` | `91%` (`18.0 ms`) |
+| **`FSR4- Lite`** *(Quarter 12P)* | `51.5` / `39.8` | **`206.0`** / **`161.5`** / **`89.1`** | **`6.19 ms`** | **`0.24 ms`** | **`2.70 ms`** | `91%` (`17.7 ms`) |
+
+*Every run achieved exact `4.00×` scaling (`0` missed bursts) with `0.24–0.25 ms` jitter. `FSR4-` saves `−0.50 ms` and `FSR4- Lite` saves `−0.80 ms` total GPU frame time even in a heavy ~18 ms RT-bound scene.*
 
 ### Combined NoExcuse-SR v2.1.0 + NoExcuse-FG v1.5.7.2 (RX 7800 XT, 2× MLFG 100%, `HUDLess=YES`)
 
