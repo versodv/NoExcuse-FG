@@ -1,18 +1,18 @@
-# NoExcuse-FG __TAG__ — 1080p Live `Fast 50%` Hot-Swap Fix & Safe Exact-Directory Installer
+# NoExcuse-FG __TAG__ — `dev` Preview Build (3x VRR/Target Cap Inverted-Phase Fix)
 
 > [!NOTE]
-> **Hotfix Release (__TAG__ vs v1.5.9.3):** Fixes live overlay switching to **`Fast 50%`** on **1920×1080** displays (RDNA 2 & RDNA 3) and hardens `install_game.ps1` so automated/Launcher installs can never spill into `_disabled*`, backup, or sibling library folders. Fully reuses existing `v1.5.6–v1.5.9.3` local shader packs with zero recompilation wait.
+> **Pre-Release Preview (__TAG__ from `dev` vs stable `v1.5.9.4`):** Fixes the false-positive `Detected inverted G0/R phase` self-heal loop affecting **`3x` / `Auto -> 3x`** under VRR or Target FPS caps (Issue #3, confirmed on RDNA 4 RX 9060 XT in *Pragmata*). Fully reuses existing `v1.5.6–v1.5.9.4` local shader packs with zero recompilation wait. Stable users remain on `v1.5.9.4` (`Latest`) until preview testing completes.
 
-## What's New in __TAG__ (vs v1.5.9.3)
+## What's New in __TAG__ (vs v1.5.9.4)
 
-### 1. 1080p Live `Fast 50%` Overlay Hot-Swap Fix (`src/mfg_swapchain.h`)
-- **Root Cause Fixed:** At `1920×1080`, `50%` neural height (`1080 / 2 = 540`) rounds down to an 8-aligned **`536`** (`540 & ~7u`), which previously tripped the `neuralH < 540u` guard and left `slot50.valid = false` — causing overlay switches to `Fast 50%` to save to INI while silently staying on `Fast 75%`.
-- Lowered the minimum neural height guard to `536u` so **`Fast 50%` (`960×536`)** works live at `1920×1080` on both **RDNA 2** (e.g. RX 6700 XT) and **RDNA 3** with instant `0.0 ms` hot-swap.
+### 1. Fix False-Positive `3x` Inverted-Phase Loop Under VRR / Target FPS Cap (`src/mfg_swapchain.h`, #3)
+- **Root Cause Fixed:** Under `3x` with a VRR or Target FPS cap (e.g., `Auto Target = 180 FPS` or `VRR Manual = 144 Hz`), normal in-phase frames sleep `vrrWaitMs` in the VRR limiter before `G0`, making raw `dtR2G0 ≈ rem` and `gapG2R < 0.90 ms`. The inverted-phase detector misclassified this as inverted `G0/R` phase and triggered `phaseSkipNextGen` + hard `pacerReset=2` every 2 base frames, causing severe temporal judder/strobing in motion.
+- **VRR-Aware Phase Detection:** Subtracts active VRR wait (`max(emaVrrWaitMs, vrrWaitMs)`) from `dtR2G0` when `vrrWait >= 0.5 ms` before evaluating `invertedSig`.
+- **Self-Verifying Circuit Breaker:** Detects empty-FIFO follow-ups or unhealed retries within 8 bursts after `phaseSkipNextGen` and automatically suppresses false-positive loops (resetting after 4 healthy bursts) while preserving real 1-frame self-healing on genuine loading/stall phase inversions.
+- **Zero Impact Elsewhere:** `0.00 ms` GPU delta, `0 B` VRAM delta; `2x`, `Direct-SwapChain`, `OptiScaler DLSSG`, and uncapped `VRR=OFF` paths remain untouched.
 
-### 2. Safe `Find-TargetDir` & `-ExactDir` Installer Guard (`scripts/install_game.ps1`)
-- Added `-ExactDir` switch (passed automatically by NoExcuse Launcher v1.2.4+) to lock installs strictly to the selected DLL directory.
-- Added `$script:LibStopPattern` boundary check (`common`, `steamapps`, `Games`, `Epic Games`, etc.) so parent-directory probing never crosses into a shared library root or sibling folders.
-- Added `_disabled*`, `disabled_*`, and `*_disabled_*` to excluded/pruned scan paths, and prevented jumping out of a directory that already contains `amd_fidelityfx_upscaler_dx12.dll`.
+### 2. New Isolated DX12 Regression Test (`tests/test_cross_engine_stress.cpp`)
+- Added **`CASE 20` (`3x_vrr_cap_no_inverted_phase_loop`)**: FFX-SwapChain `3X` + `ManualVrrHz=144` + `AntiGhost=1` + `HUDLess=YES` + `Async=OFF` verifying `MFG LIVE 3x`, `invCount <= 1`, and `devRem=0x00000000`.
 
 ---
 
@@ -20,8 +20,8 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.4` | **AUDIT PASS** |
-| Installer Script Check | PowerShell AST parser syntax check (`scripts/install_game.ps1`) | **SYNTAX OK** |
+| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.5-preview.1` | **AUDIT PASS** |
+| Synthetic DX12 GPU Suites | RDNA 3 `6x`, RDNA 2 `FAST`, Cross-Engine Stress (`20/20`), OptiScaler DLSSG (`36/36`) | **4/4 PASS** |
 
 ---
 
