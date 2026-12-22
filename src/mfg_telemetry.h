@@ -971,11 +971,43 @@ public:
         }
     }
 
+    struct CollectDiagSnapshot {
+        bool     isDirectSc = false;
+        bool     optiPluginHosted = false;
+        bool     tearFreeMailbox = false;
+        uint32_t swapBufCount = 0;
+        bool     hudFixActive = false;
+        bool     depthAwareLive = false;
+        bool     haloGuardLive = false;
+        bool     antiGhostLive = false;
+        int      hudlessGuardStatus = 0; // 0=OFF, 1=OK, 2=FALLBACK, 3=CHECK, 4=FIX
+        int      hudlessGuardTrips = 0;
+        int      rdna2Int8Live = 0;
+        int      neuralScalePct = 0;
+        uint64_t totalPresents = 0;
+        uint64_t totalFgDispatches = 0;
+        int      pass190Cloned4k = 0;
+        int      pass190Cloned8k = 0;
+        uint64_t pass190FailedMask4k = 0;
+        uint64_t pass190FailedMask8k = 0;
+        HRESULT  deviceRemovedHr = S_OK;
+    };
+
     // Snapshot last 10-30s of telemetry under mtx and write single .txt asynchronously on a background thread.
     // Ignores rapid duplicate requests while a write is already in flight.
     bool triggerCollectLogSnapshot(
         int selectedMode, int activeMult, bool fgActive,
         int vrrMode, int effHz, int manualHz, bool dfgAuto, int dfgTargetFps)
+    {
+        CollectDiagSnapshot emptyDiag{};
+        return triggerCollectLogSnapshot(selectedMode, activeMult, fgActive,
+            vrrMode, effHz, manualHz, dfgAuto, dfgTargetFps, emptyDiag);
+    }
+
+    bool triggerCollectLogSnapshot(
+        int selectedMode, int activeMult, bool fgActive,
+        int vrrMode, int effHz, int manualHz, bool dfgAuto, int dfgTargetFps,
+        const CollectDiagSnapshot& diag)
     {
         if (!telemetryEnabled.load(std::memory_order_relaxed)) return false;
         bool expected = false;
@@ -986,25 +1018,27 @@ public:
         drainOutRing();
 
         struct CollectPayload {
-            TelemetryEngine* engine = nullptr;
-            GraphicsProfile  prof{};
-            std::string      outDir;
-            std::string      iniFilePath;
-            int              selectedMode = 2;
-            int              activeMult = 2;
-            bool             fgActive = false;
-            int              vrrMode = 1;
-            int              effHz = 144;
-            int              manualHz = 144;
-            bool             dfgAuto = true;
-            int              dfgTargetFps = 180;
-            uint64_t         snapTick = 0;
+            TelemetryEngine*    engine = nullptr;
+            GraphicsProfile     prof{};
+            CollectDiagSnapshot diag{};
+            std::string         outDir;
+            std::string         iniFilePath;
+            int                 selectedMode = 2;
+            int                 activeMult = 2;
+            bool                fgActive = false;
+            int                 vrrMode = 1;
+            int                 effHz = 144;
+            int                 manualHz = 144;
+            bool                dfgAuto = true;
+            int                 dfgTargetFps = 180;
+            uint64_t            snapTick = 0;
             std::vector<RecentBaseSample> baseSamples;
             std::vector<RecentOutSample>  outSamples;
         };
 
         CollectPayload* pl = new CollectPayload();
         pl->engine       = this;
+        pl->diag         = diag;
         pl->selectedMode = selectedMode;
         pl->activeMult   = activeMult;
         pl->fgActive     = fgActive;
@@ -1198,9 +1232,98 @@ public:
             snprintf(buf, sizeof(buf), "  Resolution      : Render=%ux%u -> Display=%ux%u @ %dHz (%s, %s)\n",
                 p->prof.renderW, p->prof.renderH, p->prof.displayW, p->prof.displayH, p->prof.monitorHz,
                 formatName(p->prof.backBufferFmt, p->prof.transferFunc), hdrStr); doc += buf;
+            // Background-only module & driver DLL version probe (0.00 ms impact on Present/render)
+            auto queryAmdxcFileVersion = []() -> std::string {
+                HMODULE hAmd = GetModuleHandleA("amdxc64.dll");
+                if (!hAmd) return "not loaded";
+                char path[MAX_PATH] = {};
+                if (!GetModuleFileNameA(hAmd, path, MAX_PATH)) return "unknown";
+                HMODULE hVer = LoadLibraryA("version.dll");
+                if (!hVer) return "unknown";
+                typedef DWORD (WINAPI *PFN_GetSizeA)(LPCSTR, LPDWORD);
+                typedef BOOL  (WINAPI *PFN_GetInfoA)(LPCSTR, DWORD, DWORD, LPVOID);
+                typedef BOOL  (WINAPI *PFN_VerQueryA)(LPCVOID, LPCSTR, LPVOID*, PUINT);
+                auto pSize  = (PFN_GetSizeA)GetProcAddress(hVer, "GetFileVersionInfoSizeA");
+                auto pInfo  = (PFN_GetInfoA)GetProcAddress(hVer, "GetFileVersionInfoA");
+                auto pQuery = (PFN_VerQueryA)GetProcAddress(hVer, "VerQueryValueA");
+                std::string res = "unknown";
+                if (pSize && pInfo && pQuery) {
+                    DWORD dummy = 0;
+                    DWORD sz = pSize(path, &dummy);
+                    if (sz > 0 && sz <= 262144u) {
+                        std::vector<uint8_t> verBuf(sz);
+                        if (pInfo(path, 0, sz, verBuf.data())) {
+                            VS_FIXEDFILEINFO* ffi = nullptr;
+                            UINT ffiLen = 0;
+                            if (pQuery(verBuf.data(), "\\", (LPVOID*)&ffi, &ffiLen) && ffi && ffiLen >= sizeof(VS_FIXEDFILEINFO)) {
+                                char vbuf[64];
+                                snprintf(vbuf, sizeof(vbuf), "%u.%u.%u.%u",
+                                    (unsigned)HIWORD(ffi->dwFileVersionMS), (unsigned)LOWORD(ffi->dwFileVersionMS),
+                                    (unsigned)HIWORD(ffi->dwFileVersionLS), (unsigned)LOWORD(ffi->dwFileVersionLS));
+                                res = vbuf;
+                            }
+                        }
+                    }
+                }
+                FreeLibrary(hVer);
+                return res;
+            };
+            auto detectLoadedModules = []() -> std::string {
+                std::string mods;
+                auto addMod = [&](const char* label) {
+                    if (!mods.empty()) mods += ", ";
+                    mods += label;
+                };
+                if (GetModuleHandleA("OptiScaler.dll"))             addMod("OptiScaler");
+                if (GetModuleHandleA("nvngx_dlssg.dll"))            addMod("NVNGX-DLSSG");
+                if (GetModuleHandleA("amd_fidelityfx_dx12.dll"))    addMod("FFX-Monolithic");
+                if (HMODULE hSr = GetModuleHandleA("amd_fidelityfx_upscaler_dx12.dll")) {
+                    if (GetProcAddress(hSr, "NoExcuseSR_GetMode") || GetProcAddress(hSr, "NoExcuseSR_MenuGetState")) {
+                        addMod("NoExcuse-SR");
+                    } else {
+                        addMod("FFX-Upscaler");
+                    }
+                }
+                if (GetModuleHandleA("ReShade64.dll"))              addMod("ReShade");
+                if (GetModuleHandleA("RTSSHooks64.dll"))            addMod("RTSS");
+                if (GetModuleHandleA("SpecialK64.dll"))             addMod("SpecialK");
+                if (HMODULE hNt = GetModuleHandleA("ntdll.dll")) {
+                    if (GetProcAddress(hNt, "wine_get_version"))    addMod("Wine/Proton");
+                }
+                return mods.empty() ? "none" : mods;
+            };
+            const std::string amdxcVer  = queryAmdxcFileVersion();
+            const std::string loadedMod = detectLoadedModules();
+            const char* hudGuardStr = (p->diag.hudlessGuardStatus == 1) ? "OK"
+                : (p->diag.hudlessGuardStatus == 2 ? "FALLBACK(presentColor)"
+                : (p->diag.hudlessGuardStatus == 3 ? "CHECKING"
+                : (p->diag.hudlessGuardStatus == 4 ? "HUD-FIX" : "OFF")));
+
             snprintf(buf, sizeof(buf), "  Pipeline Flags  : Async=%s | HUDLess=%s | Anti-Lag 2=%s\n",
                 p->prof.allowAsync ? "ON" : "OFF", p->prof.hudlessAttached ? "YES" : "NO",
                 p->prof.antiLag2Active ? "ACTIVE(0x0C)" : (p->prof.antiLag2DirectFallback ? "DIRECT/FALLBACK" : "OFF")); doc += buf;
+            snprintf(buf, sizeof(buf), "  amdxc64.dll Ver : %s\n", amdxcVer.c_str()); doc += buf;
+            snprintf(buf, sizeof(buf), "  SwapChain Path  : %s | Buffers=%u | TearFree=%s | Host=%s\n",
+                p->diag.isDirectSc ? "DirectProxySC" : "FFX-SC",
+                p->diag.swapBufCount,
+                p->diag.tearFreeMailbox ? "ON(Mailbox)" : "OFF",
+                p->diag.optiPluginHosted ? "OptiScaler-Plugin" : "Standalone"); doc += buf;
+            snprintf(buf, sizeof(buf), "  Features Live   : HUD-FIX=%s | Depth=%s | HaloGuard=%s | AntiGhost=%s | HUDLessGuard=%s(trips=%d)\n",
+                p->diag.hudFixActive ? "ON" : "OFF",
+                p->diag.depthAwareLive ? "ON" : "OFF",
+                p->diag.haloGuardLive ? "ON" : "OFF",
+                p->diag.antiGhostLive ? "ON" : "OFF",
+                hudGuardStr, p->diag.hudlessGuardTrips); doc += buf;
+            snprintf(buf, sizeof(buf), "  Neural / Pass190: Scale=%d%% | RDNA2Int8=%d | pass190(4K=%d fail=0x%llX, 8K=%d fail=0x%llX)\n",
+                p->diag.neuralScalePct > 0 ? p->diag.neuralScalePct : 100,
+                p->diag.rdna2Int8Live,
+                p->diag.pass190Cloned4k, (unsigned long long)p->diag.pass190FailedMask4k,
+                p->diag.pass190Cloned8k, (unsigned long long)p->diag.pass190FailedMask8k); doc += buf;
+            snprintf(buf, sizeof(buf), "  Session Health  : Presents=%llu | FgDispatches=%llu | DeviceRemoved=0x%08lX\n",
+                (unsigned long long)p->diag.totalPresents,
+                (unsigned long long)p->diag.totalFgDispatches,
+                (unsigned long)p->diag.deviceRemovedHr); doc += buf;
+            snprintf(buf, sizeof(buf), "  Loaded Modules  : %s\n", loadedMod.c_str()); doc += buf;
             if (!p->prof.gameConfigSummary.empty()) {
                 snprintf(buf, sizeof(buf), "  Game Settings   : [%s] %s\n",
                     p->prof.gameConfigSource.c_str(), p->prof.gameConfigSummary.c_str()); doc += buf;

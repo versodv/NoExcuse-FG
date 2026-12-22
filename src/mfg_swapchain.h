@@ -5618,9 +5618,37 @@ static HRESULT handleProxyPresent(
     // 3. Compute effective VRR ceiling & target output FPS (0.0 = UNCAPPED when VRR_OFF!)
     const int effHz = (cfg.vrrMode == VRR_AUTO) ? (monHz >= 30 ? monHz : 144) : cfg.vrrManualHz;
     if (collectLog) {
+        TelemetryEngine::CollectDiagSnapshot diag{};
+        diag.isDirectSc         = false;
+        diag.optiPluginHosted   = g_mfg.optiPluginHosted.load(std::memory_order_relaxed);
+        diag.tearFreeMailbox    = g_mfg.tearFreeMailbox.load(std::memory_order_relaxed);
+        diag.swapBufCount       = g_mfg.actualRealBufCount.load(std::memory_order_relaxed);
+        diag.hudFixActive       = (g_mfg.hudFixEnabled && !g_mfg.hudFixFailed);
+        diag.depthAwareLive     = g_mfg.depthAwareLive.load(std::memory_order_relaxed);
+        diag.haloGuardLive      = g_mfg.fgGuardLive.load(std::memory_order_relaxed);
+        diag.antiGhostLive      = g_mfg.antiGhostLive.load(std::memory_order_relaxed);
+        diag.hudlessGuardStatus = g_mfg.hudlessGuardStatus.load(std::memory_order_relaxed);
+        diag.hudlessGuardTrips  = g_mfg.hudlessGuardTrips;
+        diag.rdna2Int8Live      = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);
+        diag.neuralScalePct     = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
+        diag.totalPresents      = g_mfg.totalRealPresents.load(std::memory_order_relaxed);
+        diag.totalFgDispatches  = g_mfg.dispatchedFrameSeq.load(std::memory_order_relaxed);
+        diag.deviceRemovedHr    = g_mfg.presentDev ? g_mfg.presentDev->GetDeviceRemovedReason() : S_OK;
+        {
+            std::lock_guard<std::mutex> lk(g_mfg.mtx);
+            for (const auto& kv : g_mfg.ctxPsos) {
+                if (!kv.second) continue;
+                for (uint32_t pi = 0; pi < EngineState::PSO_COUNT; ++pi) {
+                    if (kv.second->set4k.psos[pi].load(std::memory_order_relaxed)) diag.pass190Cloned4k++;
+                    if (kv.second->set8k.psos[pi].load(std::memory_order_relaxed)) diag.pass190Cloned8k++;
+                }
+                diag.pass190FailedMask4k |= kv.second->set4k.failedMask.load(std::memory_order_relaxed);
+                diag.pass190FailedMask8k |= kv.second->set8k.failedMask.load(std::memory_order_relaxed);
+            }
+        }
         g_mfg.tele.triggerCollectLogSnapshot(
             cfg.selectedMode, curMult, fgOn,
-            cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps);
+            cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps, diag);
     }
     const double vrrMaxOutFps = (cfg.vrrMode == VRR_OFF)
         ? ((syncInterval > 0 || g_mfg.gameRequestedVsync.load(std::memory_order_acquire)) && monHz >= 30 ? ((double)monHz * 0.990) : 0.0)
@@ -6983,9 +7011,37 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
     // 3. Compute VRR ceiling & target output FPS (consumed by game-thread VRR limiter in dispatchFrameGenMfg)
     const int effHz = (cfg.vrrMode == VRR_AUTO) ? (monHz >= 30 ? monHz : 144) : cfg.vrrManualHz;
     if (collectLog) {
+        TelemetryEngine::CollectDiagSnapshot diag{};
+        diag.isDirectSc         = true;
+        diag.optiPluginHosted   = g_mfg.optiPluginHosted.load(std::memory_order_relaxed);
+        diag.tearFreeMailbox    = g_mfg.tearFreeMailbox.load(std::memory_order_relaxed);
+        diag.swapBufCount       = g_mfg.directProxyBufCount.load(std::memory_order_relaxed);
+        diag.hudFixActive       = (g_mfg.hudFixEnabled && !g_mfg.hudFixFailed);
+        diag.depthAwareLive     = g_mfg.depthAwareLive.load(std::memory_order_relaxed);
+        diag.haloGuardLive      = g_mfg.fgGuardLive.load(std::memory_order_relaxed);
+        diag.antiGhostLive      = g_mfg.antiGhostLive.load(std::memory_order_relaxed);
+        diag.hudlessGuardStatus = g_mfg.hudlessGuardStatus.load(std::memory_order_relaxed);
+        diag.hudlessGuardTrips  = g_mfg.hudlessGuardTrips;
+        diag.rdna2Int8Live      = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);
+        diag.neuralScalePct     = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
+        diag.totalPresents      = g_mfg.totalRealPresents.load(std::memory_order_relaxed);
+        diag.totalFgDispatches  = g_mfg.dispatchedFrameSeq.load(std::memory_order_relaxed);
+        diag.deviceRemovedHr    = g_mfg.presentDev ? g_mfg.presentDev->GetDeviceRemovedReason() : S_OK;
+        {
+            std::lock_guard<std::mutex> lk(g_mfg.mtx);
+            for (const auto& kv : g_mfg.ctxPsos) {
+                if (!kv.second) continue;
+                for (uint32_t pi = 0; pi < EngineState::PSO_COUNT; ++pi) {
+                    if (kv.second->set4k.psos[pi].load(std::memory_order_relaxed)) diag.pass190Cloned4k++;
+                    if (kv.second->set8k.psos[pi].load(std::memory_order_relaxed)) diag.pass190Cloned8k++;
+                }
+                diag.pass190FailedMask4k |= kv.second->set4k.failedMask.load(std::memory_order_relaxed);
+                diag.pass190FailedMask8k |= kv.second->set8k.failedMask.load(std::memory_order_relaxed);
+            }
+        }
         g_mfg.tele.triggerCollectLogSnapshot(
             cfg.selectedMode, curMult, fgOn,
-            cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps);
+            cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps, diag);
     }
     const double vrrMaxOutFps = (cfg.vrrMode == VRR_OFF)
         ? ((syncInterval > 0) && monHz >= 30 ? ((double)monHz * 0.990) : 0.0)
