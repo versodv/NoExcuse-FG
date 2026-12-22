@@ -1,8 +1,14 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
+  - name: Troubleshooting & FAQ (Read First!)
+    url: https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md
+    about: Solutions for [Home] menu not opening, DX12/FSR 3.1+ requirements, DLSS-only games, RDNA 4, Linux/Proton, and antivirus alerts.
   - name: Installation Guide (English)
-    url: https://github.com/versodv/noexcuse-fg/blob/main/README.md#quick-installation-no-compiler-required
+    url: https://github.com/versodv/noexcuse-fg/blob/main/README.md#quick-install-3-steps--no-technical-setup
     about: Step-by-step setup for RDNA 4, RDNA 3/3.5, and RDNA 2.
   - name: Kurulum Rehberi (Türkçe)
     url: https://github.com/versodv/noexcuse-fg/blob/main/docs/INSTALL_TR.md
     about: Türkçe kurulum, RDNA2/RDNA3/RDNA4 kullanım ve sorun giderme rehberi.
+  - name: NoExcuse-SR Issues (Super Resolution / RCAS)
+    url: https://github.com/versodv/noexcuse-sr/issues
+    about: Report FSR4+/FSR4-/Lite upscaler or RCAS issues on the NoExcuse-SR repository.

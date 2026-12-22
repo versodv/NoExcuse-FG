@@ -1,5 +1,7 @@
 # NoExcuse-FG
 
+> **NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · **NoExcuse-FG (2×–6× Frame Gen)** · [NoExcuse-SR (FSR4+ / FSR4-)](https://github.com/versodv/noexcuse-sr) · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
+
 **FSR 4 ML Frame Generation (`Auto` & `2×–6×`) for AMD RDNA 4, RDNA 3, and RDNA 2 — No OptiScaler Required**
 
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-fg?label=Release&color=c266fa)](https://github.com/versodv/noexcuse-fg/releases/latest)
