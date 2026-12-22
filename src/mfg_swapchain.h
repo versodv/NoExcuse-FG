@@ -1660,7 +1660,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.9.5-preview.1", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.9.5-preview.2", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -8756,7 +8756,9 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
                     }
                 } else {
                     asyncBusy.store(false, std::memory_order_release);
-                    if (asyncIdleEvt && asyncQueue.empty()) SetEvent(asyncIdleEvt);
+                    if (asyncIdleEvt && (asyncQueue.empty() || asyncPaused.load(std::memory_order_acquire))) {
+                        SetEvent(asyncIdleEvt);
+                    }
                 }
             }
             if (!haveJob) {
@@ -8893,14 +8895,31 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
                 asyncLastSubTicks = subTicks;
                 const double subDtMs = (qpcMs > 0.0) ? ((double)subTicks / qpcMs) : 0.0;
 
-                // 3. Flip G0 IMMEDIATELY at t0 on EMPTY HIGH-priority dedicatedPresentQ (gpuLag ~0.2ms!)
+                // 3. Enforce minimum R_n -> G0_{N+1} spacing when zero completed GPU backlog exists
+                // (prevents 0.3-2.3 ms double-flip stutter during base frametime speedups, zero latency under backlog),
+                // then flip G0 on EMPTY HIGH-priority dedicatedPresentQ!
+                if (readyGenInQ == 0 && asyncLastPresentQpc > 0 && asyncLastSubTicks > 0 && qpcMs > 0.0) {
+                    const int64_t minGapTicks = (std::min<int64_t>(subTicks, asyncLastSubTicks) * 850LL) / 1000LL;
+                    const int64_t g0FloorQpc = asyncLastPresentQpc + minGapTicks;
+                    if (t0.QuadPart < g0FloorQpc) {
+                        hybridWaitUntil(g0FloorQpc, std::clamp((double)minGapTicks / qpcMs, 0.5, 12.0));
+                        if (asyncStop.load(std::memory_order_acquire) ||
+                            asyncPaused.load(std::memory_order_acquire) ||
+                            g_mfg.scShuttingDown.load(std::memory_order_acquire) ||
+                            g_mfg.scResizing.load(std::memory_order_acquire)) {
+                            continue;
+                        }
+                    }
+                }
                 UINT64 g0PresentFv = 0;
                 presentStagedFrame(job.stageTex, 1, effMult, job.syncInterval, job.flags, p1, true, &g0PresentFv);
                 if (g0PresentFv > lastStagePresentFv) lastStagePresentFv = g0PresentFv;
+                int64_t g0AnchorQpc = t0.QuadPart;
                 {
                     LARGE_INTEGER pq{};
                     QueryPerformanceCounter(&pq);
                     asyncLastPresentQpc = pq.QuadPart;
+                    g0AnchorQpc = pq.QuadPart;
                 }
 
                 // 3b. Run 1-dispatch HUD-FIX (0.18ms) on dedicated Async Compute (ACE) queue so dedicatedPresentQ
@@ -8938,7 +8957,7 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
                             break;
                         }
                         if (job.ringSlot < 0 || job.ringSlot >= RING_SLOTS || !g_mfg.extraRing[job.ringSlot][e]) break;
-                        hybridWaitUntil(t0.QuadPart + (int64_t)(e + 1) * subTicks, std::clamp(subDtMs * 1.15, 0.5, 40.0));
+                        hybridWaitUntil(g0AnchorQpc + (int64_t)(e + 1) * subTicks, std::clamp(subDtMs * 1.15, 0.5, 40.0));
                         if (asyncStop.load(std::memory_order_acquire) ||
                             asyncPaused.load(std::memory_order_acquire) ||
                             g_mfg.scResizing.load(std::memory_order_acquire)) {
@@ -8969,7 +8988,7 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
                             g_mfg.scResizing.load(std::memory_order_acquire)) {
                             break;
                         }
-                        hybridWaitUntil(t0.QuadPart + (int64_t)(e + 1) * subTicks, std::clamp(subDtMs * 1.15, 0.5, 40.0));
+                        hybridWaitUntil(g0AnchorQpc + (int64_t)(e + 1) * subTicks, std::clamp(subDtMs * 1.15, 0.5, 40.0));
                         if (asyncStop.load(std::memory_order_acquire) ||
                             asyncPaused.load(std::memory_order_acquire) ||
                             g_mfg.scShuttingDown.load(std::memory_order_acquire) ||
@@ -8988,9 +9007,9 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
                     }
                 }
 
-                // 5. Schedule R_n at t0 + (N-1)/N * T_gpu (works identically for 2x, 3x, 4x, 5x, 6x!)
+                // 5. Schedule R_n at g0AnchorQpc + (N-1)/N * T_gpu (works identically for 2x, 3x, 4x, 5x, 6x!)
                 const int realStep = resetHoldExpand ? (heldCount + 1) : (effMult - 1);
-                asyncNextRealTargetQpc = t0.QuadPart + (int64_t)realStep * subTicks;
+                asyncNextRealTargetQpc = g0AnchorQpc + (int64_t)realStep * subTicks;
                 asyncNextRealMaxWaitMs = std::clamp(subDtMs * 1.15, 0.5, 45.0);
                 asyncHaveRealTarget = true;
 
@@ -9095,9 +9114,9 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
         LARGE_INTEGER enterQpc{};
         QueryPerformanceCounter(&enterQpc);
 
-        // FG=OFF (menus / loading): zero async delay, present directly on dedicatedPresentQ!
+        // FG=OFF (menus / loading): zero async delay, drop stale FG=ON jobs and present directly on dedicatedPresentQ!
         if (!fgActive) {
-            pauseAndDrainAsyncPacer(false);
+            pauseAndDrainAsyncPacer(true);
             {
                 std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
                 g_mfg.presentQueueFifo.clear();

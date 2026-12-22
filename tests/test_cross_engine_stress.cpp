@@ -1906,6 +1906,207 @@ static int case_3x_vrr_cap_no_inverted_phase_loop() {
     return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasLive3x || invCount > 1) ? 28 : 0;
 }
 
+// =========================================================================
+// CASE 21: Direct-SC FG=ON -> FG=OFF (menu pause) -> FG=ON Resume (Vodka 0.9.0 repro)
+//   - DirectProxySwapChain with 3 back buffers, 3X MFG active
+//   - Transition to FG=OFF while asyncQueue has pending jobs (>500ms no dispatch)
+//   - Verifies ZERO 500ms pauseAndDrainAsyncPacer livelock on FG=OFF presents and clean FG=ON resume!
+// =========================================================================
+static int case_direct_sc_fgoff_pause_no_500ms_stall() {
+    writeIni("[Settings]\nFrameGenMode=3\nAutoVrrCap=2\nDirectSwapChainBuffers=1\nHudFix=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    struct FfxQueryGetVersionsLocal {
+        ffxQueryDescHeader header;
+        uint64_t createDescType;
+        void* device;
+        uint64_t* outputCount;
+        uint64_t* versionIds;
+        const char** versionNames;
+    };
+    uint64_t verCnt = 0;
+    FfxQueryGetVersionsLocal qv = {};
+    qv.header.type = 0x00000004ULL;
+    qv.createDescType = 0x00020001ULL;
+    qv.device = env.dev;
+    qv.outputCount = &verCnt;
+    g_api.query(nullptr, &qv.header);
+
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = W; sd.Height = H; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 3; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    IDXGISwapChain1* sc1 = nullptr;
+    if (FAILED(env.fac->CreateSwapChainForHwnd(env.cq, env.hwnd, &sd, nullptr, nullptr, &sc1)) || !sc1) {
+        env.cleanup(); return 29;
+    }
+    IDXGISwapChain4* sc4 = nullptr;
+    sc1->QueryInterface(IID_PPV_ARGS(&sc4));
+    sc1->Release();
+    if (!sc4) { env.cleanup(); return 29; }
+
+    ffxCreateBackendDX12Desc be = {};
+    be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL;
+    fgD.header.pNext = &be.header;
+    fgD.flags = (1u << 3);
+    fgD.displaySize = {W, H};
+    fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        sc4->Release(); env.cleanup(); return 29;
+    }
+
+    ID3D12Resource* d       = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv      = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* realTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* genTex  = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+    ID3D12CommandAllocator* presCa = nullptr;
+    ID3D12GraphicsCommandList* presCl = nullptr;
+    env.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&presCa));
+    env.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, presCa, nullptr, IID_PPV_ARGS(&presCl));
+    presCl->Close();
+
+    std::vector<uint8_t> realImg(W * H * 4, 140);
+    env.uploadRgba8(realTex, W, H, D3D12_RESOURCE_STATE_COMMON, realImg);
+
+    LARGE_INTEGER qf{}; QueryPerformanceFrequency(&qf);
+    auto copyAndPresentTimed = [&](ID3D12Resource* srcTex, double& outPresMs) -> HRESULT {
+        UINT idx = sc4->GetCurrentBackBufferIndex();
+        ID3D12Resource* bb = nullptr;
+        HRESULT hrB = sc4->GetBuffer(idx, IID_PPV_ARGS(&bb));
+        if (FAILED(hrB) || !bb) return hrB;
+        presCa->Reset();
+        presCl->Reset(presCa, nullptr);
+        D3D12_RESOURCE_BARRIER b1[2] = {};
+        b1[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b1[0].Transition = {srcTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        b1[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b1[1].Transition = {bb, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST};
+        presCl->ResourceBarrier(2, b1);
+        presCl->CopyResource(bb, srcTex);
+        D3D12_RESOURCE_BARRIER b2[2] = {};
+        b2[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b2[0].Transition = {srcTex, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+        b2[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b2[1].Transition = {bb, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT};
+        presCl->ResourceBarrier(2, b2);
+        presCl->Close();
+        ID3D12CommandList* lists[1] = { presCl };
+        env.cq->ExecuteCommandLists(1, lists);
+        env.waitQueue(env.cq);
+        bb->Release();
+        LARGE_INTEGER t0{}, t1{};
+        QueryPerformanceCounter(&t0);
+        HRESULT hrP = sc4->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+        QueryPerformanceCounter(&t1);
+        outPresMs = (qf.QuadPart > 0) ? (1000.0 * double(t1.QuadPart - t0.QuadPart) / double(qf.QuadPart)) : 0.0;
+        return hrP;
+    };
+
+    auto runFgFrame = [&](int f, bool isReset, int sleepMs, double& maxPMs) -> bool {
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = sc4;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.flags = (1u << 3);
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        dispatchPrep(env, f, W, H, d, mv, W, H, isReset);
+
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER bIn[2] = {};
+        bIn[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[0].Transition = {realTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        bIn[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[1].Transition = {genTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        env.cl->ResourceBarrier(2, bIn);
+
+        FfxDispatchFG fd = {};
+        fd.header.type = 0x00020003ULL;
+        fd.commandList = env.cl;
+        fd.presentColor = mkRes(realTex, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        fd.outputs[0]   = mkRes(genTex,  W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 2, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        fd.numGeneratedFrames = 1;
+        fd.reset = isReset;
+        fd.backbufferTransferFunction = 0;
+        fd.minMaxLuminance[0] = 0.0f; fd.minMaxLuminance[1] = 1000.0f;
+        fd.generationRect = {0, 0, (int)W, (int)H};
+        fd.frameID = (uint64_t)f;
+        ffxReturnCode_t dRc = g_api.dispatch(&g_fgCtx, &fd.header);
+
+        D3D12_RESOURCE_BARRIER bOut[2] = {};
+        bOut[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[0].Transition = {realTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+        bOut[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[1].Transition = {genTex, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+        env.cl->ResourceBarrier(2, bOut);
+        env.cl->Close();
+        ID3D12CommandList* l[1] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+        if (dRc != 0) return false;
+        double pm0 = 0.0, pm1 = 0.0;
+        if (FAILED(copyAndPresentTimed(genTex, pm0))) return false;
+        if (FAILED(copyAndPresentTimed(realTex, pm1))) return false;
+        if (pm0 > maxPMs) maxPMs = pm0;
+        if (pm1 > maxPMs) maxPMs = pm1;
+        if (sleepMs > 0) Sleep(sleepMs);
+        return true;
+    };
+
+    bool failed = false;
+    double maxOnMs = 0.0, maxOffMs = 0.0, maxResumeMs = 0.0;
+    // Phase 1: 14 frames FG=ON (3X) with sudden speedup (22ms -> 12ms)
+    for (int f = 1; f <= 14; ++f) {
+        if (!runFgFrame(f, f == 1, (f <= 8) ? 22 : 12, maxOnMs)) { failed = true; break; }
+    }
+    // Phase 2: Simulate entering pause menu (disable FG + >550ms without dispatch so fgActive flips false with pending jobs)
+    if (!failed) {
+        FfxConfigureFG cfgOff = {};
+        cfgOff.header.type = 0x00020002ULL;
+        cfgOff.swapChain = sc4;
+        cfgOff.frameGenerationEnabled = false;
+        cfgOff.flags = (1u << 3);
+        cfgOff.frameID = 15;
+        g_api.config(&g_fgCtx, &cfgOff.header);
+        for (int p = 0; p < 8; ++p) {
+            double pm = 0.0;
+            if (FAILED(copyAndPresentTimed(realTex, pm))) { failed = true; break; }
+            if (pm > maxOffMs) maxOffMs = pm;
+            Sleep(10);
+        }
+    }
+    // Phase 3: Resume FG=ON (3X) for 10 frames
+    if (!failed) {
+        for (int f = 16; f <= 25; ++f) {
+            if (!runFgFrame(f, f == 16, 16, maxResumeMs)) { failed = true; break; }
+        }
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    presCl->Release(); presCa->Release();
+    genTex->Release(); realTex->Release(); d->Release(); mv->Release();
+    g_api.destroy(&g_fgCtx, nullptr);
+    sc4->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasProxySc = (log.find("Attached DirectProxySwapChain=") != std::string::npos);
+    const bool hasLive3x  = (log.find("MFG LIVE 3x") != std::string::npos);
+    printf("[CASE21 direct_sc_fgoff_pause_no_500ms_stall] proxySc=%d live3x=%d maxOn=%.1fms maxOff=%.1fms maxResume=%.1fms devRem=0x%08lX\n",
+           hasProxySc ? 1 : 0, hasLive3x ? 1 : 0, maxOnMs, maxOffMs, maxResumeMs, (unsigned long)devRem);
+    return (failed || FAILED(devRem) || !hasProxySc || !hasLive3x || maxOffMs >= 150.0 || maxResumeMs >= 150.0) ? 29 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -1954,6 +2155,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "hogwarts_hudfix_ring8_sync_4x") == 0)  return case_hogwarts_hudfix_ring8_sync_4x();
         if (strcmp(c, "direct_sc_reset1_double_real_4x") == 0) return case_direct_sc_reset1_double_real_4x();
         if (strcmp(c, "3x_vrr_cap_no_inverted_phase_loop") == 0) return case_3x_vrr_cap_no_inverted_phase_loop();
+        if (strcmp(c, "direct_sc_fgoff_pause_no_500ms_stall") == 0) return case_direct_sc_fgoff_pause_no_500ms_stall();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -1980,9 +2182,10 @@ int main(int argc, char** argv) {
         "depth_aware_disocclusion_4x",
         "hogwarts_hudfix_ring8_sync_4x",
         "direct_sc_reset1_double_real_4x",
-        "3x_vrr_cap_no_inverted_phase_loop"
+        "3x_vrr_cap_no_inverted_phase_loop",
+        "direct_sc_fgoff_pause_no_500ms_stall"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (20 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (21 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);
