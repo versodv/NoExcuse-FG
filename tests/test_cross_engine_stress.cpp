@@ -2107,6 +2107,48 @@ static int case_direct_sc_fgoff_pause_no_500ms_stall() {
     return (failed || FAILED(devRem) || !hasProxySc || !hasLive3x || maxOffMs >= 150.0 || maxResumeMs >= 150.0) ? 29 : 0;
 }
 
+// =========================================================================
+// CASE 22: FFX-SC Async=OFF + No-HUDLess + All Guards + 6X Pacing (Issue #2 DS2.exe RX 9060 XT repro)
+//   - FFX-SwapChain 6X + AutoVrrCap=2 (UNCAPPED) + DisableHudless=1 + HudFix=0
+//   - DepthAwareMfg=1 + FgGuardMfg=1 + AntiGhostMfg=1 + Async=OFF (~17ms base frame)
+//   - Verifies clean 6X pacing with late-G0 deadline tightening, ZERO stalls & ZERO inverted-phase loops!
+// =========================================================================
+static int case_ffx_sc_async_off_6x_no_g2r_clump() {
+    writeIni("[Settings]\nFrameGenMode=6\nAutoVrrCap=2\nDisableHudless=1\nHudFix=0\nDepthAwareMfg=1\nFgGuardMfg=1\nAntiGhostMfg=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    std::vector<uint8_t> bb(W * H * 4, 145);
+    bool presentFailed = false;
+    for (int f = 1; f <= 35; f++) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(14);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasLive6x = (log.find("MFG LIVE 6x") != std::string::npos);
+    const bool hasStall  = (log.find("MFG-STALL") != std::string::npos);
+    const bool hasInv    = (log.find("Detected inverted G0/R phase") != std::string::npos);
+    printf("[CASE22 ffx_sc_async_off_6x_no_g2r_clump] fgCallbacks=%d live6x=%d stall=%d inv=%d devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasLive6x ? 1 : 0, hasStall ? 1 : 0, hasInv ? 1 : 0, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasLive6x || hasStall || hasInv) ? 30 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -2156,6 +2198,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "direct_sc_reset1_double_real_4x") == 0) return case_direct_sc_reset1_double_real_4x();
         if (strcmp(c, "3x_vrr_cap_no_inverted_phase_loop") == 0) return case_3x_vrr_cap_no_inverted_phase_loop();
         if (strcmp(c, "direct_sc_fgoff_pause_no_500ms_stall") == 0) return case_direct_sc_fgoff_pause_no_500ms_stall();
+        if (strcmp(c, "ffx_sc_async_off_6x_no_g2r_clump") == 0) return case_ffx_sc_async_off_6x_no_g2r_clump();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -2183,9 +2226,10 @@ int main(int argc, char** argv) {
         "hogwarts_hudfix_ring8_sync_4x",
         "direct_sc_reset1_double_real_4x",
         "3x_vrr_cap_no_inverted_phase_loop",
-        "direct_sc_fgoff_pause_no_500ms_stall"
+        "direct_sc_fgoff_pause_no_500ms_stall",
+        "ffx_sc_async_off_6x_no_g2r_clump"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (21 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (22 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

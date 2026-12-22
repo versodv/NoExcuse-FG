@@ -1660,7 +1660,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.9.5-preview.2", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.9.5-preview.3", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -7398,6 +7398,7 @@ static HRESULT handleRealPresent(
         const int64_t prevR   = g_mfg.lastRealFramePresentQpc.load(std::memory_order_acquire);
 
         int64_t subTicks = 0;
+        int64_t effD1    = amdD1;
         int64_t directAnchorQpc = enterQpc.QuadPart;
         if (directMode) {
             const int64_t loTicks = (int64_t)(3.0 * qpcMs);
@@ -7430,10 +7431,34 @@ static HRESULT handleRealPresent(
                 directAnchorQpc = enterQpc.QuadPart - subTicks;
             }
         } else if (g_mfg.pacerHookActive && amdStep > 0 && amdD1 > 0) {
+            // Late-G0 deadline tightening (FFX-SC Async=OFF + Anti-Lag 2 titles such as DS2.exe):
+            // When G0 arrives significantly later than prevR + amdStep (e.g. dtR2G0 = 5.6-9.0ms at 6x/4x while
+            // amdStep = 2.8-4.3ms), AMD's presenter R_n deadline still sits near prevR + amdBase. Fitting G1..G_{N-2}
+            // into the true remaining [tG0, prevR + amdBase] window prevents CASE 1 from overrunning into R_n
+            // (eliminating 0.25-0.42ms G_{N-2}->R_n double-flip clumping and 2-frame fifo oscillation).
+            // Zero effect on healthy games (dtR2G0 <= amdStep + 0.50ms) or post-hitch/inverted frames.
+            if (prevR > 0 && amdBase > 0 && enterQpc.QuadPart > prevR && qpcMs > 0.0) {
+                const int64_t dtR2G0Ticks     = enterQpc.QuadPart - prevR;
+                const int64_t lateMarginTicks = (int64_t)(0.50 * qpcMs);
+                const int64_t minRemTicks     = std::max<int64_t>(
+                    (int64_t)(2.0 * qpcMs),
+                    (int64_t)(ent.extraCnt + 1) * (int64_t)(1.15 * qpcMs));
+                if (dtR2G0Ticks > amdStep + lateMarginTicks && amdBase > dtR2G0Ticks + minRemTicks) {
+                    const int64_t remToRealTicks = amdBase - dtR2G0Ticks;
+                    if (remToRealTicks < effD1) {
+                        effD1 = remToRealTicks;
+                    }
+                }
+            }
             const int64_t marginTicks   = (int64_t)(0.35 * qpcMs);
-            const int64_t maxTotalTicks = (amdD1 > marginTicks) ? (amdD1 - marginTicks) : (amdD1 / 2);
+            const int64_t maxTotalTicks = (effD1 > marginTicks) ? (effD1 - marginTicks) : (effD1 / 2);
             const int64_t maxSubTicks   = maxTotalTicks / (int64_t)std::max(1, ent.extraCnt);
-            subTicks = std::min(amdStep, maxSubTicks);
+            int64_t targetStep          = amdStep;
+            if (effD1 < amdD1) {
+                const int64_t fitStep = effD1 / (int64_t)(ent.extraCnt + 1);
+                targetStep = std::min(targetStep, std::max<int64_t>((int64_t)(0.80 * qpcMs), fitStep));
+            }
+            subTicks = std::min(targetStep, maxSubTicks);
         } else {
             const double baseDtMs = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 5.0, 22.0);
             const double totalBudgetMs = std::clamp(baseDtMs * 0.30, 1.5, 5.2);
@@ -7534,8 +7559,8 @@ static HRESULT handleRealPresent(
                 bbE->Release();
 
                 const int64_t exitMarginTicks = (int64_t)(0.45 * qpcMs);
-                const int64_t exitLimitQpc    = (!directMode && g_mfg.pacerHookActive && amdD1 > 0 && qpcMs > 0.0)
-                    ? (tG0.QuadPart + std::max<int64_t>(0, amdD1 - exitMarginTicks))
+                const int64_t exitLimitQpc    = (!directMode && g_mfg.pacerHookActive && effD1 > 0 && qpcMs > 0.0)
+                    ? (tG0.QuadPart + std::max<int64_t>(0, effD1 - exitMarginTicks))
                     : ((directMode && qpcMs > 0.0) ? (directAnchorQpc + (int64_t)mult * subTicks - exitMarginTicks) : 0);
                 if (e == 0 && g0PaceFv > 0 && g_mfg.paceFence && g_mfg.paceFenceG0Evt && exitLimitQpc > 0) {
                     // GPU-Anchored Sub-Frame Pacing:
@@ -7611,7 +7636,7 @@ static HRESULT handleRealPresent(
                         // while strictly staying <= exitLimitQpc so R_n is NEVER delayed!
                         const int64_t rGpuEstQpc = directMode
                             ? (directAnchorQpc + (int64_t)mult * subTicks + (int64_t)(refLagMs * qpcMs))
-                            : (tG0.QuadPart + amdD1 + (int64_t)(refLagMs * qpcMs));
+                            : (tG0.QuadPart + effD1 + (int64_t)(refLagMs * qpcMs));
                         const int64_t remGpuTicks = std::max<int64_t>(0, rGpuEstQpc - g0DoneQpc);
                         const int64_t idealStep = remGpuTicks / (int64_t)(ent.extraCnt + 1);
                         const int64_t leadBias  = (int64_t)(std::min(0.45, refLagMs * 0.45) * qpcMs);
