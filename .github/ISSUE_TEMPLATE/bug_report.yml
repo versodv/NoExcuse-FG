@@ -7,12 +7,20 @@ body:
     attributes:
       value: |
         Thank you for reporting an issue!
-        Please press **Home -> COLLECT LOG [ENTER]** in-game (saved next to the game `.exe` as `mlfg_log_YYYYMMDD_HHMMSS.txt`) and attach that file below. User profile paths inside it are automatically replaced with `%USERPROFILE%`.
+        Please press **`[F6]`** (or **`Home -> COLLECT LOG [ENTER]`**) in-game (saved next to the game `.exe` as `mlfg_log_YYYYMMDD_HHMMSS.txt`) and attach that file below. If the overlay cannot be opened (crash / black screen), attach **`rdna_mlfg.log`** and **`rdna3_mlfg.ini`** from the game folder instead. User profile paths inside `mlfg_log_*.txt` are automatically replaced with `%USERPROFILE%`.
+  - type: input
+    id: version
+    attributes:
+      label: NoExcuse-FG Version & Install Method
+      description: e.g. v1.5.9.2 via NoExcuse Launcher / Manual Install / OptiScaler Plugin
+      placeholder: v1.5.9.2 (NoExcuse Launcher)
+    validations:
+      required: true
   - type: input
     id: gpu
     attributes:
       label: GPU Model
-      description: e.g. Radeon RX 7800 XT / RX 6800 / RX 9070 XT / ROG Ally Z1E
+      description: e.g. Radeon RX 7800 XT / RX 6800 / RX 9060 XT / ROG Ally Z1E
       placeholder: Radeon RX 7800 XT
     validations:
       required: true
@@ -20,27 +28,39 @@ body:
     id: driver
     attributes:
       label: AMD Adrenalin Driver Version & Windows Version
-      description: e.g. Adrenalin 26.11.2, Windows 11 24H2
-      placeholder: Adrenalin 26.11.2 / Windows 11
+      description: e.g. Adrenalin 26.12.1 WHQL, Windows 11 24H2
+      placeholder: Adrenalin 26.12.1 WHQL / Windows 11 24H2
     validations:
       required: true
   - type: input
     id: game
     attributes:
-      label: Game Name & Storefront
-      description: e.g. Cyberpunk 2077 (Steam) / Crimson Desert (Steam)
-      placeholder: Cyberpunk 2077 (Steam)
+      label: Game Name, Storefront & HDR Status
+      description: e.g. Cyberpunk 2077 (Steam), 1440p, HDR OFF
+      placeholder: Cyberpunk 2077 (Steam), 1440p, HDR OFF
     validations:
       required: true
   - type: dropdown
     id: backend
     attributes:
-      label: Active Overlay Backend Mode & Multiplier
+      label: Active Overlay Backend Mode
       options:
-        - RDNA4 MODE (NATIVE FP8)
-        - RDNA3 MODE (FP16)
-        - RDNA2 MODE (SW-WMMA)
-        - Unknown / Not displayed
+        - RDNA4 FP8-WMMA / RDNA4 MODE (NATIVE FP8)
+        - RDNA3 HW-WMMA / RDNA3 MODE (FP16)
+        - RDNA2 / SW-WMMA
+        - Hosted in OptiScaler (PLUGINS -> NoExcuse-FG)
+        - Unknown / Overlay did not appear
+    validations:
+      required: true
+  - type: dropdown
+    id: mult_behavior
+    attributes:
+      label: Affected Multipliers (2x vs 3x–6x / Auto)
+      options:
+        - Happens at 2x AND 3x–6x / Auto
+        - 2x works normally, happens only at 3x–6x / Auto
+        - Happens before Frame Generation / overlay activates (crash or black screen)
+        - Other / Not applicable
     validations:
       required: true
   - type: textarea
@@ -54,7 +74,7 @@ body:
     id: log_file
     attributes:
       label: Attached Log File (mlfg_log_YYYYMMDD_HHMMSS.txt or rdna_mlfg.log)
-      description: Drag & drop `mlfg_log_YYYYMMDD_HHMMSS.txt` (generated via `Home -> COLLECT LOG`) here, or paste its header and summary sections.
-      placeholder: Drag & drop mlfg_log_YYYYMMDD_HHMMSS.txt here...
+      description: Drag & drop `mlfg_log_YYYYMMDD_HHMMSS.txt` (generated via `[F6]` / `Home -> COLLECT LOG`) here, or attach `rdna_mlfg.log` + `rdna3_mlfg.ini` if the overlay could not be opened.
+      placeholder: Drag & drop mlfg_log_YYYYMMDD_HHMMSS.txt (or rdna_mlfg.log) here...
     validations:
       required: true

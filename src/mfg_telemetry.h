@@ -195,7 +195,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.9.1";
+    std::string versionStr = "1.5.9.2";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -480,7 +480,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.9.1", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.5.9.2", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);
@@ -1060,6 +1060,63 @@ public:
                 }
             }
 
+            // Capture rdna_mlfg.log (head + tail, capped to 16 KB) so a single COLLECT LOG
+            // snapshot includes startup GPU/RDNA4/pass190 init AND recent runtime errors/warnings.
+            std::string wrapperLogExcerpt;
+            if (!p->outDir.empty()) {
+                std::string wlogPath = p->outDir + "rdna_mlfg.log";
+                HANDLE hLog = CreateFileA(wlogPath.c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hLog != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER fsz{};
+                    if (GetFileSizeEx(hLog, &fsz) && fsz.QuadPart > 0) {
+                        constexpr uint64_t kMaxFull = 16384u;
+                        constexpr uint64_t kHeadLen = 4096u;
+                        constexpr uint64_t kTailLen = 12288u;
+                        const uint64_t totalSz = (uint64_t)fsz.QuadPart;
+                        if (totalSz <= kMaxFull) {
+                            wrapperLogExcerpt.resize((size_t)totalSz, '\0');
+                            DWORD got = 0;
+                            if (ReadFile(hLog, &wrapperLogExcerpt[0], (DWORD)totalSz, &got, nullptr)) {
+                                wrapperLogExcerpt.resize(got);
+                            } else {
+                                wrapperLogExcerpt.clear();
+                            }
+                        } else {
+                            std::string head((size_t)kHeadLen, '\0');
+                            DWORD gotHead = 0;
+                            if (ReadFile(hLog, &head[0], (DWORD)kHeadLen, &gotHead, nullptr)) {
+                                head.resize(gotHead);
+                            } else {
+                                head.clear();
+                            }
+                            LARGE_INTEGER seekPos{};
+                            seekPos.QuadPart = (LONGLONG)(totalSz - kTailLen);
+                            std::string tail((size_t)kTailLen, '\0');
+                            DWORD gotTail = 0;
+                            if (SetFilePointerEx(hLog, seekPos, nullptr, FILE_BEGIN) &&
+                                ReadFile(hLog, &tail[0], (DWORD)kTailLen, &gotTail, nullptr)) {
+                                tail.resize(gotTail);
+                                // Align tail to next newline so we don't start mid-line
+                                size_t nl = tail.find('\n');
+                                if (nl != std::string::npos && nl + 1 < tail.size()) {
+                                    tail.erase(0, nl + 1);
+                                }
+                            } else {
+                                tail.clear();
+                            }
+                            char truncBuf[128];
+                            snprintf(truncBuf, sizeof(truncBuf),
+                                "\n... [truncated %llu bytes of rdna_mlfg.log] ...\n",
+                                (unsigned long long)(totalSz - head.size() - tail.size()));
+                            wrapperLogExcerpt = head + truncBuf + tail;
+                        }
+                    }
+                    CloseHandle(hLog);
+                }
+            }
+
             const char* modeLabel = (p->selectedMode == 0) ? "DFG"
                 : (p->selectedMode == 2 ? "2X" : (p->selectedMode == 3 ? "3X" : (p->selectedMode == 4 ? "4X" : (p->selectedMode == 5 ? "5X" : "6X"))));
             const char* vrrLabel = (p->vrrMode == 2) ? "OFF (UNCAPPED MAX)"
@@ -1150,6 +1207,10 @@ public:
             }
             doc += "\n--- ACTIVE INI SETTINGS (rdna3_mlfg.ini) -------------------------------------\n";
             doc += iniContent.empty() ? "(rdna3_mlfg.ini not found — using built-in defaults)\n" : iniContent;
+            if (!doc.empty() && doc.back() != '\n') doc += "\n";
+
+            doc += "\n--- WRAPPER LOG EXCERPT (rdna_mlfg.log head+tail) ----------------------------\n";
+            doc += wrapperLogExcerpt.empty() ? "(rdna_mlfg.log not found or DisableLog=1)\n" : wrapperLogExcerpt;
             if (!doc.empty() && doc.back() != '\n') doc += "\n";
 
             doc += "\n--- LAST 10-30s FRAMETIME & JITTER SUMMARY -------------------------------------\n";

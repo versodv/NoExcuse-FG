@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping test **RDNA 4 Native FP8 (MFG-Only)**! Please run the game with `[Home]` open and attach a **`COLLECT LOG [ENTER]`** snapshot if possible.
+        Thanks for helping test **RDNA 4 Native FP8 (MFG-Only)**! Please run the game, press **`[F6]`** (or **`[Home] -> COLLECT LOG [ENTER]`**), and attach the generated **`mlfg_log_YYYYMMDD_HHMMSS.txt`** below. If the game crashes or shows a black screen before the overlay appears, attach **`rdna_mlfg.log`** and **`rdna3_mlfg.ini`** from the game folder instead.
 
   - type: dropdown
     id: gpu
@@ -22,18 +22,40 @@ body:
       required: true
 
   - type: input
+    id: version
+    attributes:
+      label: NoExcuse-FG Version & Install Method
+      description: Version shown in the overlay/log and how it was installed.
+      placeholder: "e.g., v1.5.9.2 via NoExcuse Launcher / Manual / OptiScaler Plugin"
+    validations:
+      required: true
+
+  - type: input
     id: driver
     attributes:
       label: AMD Adrenalin Driver & Windows Version
-      placeholder: "e.g., Adrenalin 25.x / Windows 11 24H2"
+      placeholder: "e.g., Adrenalin 26.12.1 WHQL / Windows 11 24H2"
     validations:
       required: true
 
   - type: input
     id: game
     attributes:
-      label: Game & Multiplier Tested
-      placeholder: "e.g., Cyberpunk 2077 (DFG / 2x / 3x / 4x / 5x / 6x)"
+      label: Game, Resolution & Multipliers Tested
+      placeholder: "e.g., Death Stranding 2 (1440p) — tested 2x, 3x, 4x, 5x, 6x, Auto"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mult_behavior
+    attributes:
+      label: 2x vs 3x–6x / Auto Behavior
+      description: On RDNA 4 Native FP8, 2x runs unmodified AMD shaders while 3x+ uses cloned pass190 — this isolates the root cause immediately.
+      options:
+        - Both 2x and 3x–6x / Auto work normally
+        - 2x works normally, but 3x–6x / Auto has issues
+        - Both 2x and 3x–6x / Auto have issues
+        - Game crashes / black screen before multiplier can be tested
     validations:
       required: true
 
@@ -41,27 +63,37 @@ body:
     id: overlay_header
     attributes:
       label: Top-Right [Home] Overlay Mode Indicator
-      description: What did the top-right header show next to RDNA MLFG 4.0.2?
+      description: What did the top-right header badge show (or OptiScaler PLUGINS -> NoExcuse-FG)?
       options:
-        - RDNA4 MODE (NATIVE FP8)
-        - RDNA3 MODE (FP16) (wrong path!)
-        - RDNA2 MODE (SW-WMMA) (wrong path!)
+        - RDNA4 FP8-WMMA / RDNA4 MODE (NATIVE FP8)
+        - Hosted in OptiScaler (PLUGINS -> NoExcuse-FG)
+        - RDNA3 HW-WMMA / RDNA3 MODE (wrong path!)
+        - RDNA2 / SW-WMMA (wrong path!)
         - Overlay did not appear
     validations:
       required: true
+
+  - type: input
+    id: hdr_adrenalin
+    attributes:
+      label: HDR & Adrenalin Driver-Level FSR 4 Setting
+      description: Helps identify HDR SwapChain or driver FSR 4 upgrade interactions.
+      placeholder: "e.g., HDR OFF, Adrenalin FSR 4 toggle OFF"
+    validations:
+      required: false
 
   - type: textarea
     id: results
     attributes:
       label: Behavior, Frame Pacing & Observations
-      description: Did 2x-6x and DFG pace smoothly? Any crashes, stutters, or visual artifacts?
+      description: Describe exactly what happens (frame pacing, black screen, corruption, stutters, crash) and steps to reproduce. Please replace any placeholder text before submitting.
     validations:
       required: true
 
   - type: textarea
     id: log_snapshot
     attributes:
-      label: Log Snapshot (Home -> COLLECT LOG [ENTER])
-      description: Attach or paste `mlfg_log_YYYYMMDD_HHMMSS.txt` (user paths are automatically sanitized as `%USERPROFILE%`).
+      label: Log Snapshot (mlfg_log_YYYYMMDD_HHMMSS.txt or rdna_mlfg.log)
+      description: Attach or paste `mlfg_log_YYYYMMDD_HHMMSS.txt` (from `[F6]` / `Home -> COLLECT LOG`), or `rdna_mlfg.log` + `rdna3_mlfg.ini` if the overlay could not be opened. User paths are automatically sanitized as `%USERPROFILE%`.
     validations:
       required: false
