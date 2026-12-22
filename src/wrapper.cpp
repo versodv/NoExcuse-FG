@@ -22,11 +22,13 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.5.9.1";
+static constexpr const char* kProductVersion = "1.5.9.2";
 
-// Native Windows RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
+// Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
+// Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
 typedef LONG (NTAPI *PFN_RtlDecompressBufferEx)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG, PVOID);
+static constexpr uint16_t FMT_LZNT1_DECOMP       = 0x0002;
 static constexpr uint16_t FMT_XPRESS_HUFF_DECOMP = 0x0004;
 
 #pragma pack(push, 1)
@@ -667,7 +669,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.9.1 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.9.2 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -925,45 +927,81 @@ static bool loadExternalShaderPack(
         return false;
     }
 
-    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
-    if (!ntdll) { logMsg("[RDNA-MLFG] ERROR: ntdll.dll unavailable\n"); return false; }
-    auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
-    auto pDec  = (PFN_RtlDecompressBufferEx)GetProcAddress(ntdll, "RtlDecompressBufferEx");
-    if (!pWork || !pDec) { logMsg("[RDNA-MLFG] ERROR: ntdll decompression unavailable\n"); return false; }
-    ULONG wsComp = 0, wsFrag = 0;
-    LONG wsSt = pWork(FMT_XPRESS_HUFF_DECOMP, &wsComp, &wsFrag);
-    if (wsSt != 0) { logMsg("[RDNA-MLFG] ERROR: RtlGetCompressionWorkSpaceSize failed st=0x%08lX\n", wsSt); return false; }
-    std::vector<uint8_t> ws(wsFrag);
-    outBuf.resize(hdr.rawSize);
-    ULONG outSz = 0;
-    LONG st = pDec(FMT_XPRESS_HUFF_DECOMP, outBuf.data(), hdr.rawSize,
-                   (PUCHAR)(fileBytes.data() + sizeof(hdr)), hdr.compSize, &outSz, ws.data());
-    if (st != 0 || outSz != hdr.rawSize) {
-        logMsg("[RDNA-MLFG] ERROR: RtlDecompressBufferEx failed for %s st=0x%08lX\n", label, st);
-        outBuf.clear();
-        return false;
-    }
     const uint64_t hdrTableBytes = (uint64_t)hdr.count * sizeof(ShaderPackEntry);
     if (hdrTableBytes > hdr.rawSize) {
         logMsg("[RDNA-MLFG] ERROR: Corrupt %s (entry table %llu > rawSize %u)\n", label, (unsigned long long)hdrTableBytes, hdr.rawSize);
-        outBuf.clear();
         return false;
     }
     const uint64_t payloadSize = (uint64_t)hdr.rawSize - hdrTableBytes;
-    const ShaderPackEntry* ents = (const ShaderPackEntry*)outBuf.data();
-    const uint8_t* payload = outBuf.data() + hdrTableBytes;
-    for (uint32_t i = 0; i < hdr.count; i++) {
-        if ((uint64_t)ents[i].offset + (uint64_t)ents[i].size > payloadSize) {
-            logMsg("[RDNA-MLFG] ERROR: Corrupt %s entry %u (off=%u sz=%u > payload=%llu)\n",
-                label, i, ents[i].offset, ents[i].size, (unsigned long long)payloadSize);
-            outMap.clear();
+
+    auto validateEntries = [&](const std::vector<uint8_t>& buf) -> bool {
+        if (buf.size() != hdr.rawSize) return false;
+        const ShaderPackEntry* ents = (const ShaderPackEntry*)buf.data();
+        for (uint32_t i = 0; i < hdr.count; i++) {
+            if (ents[i].size == 0 || (uint64_t)ents[i].offset + (uint64_t)ents[i].size > payloadSize) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const char* codecName = "RAW";
+    outBuf.resize(hdr.rawSize);
+    if (hdr.compSize == hdr.rawSize) {
+        // Uncompressed pack (works identically on Windows and Wine/Proton with zero ntdll dependency)
+        memcpy(outBuf.data(), fileBytes.data() + sizeof(hdr), hdr.rawSize);
+        if (!validateEntries(outBuf)) {
+            logMsg("[RDNA-MLFG] ERROR: Corrupt uncompressed %s in %s\n", label, foundPath.c_str());
             outBuf.clear();
             return false;
         }
+    } else {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        if (!ntdll) { logMsg("[RDNA-MLFG] ERROR: ntdll.dll unavailable\n"); outBuf.clear(); return false; }
+        auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
+        auto pDec  = (PFN_RtlDecompressBufferEx)GetProcAddress(ntdll, "RtlDecompressBufferEx");
+        if (!pWork || !pDec) { logMsg("[RDNA-MLFG] ERROR: ntdll decompression unavailable\n"); outBuf.clear(); return false; }
+
+        struct CodecCand { uint16_t fmt; const char* name; };
+        const CodecCand cands[2] = {
+            { FMT_LZNT1_DECOMP,       "LZNT1" },
+            { FMT_XPRESS_HUFF_DECOMP, "XPRESS_HUFF" }
+        };
+        bool decompOk = false;
+        LONG lastSt = 0;
+        for (const auto& c : cands) {
+            ULONG wsComp = 0, wsFrag = 0;
+            LONG wsSt = pWork(c.fmt, &wsComp, &wsFrag);
+            if (wsSt != 0) {
+                lastSt = wsSt;
+                continue;
+            }
+            std::vector<uint8_t> ws(wsFrag > 0 ? wsFrag : 1u);
+            ULONG outSz = 0;
+            LONG st = pDec(c.fmt, outBuf.data(), hdr.rawSize,
+                           (PUCHAR)(fileBytes.data() + sizeof(hdr)), hdr.compSize, &outSz, ws.data());
+            if (st == 0 && outSz == hdr.rawSize && validateEntries(outBuf)) {
+                codecName = c.name;
+                decompOk = true;
+                break;
+            }
+            lastSt = st;
+        }
+        if (!decompOk) {
+            logMsg("[RDNA-MLFG] ERROR: Failed to decompress %s (tried LZNT1 & XPRESS_HUFF, lastSt=0x%08lX) - re-run setup_shaders.bat\n",
+                label, lastSt);
+            outBuf.clear();
+            return false;
+        }
+    }
+
+    const ShaderPackEntry* ents = (const ShaderPackEntry*)outBuf.data();
+    const uint8_t* payload = outBuf.data() + hdrTableBytes;
+    for (uint32_t i = 0; i < hdr.count; i++) {
         outMap[(int)ents[i].passId] = { payload + ents[i].offset, (size_t)ents[i].size };
     }
-    logMsg("[RDNA-MLFG] Loaded %s from '%s': %u shaders (%u B -> %u B)\n",
-        label, foundPath.c_str(), hdr.count, hdr.compSize, hdr.rawSize);
+    logMsg("[RDNA-MLFG] Loaded %s from '%s' [%s]: %u shaders (%u B -> %u B)\n",
+        label, foundPath.c_str(), codecName, hdr.count, hdr.compSize, hdr.rawSize);
     return true;
 }
 
@@ -1392,6 +1430,10 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
         logMsg("[RDNA-MLFG] Hardware FP16 WMMA probe: SUPPORTED (RDNA 3 / 3.5 HW-WMMA FP16 island path)\n");
     } else {
         logMsg("[RDNA-MLFG] Hardware WMMA probe: NOT SUPPORTED (RDNA 2 Pure-SM6.6 Software-WMMA path)\n");
+        HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+        if (hNtdll && GetProcAddress(hNtdll, "wine_get_version") != nullptr) {
+            logMsg("[RDNA-MLFG] Linux/Proton detected: on RDNA 3 GPUs, set Steam launch option 'DXIL_SPIRV_CONFIG=wmma_rdna3_workaround %%command%%' to enable FP8 WMMA.\n");
+        }
     }
     return path;
 }

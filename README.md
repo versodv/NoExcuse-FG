@@ -13,10 +13,10 @@
 **NoExcuse** (`noexcuse-fg`) brings AMD FSR 4.0.2 Machine-Learning Frame Generation and smooth **`Auto` / `2×–6×` Multi-Frame Generation** to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean in-game `[Home]` menu and one-click installer.
 
 > [!NOTE]
-> **What's New in [`v1.5.9.1`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.9.1):**
-> - **Classic Overlay Theme Full Parity & Bug Fixes (`src/mfg_overlay.h`, `tools/gen_mfg_overlay.cpp`):** Added a dedicated clickable **`OPT : [DEPTH] [HALO] [AG]`** row with per-pill ON/OFF colors and focus borders, expanded `OverlayCB` to 14 rows (`1168 B`), fixed stale shader row highlight indices (`depthAware`, `fgGuard`, `antiGhost`, `srCount`, `THEME`), aligned all mouse hit-test rects (including a clickable **`[SYNC]/[FREE]`** pill on the `THEME` row), added an idle NoExcuse-SR summary line when loaded, and adjusted Classic panel height (`358 px` / `332 px`) so zero rows clip or overlap.
-> - **Includes everything from `v1.5.9`:** OptiScaler Plugin SDK v3 (`NoExcuse-FG` native tab), 14-export NVNGX DLSSG bridge (`2×–6×`), and Anti-Lag 2 proxy guard.
-> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.9.1` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.9.1) *(reuses existing `v1.5.6–v1.5.9` local shader packs immediately with zero re-compilation wait!)*.
+> **What's New in [`v1.5.9.2`](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.9.2):**
+> - **Linux / Proton Compatibility (#1):** Switched shader pack tools (`pack_island.cpp`, `pack_rdna2.cpp`) to **LZNT1** (with uncompressed `RAW` fallback) so packs build and load natively on both Windows and Wine/Proton (`XPRESS_HUFF` is unsupported in Wine's `ntdll.dll`). `loadExternalShaderPack()` supports `RAW`, `LZNT1`, and legacy Windows `XPRESS_HUFF` packs with 100% backwards compatibility. Added Wine/Proton detection logging a `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` launch-option hint on RDNA 3, plus a **Linux / Proton Notes** section below.
+> - **Includes everything from `v1.5.9.1` & `v1.5.9`:** Classic overlay theme full parity (`OPT` row, aligned hit-testing, `[SYNC]/[FREE]` pill), OptiScaler Plugin SDK v3 (`NoExcuse-FG` native tab), 14-export NVNGX DLSSG bridge (`2×–6×`), and Anti-Lag 2 proxy guard.
+> - **Upgrading:** Just run `install_game.bat` from the [`v1.5.9.2` release](https://github.com/versodv/noexcuse-fg/releases/tag/v1.5.9.2) *(reuses existing `v1.5.6–v1.5.9.1` local shader packs immediately with zero re-compilation wait!)*.
 
 > [!CAUTION]
 > **Single-Player Games Only:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
@@ -43,7 +43,7 @@
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
 
-1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.9.1-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
+1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.9.2-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
 2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
    - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer automatically locates your official AMD FSR 4.0.2 DLL (or guides you to download the official AMD FidelityFX SDK) and prepares your local shader cache once.
    - **Game setup:** Pick your game from the detected list (Steam, Epic, GOG, Xbox, or any folder). Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
@@ -80,9 +80,9 @@ On RDNA 2, press `Home` → `↑` to switch between 4 profiles **live in-game wi
 
 ---
 
-## Verified Real-Game & Latency Benchmarks (Applies to v1.5.7.1 – v1.5.9.1)
+## Verified Real-Game & Latency Benchmarks (Applies to v1.5.7.1 – v1.5.9.2)
 
-All figures below come from verified real-game `F7` benchmark sessions and interleaved synthetic GPU timestamp runs at 2560×1440 @ 240 Hz (`v1.5.7.2–v1.5.9.1` preserve standalone MLFG GPU timings with 0.00 ms delta; full historical & PSNR tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+All figures below come from verified real-game `F7` benchmark sessions and interleaved synthetic GPU timestamp runs at 2560×1440 @ 240 Hz (`v1.5.7.2–v1.5.9.2` preserve standalone MLFG GPU timings with 0.00 ms delta; full historical & PSNR tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 
 ### Combined NoExcuse-SR v2.1.0 + NoExcuse-FG v1.5.7.2 (RX 7800 XT, 2× MLFG 100%, `HUDLess=YES`)
 
@@ -240,6 +240,20 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 - **Hardware Input-Latency Measurements:** Click-to-photon Anti-Lag 2 numbers (`ON` vs `OFF`) are `TODO` in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#7-input-latency-hardware-measurement-template--anti-lag-2-on-vs-off) (procedure: [docs/LATENCY_METHOD.md](docs/LATENCY_METHOD.md)).
 
 </details>
+
+---
+
+## Linux / Proton Notes
+
+NoExcuse-FG works under Linux/Proton (`vkd3d-proton` + Mesa RADV). Since the Windows `.bat`/`.ps1` installer does not run natively on Linux, perform a manual modular install in the game's binary directory:
+
+1. Rename the game's `amd_fidelityfx_framegeneration_dx12.dll` to `amd_fidelityfx_framegeneration_dx12.dll.old`.
+2. Copy in NoExcuse-FG's `amd_fidelityfx_framegeneration_dx12.dll`, `rdna3_mlfg.ini`, and your official AMD FSR 4.0.2 DLL as `fsr402_core.dll`.
+3. **RDNA 3 GPUs (RX 7000):** Set the following Steam launch option so `vkd3d-proton` exposes FP8 WMMA (native FP8 path — no local shader pack required):
+   ```bash
+   DXIL_SPIRV_CONFIG=wmma_rdna3_workaround %command%
+   ```
+4. **Shader Packs under Wine/Proton:** `pack_island.exe`, `pack_rdna2.exe`, and the runtime loader use **LZNT1** (with uncompressed fallback and backwards-compatible Windows `XPRESS_HUFF` reading), so packs built on either Windows or Wine load cleanly in Proton.
 
 ---
 

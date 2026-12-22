@@ -12,7 +12,10 @@
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
 typedef LONG (NTAPI *PFN_RtlCompressBuffer)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, ULONG, PULONG, PVOID);
 
-static const uint16_t FMT_XPRESS_HUFF = 0x0004 | 0x0100; // COMPRESSION_FORMAT_XPRESS_HUFF | COMPRESSION_ENGINE_MAXIMUM
+// Cross-compatible ntdll compression: LZNT1 works natively on both Windows AND Wine/Proton
+// (Wine's ntdll does not implement XPRESS_HUFF and returns STATUS_UNSUPPORTED_COMPRESSION).
+// Falls back to uncompressed storage (compSize == rawSize) if compression fails or doesn't shrink.
+static const uint16_t FMT_LZNT1_MAX = 0x0002 | 0x0100; // COMPRESSION_FORMAT_LZNT1 | COMPRESSION_ENGINE_MAXIMUM
 
 #pragma pack(push, 1)
 struct PackEntry {
@@ -89,33 +92,29 @@ int main(int argc, char** argv) {
     memcpy(raw.data(), entries.data(), entBytes);
     memcpy(raw.data() + entBytes, payload.data(), payload.size());
 
+    std::vector<uint8_t> comp;
+    bool compressed = false;
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
-    if (!ntdll) {
-        fprintf(stderr, "Failed to resolve ntdll.dll\n");
-        return 1;
+    if (ntdll) {
+        auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
+        auto pComp = (PFN_RtlCompressBuffer)GetProcAddress(ntdll, "RtlCompressBuffer");
+        if (pWork && pComp) {
+            ULONG wsComp = 0, wsFrag = 0;
+            if (pWork(FMT_LZNT1_MAX, &wsComp, &wsFrag) == 0 && wsComp > 0) {
+                std::vector<uint8_t> ws(wsComp);
+                comp.resize(raw.size() + 65536);
+                ULONG finalComp = 0;
+                LONG st = pComp(FMT_LZNT1_MAX, raw.data(), (ULONG)raw.size(), comp.data(), (ULONG)comp.size(), 4096, &finalComp, ws.data());
+                if (st == 0 && finalComp > 0 && finalComp < raw.size()) {
+                    comp.resize(finalComp);
+                    compressed = true;
+                }
+            }
+        }
     }
-    auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
-    auto pComp = (PFN_RtlCompressBuffer)GetProcAddress(ntdll, "RtlCompressBuffer");
-    if (!pWork || !pComp) {
-        fprintf(stderr, "Failed to resolve RtlCompressBuffer exports from ntdll.dll\n");
-        return 1;
+    if (!compressed) {
+        comp = raw; // Uncompressed fallback (compSize == rawSize)
     }
-
-    ULONG wsComp = 0, wsFrag = 0;
-    LONG wsSt = pWork(FMT_XPRESS_HUFF, &wsComp, &wsFrag);
-    if (wsSt != 0) {
-        fprintf(stderr, "RtlGetCompressionWorkSpaceSize failed: 0x%08lX\n", wsSt);
-        return 1;
-    }
-    std::vector<uint8_t> ws(wsComp);
-    std::vector<uint8_t> comp(raw.size() + 65536);
-    ULONG finalComp = 0;
-    LONG st = pComp(FMT_XPRESS_HUFF, raw.data(), (ULONG)raw.size(), comp.data(), (ULONG)comp.size(), 4096, &finalComp, ws.data());
-    if (st != 0 || finalComp == 0) {
-        fprintf(stderr, "RtlCompressBuffer failed: 0x%08lX\n", st);
-        return 1;
-    }
-    comp.resize(finalComp);
 
     PackHeader hdr;
     hdr.magic    = (int8Mode == 2) ? 0x32533252u : ((int8Mode == 1) ? 0x38493252u : 0x48533252u); // 'R2S2', 'R2I8', or 'R2SH'
@@ -135,7 +134,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const char* tag = (int8Mode == 2) ? " INT8-STATIC" : ((int8Mode == 1) ? " INT8-DYN" : "");
-    printf("Packed %u RDNA2%s shaders: raw=%u B -> compressed=%u B (%.2fx ratio!)\n",
-        hdr.count, tag, hdr.rawSize, hdr.compSize, double(hdr.rawSize) / double(hdr.compSize));
+    printf("Packed %u RDNA2%s shaders (%s): raw=%u B -> stored=%u B (%.2fx ratio)\n",
+        hdr.count, tag, compressed ? "LZNT1" : "RAW", hdr.rawSize, hdr.compSize, double(hdr.rawSize) / double(hdr.compSize));
     return 0;
 }

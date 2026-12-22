@@ -1,16 +1,17 @@
-# NoExcuse-FG __TAG__ — Classic Overlay Theme Parity, OPT Row & Hit-Test Fixes
+# NoExcuse-FG __TAG__ — Linux/Proton Shader Pack Compatibility (LZNT1/RAW) & RDNA 3 Hint
 
 > [!NOTE]
-> **Hotfix Release (__TAG__ vs v1.5.9):** Repairs the **Classic** in-game overlay theme (`OverlayTheme=classic`) so it has full feature parity with modern themes, accurate row/pill highlighting, and aligned mouse hit-testing. Reuses existing `v1.5.6–v1.5.9` local shader packs immediately with zero recompilation wait.
+> **Compatibility Release (__TAG__ vs v1.5.9.1):** Fixes shader pack creation and loading under **Linux / Wine / Proton** (#1) while preserving 100% backwards compatibility with existing Windows `XPRESS_HUFF` shader packs (`v1.5.6–v1.5.9.1` packs continue to work with zero recompilation wait).
 
-## What's New in __TAG__ (vs v1.5.9)
+## What's New in __TAG__ (vs v1.5.9.1)
 
-### Classic Overlay Theme Fixes (`src/mfg_overlay.h`, `tools/gen_mfg_overlay.cpp`)
-- **Dedicated `OPT : [DEPTH] [HALO] [AG]` Row:** Depth-Aware, Halo Guard, and Anti-Ghost are now always-visible, individually highlighted, and directly clickable pills (`y=140/114`) with per-pill ON/OFF colors and focus borders.
-- **Expanded 14-Row `OverlayCB`:** Expanded `OverlayCB::textPacked` from 13 to 14 rows (`1168 B <= 1280 B`), bumped `writeRow` bound to `14u`, and packed `depthAware`, `fgGuard`, `antiGhost`, `themeSync`, and `srCount` into `headerPillFlags` (bits 12..18).
-- **Fixed Shader Row Highlight Indices:** Replaced stale hardcoded `themeRowSel` / `maxBodySel` indices in `gen_mfg_overlay.cpp` so keyboard focus (`UP`/`DOWN`) highlights the exact active row across `MFG`, `VRR`, `AUTO`, `MODE`, `OPT`, NoExcuse-SR rows (context help bar), and `THEME`.
-- **Aligned Mouse Hit-Testing & `[SYNC]/[FREE]` Pill:** Fixed stale `themeY0` (`140/114` -> `166/140`), removed dead Depth/Halo hitboxes that pointed at footer text, added direct `antiGhost` click hitbox, and added a clickable `[SYNC]/[FREE]` toggle pill on the `THEME` row.
-- **NoExcuse-SR Summary & Panel Height:** Added an idle NoExcuse-SR summary line on the context help row when loaded (`srCount > 0`) and adjusted Classic panel height (`358 px` on RDNA 3/2, `332 px` on other GPUs) for clean 16 px bottom margin with zero clipping/overlap.
+### 1. Cross-Platform Shader Pack Compression (`tools/pack_island.cpp`, `tools/pack_rdna2.cpp`, `src/wrapper.cpp`)
+- **LZNT1 + Uncompressed Fallback:** `pack_island.exe` and `pack_rdna2.exe` now compress with `COMPRESSION_FORMAT_LZNT1` (`0x0002`, supported natively by both Windows and Wine/Proton `ntdll.dll`), falling back to uncompressed `RAW` storage (`compSize == rawSize`) if compression is unavailable or does not shrink the stream.
+- **Universal Runtime Loader (`loadExternalShaderPack`):** Automatically handles `RAW` uncompressed packs, `LZNT1` packs, and legacy Windows `XPRESS_HUFF` (`0x0004`) packs with full entry-table bounds validation — the same `.bin` pack works on both Windows and Linux/Proton.
+
+### 2. Linux/Proton RDNA 3 Detection Hint & Documentation (`src/wrapper.cpp`, `README.md`)
+- Detects Wine/Proton via `ntdll!wine_get_version` when the hardware WMMA probe falls back to RDNA 2 SWM, logging the `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround %command%` launch option hint for RDNA 3 GPUs.
+- Added a **Linux / Proton Notes** section to `README.md`.
 
 ---
 
@@ -18,8 +19,7 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Overlay Shader Rebuild | `gen_mfg_overlay.exe` + DXC `cs_6_6` (`mfg_overlay_cs -> 14348 bytes`) | **PASS** |
-| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.1` | **AUDIT PASS** |
+| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.2` | **AUDIT PASS** |
 
 ---
 
