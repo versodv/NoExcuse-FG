@@ -2978,7 +2978,8 @@ static bool buildNeuralScaleSlot(
     slot = {};
     uint32_t neuralW = (scalePct == 50) ? ((dispW / 2u) & ~7u) : (((dispW * 3u) / 4u) & ~7u);
     uint32_t neuralH = (scalePct == 50) ? ((dispH / 2u) & ~7u) : (((dispH * 3u) / 4u) & ~7u);
-    if (neuralW < 960u || neuralH < 540u) return false;
+    // 1920x1080 @ 50% rounds 540 down to 536 (8-aligned: 540 & ~7u == 536), so allow >= 536.
+    if (neuralW < 960u || neuralH < 536u) return false;
 
     const uint32_t flowW = neuralW / 8u;
     const uint32_t flowH = neuralH / 8u;
