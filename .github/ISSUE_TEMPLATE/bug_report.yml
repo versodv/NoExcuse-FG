@@ -35,9 +35,20 @@ body:
   - type: input
     id: game
     attributes:
-      label: Game Name, Storefront & HDR Status
-      description: e.g. Cyberpunk 2077 (Steam), 1440p, HDR OFF
-      placeholder: Cyberpunk 2077 (Steam), 1440p, HDR OFF
+      label: Game Name, Storefront & Resolution
+      description: e.g. Cyberpunk 2077 (Steam), 1440p
+      placeholder: Cyberpunk 2077 (Steam), 1440p
+    validations:
+      required: true
+  - type: dropdown
+    id: hdr_status
+    attributes:
+      label: HDR Status
+      options:
+        - HDR OFF (SDR)
+        - HDR ON (In-Game / Windows HDR)
+        - Windows Auto HDR
+        - Unknown
     validations:
       required: true
   - type: dropdown

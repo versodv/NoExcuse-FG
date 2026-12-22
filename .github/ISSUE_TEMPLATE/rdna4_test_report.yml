@@ -73,12 +73,25 @@ body:
     validations:
       required: true
 
-  - type: input
-    id: hdr_adrenalin
+  - type: dropdown
+    id: hdr_status
     attributes:
-      label: HDR & Adrenalin Driver-Level FSR 4 Setting
-      description: Helps identify HDR SwapChain or driver FSR 4 upgrade interactions.
-      placeholder: "e.g., HDR OFF, Adrenalin FSR 4 toggle OFF"
+      label: HDR Status
+      description: Helps identify HDR10 / scRGB SwapChain interactions.
+      options:
+        - HDR OFF (SDR)
+        - HDR ON (In-Game / Windows HDR)
+        - Windows Auto HDR
+        - Unknown
+    validations:
+      required: true
+
+  - type: input
+    id: adrenalin_fsr4
+    attributes:
+      label: Adrenalin Driver-Level FSR 4 Setting
+      description: Helps identify interactions with Adrenalin's driver-level FSR 4 upgrade toggle.
+      placeholder: "e.g., Adrenalin FSR 4 toggle OFF / ON"
     validations:
       required: false
 
