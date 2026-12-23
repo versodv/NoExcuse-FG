@@ -1,0 +1,103 @@
+name: RDNA 2 / RDNA 3 / RDNA 3.5 Working Report
+description: Share a game & setup that works well on RDNA 2 (RX 6000), RDNA 3 (RX 7000 / 780M), or RDNA 3.5 (890M / Strix Halo)
+title: "[Working - RDNA 2/3/3.5]: "
+labels: ["compatibility", "community-testing"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing your **RDNA 2 / RDNA 3 / RDNA 3.5** working report! Community reports help confirm game compatibility, frame pacing, and multiplier stability across desktop GPUs, laptops, and handhelds.
+        > Diagnostic logs and screenshots are **optional** for working reports. If you are reporting a bug or crash, please use the **Bug Report** template instead.
+
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: GPU Architecture
+      options:
+        - RDNA 3.5 (Radeon 890M / 880M / 8060S / Strix Point / Strix Halo)
+        - RDNA 3 (RX 7000 Series / 780M / 760M / ROG Ally Z1E / Legion Go)
+        - RDNA 2 (RX 6000 Series / 680M / Steam Deck)
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU / APU Model
+      placeholder: "e.g., Radeon RX 7800 XT / RX 6800 XT / Radeon 890M / ROG Ally Z1E"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: NoExcuse-FG Version & Install Method
+      description: Version shown in the overlay/log and how it was installed.
+      placeholder: "e.g., v1.5.9.6 via NoExcuse Launcher / Manual / OptiScaler Plugin"
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: AMD Adrenalin Driver & OS Version
+      placeholder: "e.g., Adrenalin 26.12.1 WHQL / Windows 11 24H2 (or Linux / Proton)"
+    validations:
+      required: true
+
+  - type: input
+    id: game
+    attributes:
+      label: Game Name, Storefront & Resolution
+      placeholder: "e.g., Cyberpunk 2077 (Steam), 1440p"
+    validations:
+      required: true
+
+  - type: input
+    id: multipliers
+    attributes:
+      label: Multipliers Tested & Working
+      placeholder: "e.g., 2x, 3x, 4x, Auto"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Active Overlay Backend Mode
+      options:
+        - RDNA3 HW-WMMA / RDNA3 MODE (FP16)
+        - RDNA2 / SW-WMMA
+        - Hosted in OptiScaler (PLUGINS -> NoExcuse-FG)
+        - Other / Default
+    validations:
+      required: true
+
+  - type: dropdown
+    id: hdr_status
+    attributes:
+      label: HDR Status
+      options:
+        - HDR OFF (SDR)
+        - HDR ON (In-Game / Windows HDR)
+        - Windows Auto HDR
+        - Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: FPS, Frame Pacing & Notes
+      description: Share base FPS -> generated FPS, frame pacing / smoothness, and any helpful in-game or overlay settings.
+      placeholder: "e.g., ~65 FPS base -> ~130 FPS at 2x / ~195 FPS at 3x, smooth frame pacing, no HUD artifacts."
+    validations:
+      required: true
+
+  - type: textarea
+    id: optional_attachments
+    attributes:
+      label: Screenshot or Log Snapshot (Optional)
+      description: Optionally attach a screenshot or diagnostic log (`NoExcuse_Diag_*.zip` or `mlfg_log_*.txt`).
+    validations:
+      required: false
