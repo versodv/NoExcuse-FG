@@ -1505,6 +1505,16 @@ static bool isNativeAmdAntiLag2Ext(void* pExt, char* outModName = nullptr, size_
     return (_stricmp(base, "amdxc64.dll") == 0 || _stricmp(base, "amdxcstub64.dll") == 0);
 }
 
+static bool isUsableAmdAntiLag2Ext(void* pExt, bool* outIsNative = nullptr, char* outModName = nullptr, size_t outModCap = 0) {
+    const bool native = isNativeAmdAntiLag2Ext(pExt, outModName, outModCap);
+    if (outIsNative) *outIsNative = native;
+    if (native) return true;
+    return g_mfg.optiPluginHosted.load(std::memory_order_acquire) &&
+           pExt != nullptr &&
+           (*(void***)pExt != nullptr) &&
+           ((*(void***)pExt)[3] != nullptr);
+}
+
 static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nullptr, bool allowDirectFallback = true) {
     if (outSource) *outSource = Al2Source::None;
     if (!sc) return nullptr;
@@ -1516,13 +1526,18 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
         HRESULT hrPd = sc->GetPrivateData(kAmdAntiLag2PrivateDataGuid, &sz, &data);
         if (SUCCEEDED(hrPd) && sz >= 9 && data.enabled && data.pCtx) {
             void* pExt = *(void* const*)data.pCtx;
+            bool isNative = false;
             char modName[64] = {};
-            if (isNativeAmdAntiLag2Ext(pExt, modName, sizeof(modName))) {
+            if (isUsableAmdAntiLag2Ext(pExt, &isNative, modName, sizeof(modName))) {
                 g_mfg.al2NegCachedSc = nullptr;
                 g_mfg.al2NegProbeTick = 0;
                 static std::atomic<bool> sTeleNotified{false};
                 if (!sTeleNotified.exchange(true, std::memory_order_relaxed)) {
                     g_mfg.tele.onAntiLag2Detected();
+                    if (!isNative && g_mfg.log) {
+                        g_mfg.log("[RDNA-MLFG] MFG: Using OptiScaler-hooked Anti-Lag 2 interface on realSC (ext=%p mod=%s)\n",
+                            pExt, modName[0] ? modName : "unknown");
+                    }
                 }
                 if (outSource) *outSource = Al2Source::RealScPrivData;
                 return pExt;
@@ -1543,15 +1558,17 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
             HRESULT hrPxy = g_mfg.proxySC->GetPrivateData(kAmdAntiLag2PrivateDataGuid, &psz, &pdata);
             if (SUCCEEDED(hrPxy) && psz >= 9 && pdata.enabled && pdata.pCtx) {
                 void* pExt = *(void* const*)pdata.pCtx;
+                bool isNative = false;
                 char modName[64] = {};
-                if (isNativeAmdAntiLag2Ext(pExt, modName, sizeof(modName))) {
+                if (isUsableAmdAntiLag2Ext(pExt, &isNative, modName, sizeof(modName))) {
                     g_mfg.al2NegCachedSc = nullptr;
                     g_mfg.al2NegProbeTick = 0;
                     static std::atomic<bool> sLoggedPxy{false};
                     if (!sLoggedPxy.exchange(true, std::memory_order_relaxed)) {
                         g_mfg.tele.onAntiLag2Detected();
                         if (g_mfg.log) {
-                            g_mfg.log("[RDNA-MLFG] MFG: Detected AMD Anti-Lag 2 PrivateData on proxySC (ctx=%p)!\n", pdata.pCtx);
+                            g_mfg.log("[RDNA-MLFG] MFG: Detected AMD Anti-Lag 2 PrivateData on proxySC (ctx=%p mod=%s)!\n",
+                                pdata.pCtx, modName[0] ? modName : "amdxc64.dll");
                         }
                     }
                     if (outSource) *outSource = Al2Source::ProxyScPrivData;
@@ -1578,8 +1595,16 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
     // Fallback 2: direct IAmdExtAntiLagApi from amdxc64.dll (protects games with SDK/driver Delag active without SwapChain PrivateData)
     if (allowDirectFallback) {
         if (void* directExt = acquireDirectAmdAntiLag2Ext()) {
+            bool isNative = false;
             char modName[64] = {};
-            if (isNativeAmdAntiLag2Ext(directExt, modName, sizeof(modName))) {
+            if (isUsableAmdAntiLag2Ext(directExt, &isNative, modName, sizeof(modName))) {
+                if (!isNative) {
+                    static std::atomic<bool> sLoggedOptiDir{false};
+                    if (!sLoggedOptiDir.exchange(true, std::memory_order_relaxed) && g_mfg.log) {
+                        g_mfg.log("[RDNA-MLFG] MFG: Using OptiScaler-hooked direct Anti-Lag 2 interface (ext=%p mod=%s) for G0/extra-frame keepalive\n",
+                            directExt, modName[0] ? modName : "unknown");
+                    }
+                }
                 if (outSource) *outSource = Al2Source::DirectFallback;
                 return directExt;
             }
@@ -1663,7 +1688,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.9.6-preview.1", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.9.6-preview.2", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -7854,8 +7879,18 @@ static HRESULT handleRealPresent(
     if (g_mfg.pacingDiagEnabled && fgActive) {
         diagRecordPresent(sc, ent.isGenerated ? 1 : 0, ent.mult);
     }
-    if (fgActive && ent.mult <= 2 && sc != g_mfg.al2NegCachedSc) {
-        resolveAmdAntiLag2Ext(sc, nullptr, false);
+    if (fgActive && ent.mult <= 2) {
+        if (ent.isGenerated && ent.mult == 2 && g_mfg.optiPluginHosted.load(std::memory_order_acquire)) {
+            Al2Source al2Src = Al2Source::None;
+            void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true);
+            if (al2Ext) {
+                // Under OptiScaler Anti-Lag 2, OptiScaler already advances Delag's slot on real frames;
+                // 0x0C + 0x04 keeps FG countdown alive without double-ticking Delag's 6-frame ring on G0!
+                markAmdAntiLag2ExtraSubFrame(al2Ext, al2Src);
+            }
+        } else if (sc != g_mfg.al2NegCachedSc) {
+            resolveAmdAntiLag2Ext(sc, nullptr, false);
+        }
     }
 
     LARGE_INTEGER r0{}, r1{};
