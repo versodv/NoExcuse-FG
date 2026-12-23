@@ -48,9 +48,10 @@ echo     3^) Use the NoExcuse-FG tab on the left to switch 2x-6x / Auto!
 echo =====================================================================
 echo.
 
-choice /C YN /N /M "Clean up temporary setup files (setup_shaders.ps1, tools_bin, this .bat)? [Y/N]: "
+choice /C YN /N /M "Clean up temporary setup files (setup_shaders.ps1, tools_bin, README, this .bat)? [Y/N]: "
 if errorlevel 2 goto :done
 if exist "%~dp0setup_shaders.ps1" del /f /q "%~dp0setup_shaders.ps1" >nul 2>&1
+if exist "%~dp0README_OptiScaler_Plugin.txt" del /f /q "%~dp0README_OptiScaler_Plugin.txt" >nul 2>&1
 if exist "%~dp0tools_bin" rmdir /s /q "%~dp0tools_bin" >nul 2>&1
 start "" /b cmd /c "timeout /t 1 /nobreak >nul & del /f /q ""%~f0"""
 exit /b 0
