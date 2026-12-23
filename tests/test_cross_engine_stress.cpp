@@ -2201,6 +2201,60 @@ static int case_3x_high_fps_async_off_fifo2_phase() {
     return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasLive3x || invCnt > 1 || suppCnt > 0 || stallCnt > 0) ? 31 : 0;
 }
 
+// =========================================================================
+// CASE 24: Cyberpunk 2077 2X No-HUDLess + Async=ON Pacing & Shadow Edge (Issue #7 RX 9060 XT)
+//   - Exercises 2X PSO_T50_CUSTOM (fixed v3d sign in detectNoHudlessPin / applyNoHudlessUiFix)
+//     and 2X GPU-phase alignment (ema2xG0LateMs) under moving high-contrast shadow/ground frames.
+// =========================================================================
+static int case_cp2077_2x_nohudless_shadow_pacing() {
+    writeIni("[Settings]\nFrameGenMode=2\nAutoVrrCap=2\nDisableHudless=1\nAntiGhostMfg=0\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+
+    std::vector<uint8_t> frameImg(W * H * 4);
+    bool presentFailed = false;
+    for (int f = 1; f <= 60 && !presentFailed; f++) {
+        // Bright concrete background + moving dark shadow rectangle (high-contrast shadow edge)
+        const uint32_t sx0 = 320u + (uint32_t)((f * 6) % 240);
+        const uint32_t sx1 = sx0 + 180u;
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const bool inShadow = (y >= 220u && y <= 500u && x >= sx0 && x <= sx1);
+                const uint8_t v = inShadow ? 28u : 220u;
+                const size_t idx = ((size_t)y * W + x) * 4u;
+                frameImg[idx + 0] = v; frameImg[idx + 1] = v; frameImg[idx + 2] = v; frameImg[idx + 3] = 255u;
+            }
+        }
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, frameImg); curBB->Release(); }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = true;
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) presentFailed = true;
+        Sleep(11); // ~80-90 Base FPS
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasPacer  = (log.find("Uniform 1/N AMD pacer hook ACTIVE") != std::string::npos);
+    const size_t stallCnt = countSubstr(log, "MFG-STALL");
+    printf("[CASE24 cp2077_2x_nohudless_shadow_pacing] fgCallbacks=%d pacer=%d stalls=%zu devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasPacer ? 1 : 0, stallCnt, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasPacer || stallCnt > 0) ? 32 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -2252,6 +2306,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "direct_sc_fgoff_pause_no_500ms_stall") == 0) return case_direct_sc_fgoff_pause_no_500ms_stall();
         if (strcmp(c, "ffx_sc_async_off_6x_no_g2r_clump") == 0) return case_ffx_sc_async_off_6x_no_g2r_clump();
         if (strcmp(c, "3x_high_fps_async_off_fifo2_phase") == 0) return case_3x_high_fps_async_off_fifo2_phase();
+        if (strcmp(c, "cp2077_2x_nohudless_shadow_pacing") == 0) return case_cp2077_2x_nohudless_shadow_pacing();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -2281,9 +2336,10 @@ int main(int argc, char** argv) {
         "3x_vrr_cap_no_inverted_phase_loop",
         "direct_sc_fgoff_pause_no_500ms_stall",
         "ffx_sc_async_off_6x_no_g2r_clump",
-        "3x_high_fps_async_off_fifo2_phase"
+        "3x_high_fps_async_off_fifo2_phase",
+        "cp2077_2x_nohudless_shadow_pacing"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (23 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (24 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

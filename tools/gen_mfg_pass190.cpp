@@ -291,7 +291,7 @@ half4 detectNoHudlessPin(
     float2 sp0 = unpackHalf2Safe(rawS0.x);
     float2 sp1 = unpackHalf2Safe(rawS1.x);
     float2 v3d = (ok0 && ok1) ? (sp0 - sp1)
-               : (ok0 ? (-2.0f * sp0) : (ok1 ? (2.0f * sp1) : fastVel(uv, flowScale, flowMinU, flowMaxU)));
+               : (ok0 ? (2.0f * sp0) : (ok1 ? (-2.0f * sp1) : fastVel(uv, flowScale, flowMinU, flowMaxU)));
     float v3dPx = length(v3d * imgDim);
 
     if (WaveActiveAllTrue(v3dPx < 1.1f)) {
@@ -597,7 +597,7 @@ float3 applyNoHudlessUiFix(
     float2 sp0 = unpackHalf2Safe(rs0.x);
     float2 sp1 = unpackHalf2Safe(rs1.x);
     bool coherent3d = ok0 && ok1 && (length((sp0 + sp1) * imgDim) < 3.0f);
-    float2 v3d = (ok0 && ok1) ? (sp0 - sp1) : (ok0 ? (-2.0f * sp0) : (ok1 ? (2.0f * sp1) : float2(0.0f, 0.0f)));
+    float2 v3d = (ok0 && ok1) ? (sp0 - sp1) : (ok0 ? (2.0f * sp0) : (ok1 ? (-2.0f * sp1) : float2(0.0f, 0.0f)));
     float v3dPx = length(v3d * imgDim);
     if (!WaveActiveAnyTrue(v3dPx > 2.5f)) return synthRgb;
     if (v3dPx <= 2.5f) return synthRgb;

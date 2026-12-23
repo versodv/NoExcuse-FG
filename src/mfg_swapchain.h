@@ -355,6 +355,9 @@ struct EngineState {
     UINT64                     paceFenceSeq = 0;
     std::atomic<float>         emaG0GpuLagMs{0.0f};
     std::atomic<float>         emaG1GpuLagMs{0.0f};
+    std::atomic<float>         ema2xG0LateMs{0.0f};
+    int64_t                    last2xG0PresentQpc = 0;
+    double                     last2xDtR2G0Ms = 0.0;
 
     // Timing state: baseDtMs is measured STRICTLY on Game Thread (ffxSC->Present), never polluted by Present sleeps!
     LARGE_INTEGER qpcFreq{};
@@ -1093,6 +1096,7 @@ static uint32_t handleAmdPacerHookImpl(
         g_mfg.pacerHitchStreak = 0;
         g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
         g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
+        g_mfg.ema2xG0LateMs.store(0.0f, std::memory_order_relaxed);
         *outDelay0 = 0;
         *outDelay1 = 0;
         g_mfg.amdBaseTicks.store(0, std::memory_order_release);
@@ -1136,6 +1140,7 @@ static uint32_t handleAmdPacerHookImpl(
         g_mfg.pacerLastMult = mult;
         g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
         g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
+        g_mfg.ema2xG0LateMs.store(0.0f, std::memory_order_relaxed);
         if (req == 1 && halfDelta > slowHalfThresh) {
             if (pRingAndCnt) {
                 pRingAndCnt[0] = 0;
@@ -1300,6 +1305,20 @@ static uint32_t handleAmdPacerHookImpl(
                 if (excessLag > 0.35) {
                     const double baseMsNow = (double)baseT / qpcMs;
                     const double addMs = std::min(excessLag * 0.25, std::min(0.60, baseMsNow * 0.04));
+                    phaseAddT = (int64_t)(addMs * qpcMs);
+                }
+            }
+        } else if (mult == 2 && qpcMs > 0.0) {
+            // 2X GPU-Phase Alignment: 99.0% forward drift can pin AMD's Presenter against m_interpolationFence,
+            // making G0 land at ~1.0*baseT and R clump onto G0 at ~0.3ms (zero *outDelay1 margin left).
+            // When R->G0 consistently exceeds G0->R while Presenter FIFO has headroom (fifo <= 2, origProxy < 3.5ms),
+            // gently nudge Presenter phase later so G0 lands right on GPU completion and R scans out at 0.5*baseT!
+            const bool hasPhaseRoom = (pacerFifoSize <= 2u) && (origProxyCur < 3.5f);
+            if (hasPhaseRoom) {
+                const double late2x = (double)g_mfg.ema2xG0LateMs.load(std::memory_order_relaxed);
+                if (late2x > 0.65) {
+                    const double baseMsNow = (double)baseT / qpcMs;
+                    const double addMs = std::min(late2x * 0.25, std::min(0.85, baseMsNow * 0.05));
                     phaseAddT = (int64_t)(addMs * qpcMs);
                 }
             }
@@ -1715,7 +1734,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.9.6-preview.3", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.9.6-preview.4", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1977,13 +1996,15 @@ static void onTeleFgConfigure(bool asyncW, bool hudless, bool rawHudless = false
     g_mfg.curAllowAsync.store(asyncW, std::memory_order_release);
     g_mfg.lastFgConfigureTick.store(GetTickCount64(), std::memory_order_release);
     bool prevRaw = g_mfg.rawHudlessAttached.exchange(rawHudless || hudless, std::memory_order_acq_rel);
-    if ((rawHudless || hudless) && !prevRaw && g_mfg.disableHudlessCfg.load(std::memory_order_relaxed) == 0) {
-        // Clean reset on HUDLESS-CHANGE (hudless=NULL -> non-NULL) so a previous OK or FALLBACK latch never leaks across transitions.
+    if ((rawHudless || hudless) && !prevRaw && g_mfg.disableHudlessCfg.load(std::memory_order_relaxed) == 0 &&
+        !g_mfg.hudlessGuardConfirmedGameplayTrip) {
+        // Clean reset on HUDLESS-CHANGE (hudless=NULL -> non-NULL) only if gameplay has NOT already confirmed a broken HUDLess.
+        // Once gameplay confirms broken HUDLess (hudlessGuardConfirmedGameplayTrip), keep autoDisableHudless latched across
+        // pause/settings menus so toggling RT/settings never re-attaches broken HUDLess for ~270 frames!
         g_mfg.autoDisableHudless.store(false, std::memory_order_release);
         g_mfg.hudlessGuardChecked = false;
         g_mfg.hudlessGuardBlackStreak = 0;
         g_mfg.hudlessGuardOkStreak = 0;
-        g_mfg.hudlessGuardConfirmedGameplayTrip = false;
         g_mfg.hudlessGuardProbeLogCount = 0;
         g_mfg.diagInspSeq = 0;
         g_mfg.diagInspLastDispatchSeq = 0;
@@ -2433,6 +2454,9 @@ static void releasePresentGpuResources() {
     g_mfg.emaHitchStreak = 0;
     g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
     g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
+    g_mfg.ema2xG0LateMs.store(0.0f, std::memory_order_relaxed);
+    g_mfg.last2xG0PresentQpc = 0;
+    g_mfg.last2xDtR2G0Ms = 0.0;
     g_mfg.haveRealTarget = false;
     g_mfg.realPresentTargetQpc = 0;
     g_mfg.realPresentMaxWaitMs = 0.0;
@@ -2531,6 +2555,9 @@ static inline bool isAntiGhostWanted() {
 
 static void onFgCreateFlags(uint32_t fgFlags) {
     g_mfg.fgCreateFlags.store(fgFlags, std::memory_order_release);
+}
+static inline uint32_t getFgCreateFlags() {
+    return g_mfg.fgCreateFlags.load(std::memory_order_acquire);
 }
 
 static void releaseDepthCaptureResources() {
@@ -4866,6 +4893,7 @@ static bool runDiagPass190Inspector(
                 const bool isReset = ((int)u[4] != 0);
                 const float maxFlow = f[19];
                 const bool hasRealGameplayMotion = (seq >= 180ULL && std::isfinite(maxFlow) && maxFlow > 0.0032f);
+                const bool hasActiveMotionNow    = (seq >= 14ULL  && std::isfinite(maxFlow) && maxFlow > 0.0050f);
                 const bool corruptVal        = (badValCnt >= 1u);
                 const bool exactZeroBroken   = (rgb1Any == 0u && uiLit >= 4u);
                 const bool mismatchBroken    = (uiLit >= 6u && (hiCnt >= 14u || midCnt >= 18u || (midCnt >= 14u && meanAbsDiff > 0.06f)));
@@ -4889,7 +4917,7 @@ static bool runDiagPass190Inspector(
                         g_mfg.hudlessGuardBlackStreak = 0;
                         g_mfg.hudlessGuardStatus.store(1, std::memory_order_release); // OK
                     }
-                } else if (brokenHudless && !isReset && hasRealGameplayMotion) {
+                } else if (brokenHudless && !isReset && (hasRealGameplayMotion || hasActiveMotionNow)) {
                     // Broken HUDLess detected during confirmed gameplay motion (exact-zero, NaN/Inf, stale/frozen buffer,
                     // or high/mid-level tonemap/content mismatch against presentColor).
                     g_mfg.hudlessGuardOkStreak = 0;
@@ -7969,6 +7997,7 @@ static HRESULT handleRealPresent(
 
     LARGE_INTEGER r0{}, r1{};
     QueryPerformanceCounter(&r0);
+    const int64_t prevRealQpcFor2x = g_mfg.lastRealFramePresentQpc.load(std::memory_order_acquire);
     if (!ent.isGenerated) {
         g_mfg.lastRealFramePresentQpc.store(r0.QuadPart, std::memory_order_release);
     }
@@ -8009,6 +8038,31 @@ static HRESULT handleRealPresent(
         g_mfg.tearingRetryCooldown.store(0, std::memory_order_relaxed);
     }
     QueryPerformanceCounter(&r1);
+    if (!directMode && fgActive && ent.mult == 2 && g_mfg.pacerHookActive && g_mfg.qpcFreq.QuadPart > 0) {
+        const double qpcMs2x = (double)g_mfg.qpcFreq.QuadPart / 1000.0;
+        if (ent.isGenerated) {
+            g_mfg.last2xG0PresentQpc = r0.QuadPart;
+            if (prevRealQpcFor2x > 0 && r0.QuadPart > prevRealQpcFor2x) {
+                const double dtR2G0 = double(r0.QuadPart - prevRealQpcFor2x) / qpcMs2x;
+                const float vrrW = g_mfg.atomicVrrWaitMs.load(std::memory_order_relaxed);
+                const double effR2G0 = (vrrW >= 0.5f) ? std::max(0.0, dtR2G0 - (double)vrrW) : dtR2G0;
+                g_mfg.last2xDtR2G0Ms = (effR2G0 >= 0.5 && effR2G0 <= 65.0) ? effR2G0 : 0.0;
+            } else {
+                g_mfg.last2xDtR2G0Ms = 0.0;
+            }
+        } else if (g_mfg.last2xG0PresentQpc > 0 && r0.QuadPart > g_mfg.last2xG0PresentQpc && g_mfg.last2xDtR2G0Ms > 0.0) {
+            const double dtG02R = double(r0.QuadPart - g_mfg.last2xG0PresentQpc) / qpcMs2x;
+            const double baseMs2x = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 4.0, 65.0);
+            if (dtG02R >= 0.05 && dtG02R <= 65.0 && (g_mfg.last2xDtR2G0Ms + dtG02R) <= baseMs2x * 1.45) {
+                const double asymMs = std::max(0.0, (g_mfg.last2xDtR2G0Ms - dtG02R) * 0.5);
+                const float prev = g_mfg.ema2xG0LateMs.load(std::memory_order_relaxed);
+                const float alpha = (asymMs < (double)prev) ? 0.35f : 0.20f;
+                g_mfg.ema2xG0LateMs.store(prev * (1.0f - alpha) + (float)asymMs * alpha, std::memory_order_relaxed);
+            }
+            g_mfg.last2xG0PresentQpc = 0;
+            g_mfg.last2xDtR2G0Ms = 0.0;
+        }
+    }
     const double gapLastToRealMs = (!ent.isGenerated && ent.mult >= 3 && g_mfg.lastGenLastPresentQpc > 0 && g_mfg.qpcFreq.QuadPart > 0)
         ? (1000.0 * double(r0.QuadPart - g_mfg.lastGenLastPresentQpc) / double(g_mfg.qpcFreq.QuadPart)) : -1.0;
     if (!directMode && !ent.isGenerated && ent.mult >= 3 && gapLastToRealMs >= 0.0 && g_mfg.pacerHookActive) {

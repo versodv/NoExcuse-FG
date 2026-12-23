@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.5.9.6-preview.3";
+static constexpr const char* kProductVersion = "1.5.9.6-preview.4";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -669,7 +669,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.9.6-preview.3 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.9.6-preview.4 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -1580,7 +1580,8 @@ static void maybeActivelyDetachBrokenHudless(ffxContext* context, uint64_t curFr
         asyncW = g_fgCfgCache.allowAsync;
     }
     ((ffxApiHeader*)cfgCopy)->pNext = nullptr;
-    if (g_cfgForceSync && cfgCopy[57] != 0) { cfgCopy[57] = 0; asyncW = false; }
+    if (g_cfgForceSync) { cfgCopy[57] = 0; asyncW = false; }
+    else                { cfgCopy[57] = asyncW ? 1 : 0; }
     if (g_cfgDebugPacingLines) *(uint32_t*)(cfgCopy + 112) |= 0x10u;
     memset(cfgCopy + 64, 0, 48); // Detach broken exact-zero HUDLessColor -> AMD uses presentColor!
     if (curFrameId != 0ULL) *(uint64_t*)(cfgCopy + 136) = curFrameId;
@@ -1987,32 +1988,35 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
         uint32_t origFlags = *(const uint32_t*)(raw + 112);
         if (scPtr) mfg::onConfigureSwapChain(scPtr);
         mfg::maybeTickHudlessSelfHeal(false);
-        bool modAsync   = (forceSync == 1 && asyncW);
-        bool modFlags   = (g_cfgDebugPacingLines && ((origFlags & 0x10u) == 0));
-        bool modHudless = (hudRes != nullptr) &&
-                          (g_cfgDisableHudless == 1 || (g_cfgDisableHudless == 0 && mfg::shouldAutoDisableHudless()));
+        bool modAsyncOff = (forceSync == 1 && asyncW);
+        bool modAsyncOn  = (forceSync == 0 && fgEn && !asyncW && mfg::isOptiPluginHosted() &&
+                            ((mfg::getFgCreateFlags() & 0x1u) != 0u));
+        bool effAsync    = (asyncW && !modAsyncOff) || modAsyncOn;
+        bool modFlags    = (g_cfgDebugPacingLines && ((origFlags & 0x10u) == 0));
+        bool modHudless  = (hudRes != nullptr) &&
+                           (g_cfgDisableHudless == 1 || (g_cfgDisableHudless == 0 && mfg::shouldAutoDisableHudless()));
         {
             std::lock_guard<std::mutex> clk(g_fgCfgCacheMtx);
             if (context && *context && fgEn && hudRes != nullptr) {
                 g_fgCfgCache.ctx = *context;
                 memcpy(g_fgCfgCache.cfg, raw, sizeof(g_fgCfgCache.cfg));
                 ((ffxApiHeader*)g_fgCfgCache.cfg)->pNext = nullptr;
-                g_fgCfgCache.allowAsync = asyncW && !modAsync;
+                g_fgCfgCache.allowAsync = effAsync;
                 g_fgCfgCache.valid = true;
             } else if (context && *context && g_fgCfgCache.ctx == *context && !fgEn) {
                 g_fgCfgCache.valid = false;
             }
         }
         mfg::onConfigureFg(fgEn, pCb != nullptr);
-        mfg::onTeleFgConfigure(asyncW && !modAsync, hudRes != nullptr && !modHudless, hudRes != nullptr);
+        mfg::onTeleFgConfigure(effAsync, hudRes != nullptr && !modHudless, hudRes != nullptr);
         int cIdx = g_cfgLogCount.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<int> sLastHudState{-1};
         const int curHudState = (fgEn && hudRes != nullptr) ? 1 : 0;
         const int prevHudState = sLastHudState.exchange(curHudState, std::memory_order_relaxed);
         const bool hudTransitioned = (prevHudState != -1 && prevHudState != curHudState);
         if (cIdx < 8 || hudTransitioned) {
-            logMsg("[RDNA-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d flags=0x%X sc=%p presentCb=%p hudless=%p onlyGen=%d forceSync=%d disableHudless=%d%s\n",
-                fgEn ? 1 : 0, asyncW ? 1 : 0, origFlags, scPtr, pCb, hudRes, onlyGen ? 1 : 0, forceSync, modHudless ? 1 : 0,
+            logMsg("[RDNA-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d%s flags=0x%X sc=%p presentCb=%p hudless=%p onlyGen=%d forceSync=%d disableHudless=%d%s\n",
+                fgEn ? 1 : 0, effAsync ? 1 : 0, modAsyncOn ? "(auto)" : "", origFlags, scPtr, pCb, hudRes, onlyGen ? 1 : 0, forceSync, modHudless ? 1 : 0,
                 hudTransitioned ? " [HUDLESS-CHANGE]" : "");
             if ((cIdx == 0 || hudTransitioned) && fgEn && hudRes) {
                 auto* hr = (ID3D12Resource*)hudRes;
@@ -2023,12 +2027,13 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
                     ffx[0], ffx[1], ffx[2], ffx[3], ffx[7], ffx[8]);
             }
         }
-        if (modAsync || modFlags || modHudless) {
+        if (modAsyncOff || modAsyncOn || modFlags || modHudless) {
             // Never const_cast caller descriptor (may reside in PAGE_READONLY memory or be shared across threads)
             // FfxConfigureDescFrameGeneration is 144 bytes (header 16 + fields up to frameID at +136..144)
             alignas(16) uint8_t cfgCopy[144];
             memcpy(cfgCopy, raw, sizeof(cfgCopy));
-            if (modAsync) cfgCopy[57] = 0;
+            if (modAsyncOff) cfgCopy[57] = 0;
+            else if (modAsyncOn) cfgCopy[57] = 1;
             if (modFlags) *(uint32_t*)(cfgCopy + 112) = (origFlags | 0x10u);
             if (modHudless) memset(cfgCopy + 64, 0, 48);
             if (fgCfgNode == desc) {

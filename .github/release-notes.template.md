@@ -1,24 +1,26 @@
-# NoExcuse-FG __TAG__ — `dev` Preview Build (Auto-HUDLess Guard, OptiScaler Save/TearFree & `nohud_post` Fix)
+# NoExcuse-FG __TAG__ — `dev` Preview Build (2x Shadow Artifact & Pacing Fix, Auto-HUDLess Guard & 3x Phase Fix)
 
 > [!NOTE]
-> **Pre-Release Preview (__TAG__ from `dev` vs stable `v1.5.9.5`):** Upgrades **`AUTO-HUDLESS-GUARD`** to automatically catch non-zero mismatched, stale/frozen, and corrupt HUDLess buffers (e.g., OptiScaler/AMDNR in *Cyberpunk 2077*), fixes a single-sided splat sign inversion in `pass190_nohud_post`, adds auto-save & `TearFree` persistence in the OptiScaler plugin tab, and includes all `preview.1–preview.2` Anti-Lag 2 & `3x` phase fixes. Fully reuses existing `v1.5.6–v1.5.9.5` local shader packs with zero recompilation wait. Stable users remain on `v1.5.9.5` (`Latest`) until preview testing completes.
+> **Pre-Release Preview (__TAG__ from `dev` vs stable `v1.5.9.5`):** Fixes **2x blocky shadow edge artifacts** (`detectNoHudlessPin` / `applyNoHudlessUiFix` single-sided splat sign inversion) and **2x late-G0 clumping stutter** (`ema2xG0LateMs` GPU-Phase Alignment) reported on RDNA 4 (`RX 9060 XT`) in *Cyberpunk 2077* (#7), keeps confirmed broken HUDLess latched across pause/RT toggles, auto-enables async compute under OptiScaler when supported, and includes all `preview.1–preview.3` fixes (`3x` high-FPS `fifo=2` phase recovery #3, OptiScaler Anti-Lag 2 keepalive & auto-save). Fully reuses existing `v1.5.6–v1.5.9.5` local shader packs with zero recompilation wait. Stable users remain on `v1.5.9.5` (`Latest`) until preview testing completes.
 
 ## What's New in __TAG__ (vs v1.5.9.5)
 
-### 1. Upgraded `AUTO-HUDLESS-GUARD` for Non-Zero Mismatch / Stale / Corrupt HUDLess (`src/mfg_swapchain.h`)
-- **Eliminated Early Static-Menu `OK` Latch:** `cleanHealthyHudless` now requires confirmed gameplay motion (`seq >= 180 && maxFlow > 0.0032f`, 3 consecutive clean samples) before locking `OK`, so static menus/warmup frames can no longer permanently disable the guard before gameplay begins.
-- **Expanded Broken-Buffer Metrics (`kDiagInspHlsl`):** Measures `midCnt` (`hudA >= 0.35`), `staleSameCnt` (`|rgb1 - rgb0| < 0.002` under active motion), `badValCnt` (`NaN`/`Inf`), and `meanAbsDiff` across the 5×5 grid, with dark-scene support (`uiLit >= 6`).
-- **Live Verification (*Cyberpunk 2077* + OptiScaler/AMDNR, RX 7800 XT `2560×1440` `6X`):** Automatically detected and detached broken non-zero mismatch HUDLess (`rgb1Any=25/25`, `hudAlpha>=0.99=23/25`, `maxFlow=0.0082`) → clean `presentColor` fallback (`Base 83.1 -> Out 488.6 FPS`, `0.48 ms` jitter, `2.30 ms` MLFG GPU).
+### 1. Fix 2x Blocky Shadow Artifacts in No-HUDLess Mode (`tools/gen_mfg_pass190.cpp`, #7)
+- Fixed the remaining single-sided splat sign inversion (`ok0 ? 2*sp0 : -2*sp1`) in `detectNoHudlessPin` and `applyNoHudlessUiFix` inside `pass190_t50` (`PSO_T50_CUSTOM`), matching the convention already fixed in `pass190_nohud_post`. Eliminates dark 8×4 wave-blocky artifacts around moving shadows over bright surfaces in *Cyberpunk 2077* (`HUDLessGuard=FALLBACK(presentColor)`).
 
-### 2. Fixed `pass190_nohud_post` Single-Sided Splat Sign Inversion (`tools/gen_mfg_pass190.cpp`)
-- Fixed inverted sign on single-sided splat fallback (`ok0 ? 2*sp0 : -2*sp1`) and target-pixel velocity continuity check (`tv3d = 2*sp0`) in `mlfi_pass190_nohud_post`, matching the `+2*splat0 = -2*splat1` convention used across `pass190_multi` and `exactVel`.
+### 2. Add 2x GPU-Phase Alignment to Eliminate 2x Clumping Stutter (`src/mfg_swapchain.h`, #7)
+- Added zero-extra-fence `2x` GPU-Phase Alignment (`ema2xG0LateMs` in `handleRealPresent` + `phaseAddT` in `pacerHook` when `mult == 2`, `pacerFifoSize <= 2`, and `origProxyCur < 3.5 ms`).
+- Prevents `0.990 * baseT` forward drift from pinning AMD's Presenter against `m_interpolationFence` (where `G0` arrived at `~1.0 * baseT` and `R` clumped at `~0.3 ms`), gently pulling Presenter phase back so `G0` and `R` scan out evenly at `0.5 * baseT` each.
+- Added isolated DX12 regression test **`CASE 24` (`cp2077_2x_nohudless_shadow_pacing`)**.
 
-### 3. OptiScaler Plugin Auto-Save & `TearFree` Persistence (`src/wrapper.cpp`, `src/mfg_swapchain.h`)
-- Automatically persists OptiScaler plugin tab changes via `api->SaveSettings(plugin)` once per frame on any setting change, writes `TearFree` to `rdna3_mlfg.ini`, and resets tearing retry state on `TearFree` `true -> false` transitions.
+### 3. Upgraded `AUTO-HUDLESS-GUARD` & OptiScaler Plugin Improvements (`src/mfg_swapchain.h`, `src/wrapper.cpp`)
+- **Gameplay-Confirmed Latch Persistence:** Once gameplay confirms a broken HUDLess buffer (`hudlessGuardConfirmedGameplayTrip`), keeps `autoDisableHudless` latched across pause/settings/RT toggles instead of re-attaching broken HUDLess for ~270 frames, and speeds up broken-HUDLess detection under active motion (`seq >= 14 && maxFlow > 0.0050f`).
+- **OptiScaler Auto-Async & Auto-Save:** Automatically enables `allowAsync` for OptiScaler-hosted contexts created with `allowAsyncWorkloads` (`ForceSyncPacing=0`), persists OptiScaler plugin tab changes & `TearFree` to `rdna3_mlfg.ini`, and ships updated `Setup_NoExcuse_FG_OptiScaler.bat`.
 
-### 4. Included from `preview.1–preview.2`
+### 4. Included from `preview.1–preview.3`
 - **OptiScaler v10+ `LowLatencyOutput = Anti-Lag 2 / Auto` `0x0C + 0x04` Keepalive (`2x–6x`):** Eliminates `70–150 ms` Delag stalls on OptiScaler-hosted Anti-Lag 2 interfaces.
-- **`3x` High-FPS / `fifo=2` Inverted-Phase Recovery & `CASE 23` Regression Test (#3).**
+- **`3x` High-FPS / `fifo=2` Inverted-Phase Recovery & `CASE 23` Regression Test (#3):** Fixes repeated `Detected inverted G0/R phase` / `Suppressed false-positive inverted-phase loop` on `fifo=1` (`size <= 2`) streams.
+- **Upgraded `AUTO-HUDLESS-GUARD` (`midCnt` / `staleSameCnt` / `badValCnt`) & `pass190_nohud_post` sign fix.**
 
 ---
 
@@ -26,8 +28,8 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.6-preview.3` | **AUDIT PASS** |
-| Synthetic DX12 GPU Suites | RDNA 3 `6x`, RDNA 2 `FAST`, Cross-Engine Stress (`23/23`), OptiScaler DLSSG (`36/36`) | **4/4 PASS** |
+| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.6-preview.4` | **AUDIT PASS** |
+| Synthetic DX12 GPU Suites | RDNA 3 `6x`, RDNA 2 `FAST`, Cross-Engine Stress (`24/24`), OptiScaler DLSSG (`36/36`) | **4/4 PASS** |
 
 ---
 

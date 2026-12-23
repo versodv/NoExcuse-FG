@@ -22,7 +22,7 @@ if not exist "%~dp0OptiScaler.ini" (
 )
 
 if not exist "%LOCALAPPDATA%\RDNA3-MLFG\fsr402_core.dll" (
-    echo [1/2] First-time setup: preparing local FSR 4.0.2 core and shader cache...
+    echo [1/3] First-time setup: preparing local FSR 4.0.2 core and shader cache...
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup_shaders.ps1"
     if errorlevel 1 (
         echo.
@@ -31,11 +31,43 @@ if not exist "%LOCALAPPDATA%\RDNA3-MLFG\fsr402_core.dll" (
         exit /b 1
     )
 ) else (
-    echo [1/2] Local FSR 4.0.2 core already installed in %%LOCALAPPDATA%%\RDNA3-MLFG\ [OK]
+    echo [1/3] Local FSR 4.0.2 core already installed in %%LOCALAPPDATA%%\RDNA3-MLFG\ [OK]
 )
 
 echo.
-echo [2/2] Plugin files verified:
+echo [2/3] Configuring OptiScaler.ini ^& plugin defaults...
+if exist "%~dp0OptiScaler.ini" (
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = '%~dp0OptiScaler.ini'; if (-not (Test-Path ($p + '.bak'))) { Copy-Item $p ($p + '.bak') -Force }; $lines = Get-Content $p; $inFsrfg = $false; $updated = $false; for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^\s*\[(.+)\]\s*$') { $inFsrfg = ($matches[1].Trim() -ieq 'FSRFG') } elseif ($inFsrfg -and $lines[$i] -match '^\s*Provider\s*=') { $lines[$i] = 'Provider = NoExcuse-FG'; $updated = $true; break } }; if (-not $updated) { $lines += ''; $lines += '[FSRFG]'; $lines += 'Provider = NoExcuse-FG' }; Set-Content -Path $p -Value $lines -Encoding UTF8"
+    if errorlevel 1 (
+        echo [WARN] Could not auto-update OptiScaler.ini; select Provider = NoExcuse-FG in OptiScaler menu.
+    ) else (
+        echo   - OptiScaler.ini: [FSRFG] Provider = NoExcuse-FG [OK] ^(backup: OptiScaler.ini.bak^)
+    )
+)
+
+if not exist "%~dp0OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" (
+    > "%~dp0OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" (
+        echo [Settings]
+        echo ConfigVersion=158
+        echo FrameGenMode=3
+        echo FrameGenMultiplier=3
+        echo AutoVrrCap=1
+        echo ManualVrrHz=144
+        echo DfgAuto=1
+        echo DfgTargetFps=180
+        echo OverlayTheme=crimson
+        echo DepthAwareMfg=0
+        echo FgGuardMfg=0
+        echo AntiGhostMfg=0
+        echo TearFree=0
+        echo NeuralScale=100
+        echo DisableHudless=0
+    )
+    echo   - Created default rdna3_mlfg.ini ^(Auto-HUDLess Guard enabled^) [OK]
+)
+
+echo.
+echo [3/3] Plugin files verified:
 echo   - OptiScaler\custom\NoExcuse-FG\ffx_fg\amd_fidelityfx_framegeneration_dx12.dll
 echo   - OptiScaler\custom\NoExcuse-FG\dlssg\amd_fidelityfx_framegeneration_dx12.dll
 echo.
