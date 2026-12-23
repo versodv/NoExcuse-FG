@@ -1,0 +1,228 @@
+name: Issue Log Guard
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  check-log:
+    if: github.event_name == 'issues' || github.event_name == 'issue_comment'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate diagnostic log attachment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const LABEL_NAME = "needs-log";
+            const LABEL_COLOR = "fbca04";
+            const LABEL_DESC = "Waiting for diagnostic log (COLLECT LOG / rdna_mlfg.log)";
+            const MARKER = "<!-- noexcuse-log-guard -->";
+
+            const { owner, repo } = context.repo;
+            const issue = context.payload.issue;
+            if (!issue || issue.pull_request) return;
+
+            // Skip bot comments to avoid loops
+            if (context.eventName === "issue_comment") {
+              const sender = context.payload.comment?.user;
+              if (!sender || sender.type === "Bot") return;
+            }
+
+            const labelNames = (issue.labels || []).map(l => (typeof l === "string" ? l : l.name).toLowerCase());
+            const title = issue.title || "";
+            const isTrackedType =
+              labelNames.includes("bug") ||
+              labelNames.includes("rdna4") ||
+              /^\[(bug|rdna 4 test)\]/i.test(title);
+
+            if (!isTrackedType) return;
+
+            // On comments, only act if the issue is currently waiting for a log
+            if (context.eventName === "issue_comment" && !labelNames.includes(LABEL_NAME)) {
+              return;
+            }
+
+            function hasValidLog(text) {
+              if (!text || typeof text !== "string") return false;
+
+              // 1. GitHub file attachment URL (strictly /files/, NOT image /assets/)
+              if (/https:\/\/github\.com\/user-attachments\/files\//i.test(text)) return true;
+
+              // 2. Markdown link or URL to a log/archive file
+              if (/\[[^\]]+\]\(https?:\/\/[^)]+\.(zip|txt|log|ini)(\?[^)]*)?\)/i.test(text)) return true;
+
+              // 3. Common paste / file-share hosts
+              if (/https?:\/\/(pastebin\.com|gist\.github\.com|hastebin\.com|rentry\.co|dpaste\.org|drive\.google\.com|mega\.nz|pixeldrain\.com)\//i.test(text)) {
+                return true;
+              }
+
+              // 4. Pasted actual NoExcuse-FG / MLFG log content (requires length + >=2 real log tokens)
+              if (text.length >= 120) {
+                const tokens = [
+                  /\[RDNA-MLFG\]/i,
+                  /FrameGenMultiplier\s*=/i,
+                  /NoExcuse\s+v\d+\.\d+/i,
+                  /Presents\s*[:=]\s*\d+/i,
+                  /FgDispatches\s*[:=]\s*\d+/i,
+                  /amdxc64\.dll/i,
+                  /SwapChain Path/i,
+                  /HUDLessGuard/i,
+                  /DeviceRemoved/i,
+                  /MLFG GPU/i,
+                  /NoExcuse_Diag_/i,
+                  /mlfg_log_\d{8}_\d{6}/i
+                ];
+                let hits = 0;
+                for (const rx of tokens) {
+                  if (rx.test(text)) hits++;
+                }
+                if (hits >= 2) return true;
+              }
+
+              return false;
+            }
+
+            async function ensureLabelExists() {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name: LABEL_NAME });
+              } catch (e) {
+                if (e.status === 404) {
+                  await github.rest.issues.createLabel({
+                    owner,
+                    repo,
+                    name: LABEL_NAME,
+                    color: LABEL_COLOR,
+                    description: LABEL_DESC
+                  });
+                }
+              }
+            }
+
+            // Check issue body first, then non-bot comments
+            let logFound = hasValidLog(issue.body || "");
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: issue.number,
+              per_page: 100
+            });
+
+            let hasGuardComment = false;
+            for (const c of comments) {
+              if ((c.body || "").includes(MARKER)) {
+                hasGuardComment = true;
+              }
+              if (c.user?.type !== "Bot" && hasValidLog(c.body || "")) {
+                logFound = true;
+              }
+            }
+
+            const hasNeedsLogLabel = labelNames.includes(LABEL_NAME);
+
+            if (logFound) {
+              if (hasNeedsLogLabel) {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  name: LABEL_NAME
+                });
+                if (context.eventName === "issue_comment" || hasGuardComment) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: "Thanks for attaching the diagnostic log! The `needs-log` label has been removed."
+                  });
+                }
+              }
+              return;
+            }
+
+            // No valid log found
+            if (!hasNeedsLogLabel) {
+              await ensureLabelExists();
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: issue.number,
+                labels: [LABEL_NAME]
+              });
+            }
+
+            if (!hasGuardComment) {
+              const msg = [
+                MARKER,
+                "### Diagnostic Log Required",
+                "",
+                "A valid diagnostic log was not detected in this report (screenshots alone or placeholder text cannot be used to diagnose pacing, HUDLess, or shader issues).",
+                "",
+                "Please attach one of the following by editing your issue or replying below:",
+                "1. **Preferred (in-game):** Press **`[Home]` -> `[F6] COLLECT LOG`** and drag & drop the generated **`NoExcuse_Diag_*.zip`** or **`mlfg_log_YYYYMMDD_HHMMSS.txt`** file.",
+                "2. **If the game crashes or the overlay cannot open:** Attach **`rdna_mlfg.log`** and **`rdna3_mlfg.ini`** from your game folder.",
+                "",
+                "Once a valid log is attached, the `needs-log` label will be removed automatically. Issues without a log are automatically closed after **7 days**."
+              ].join("\n");
+
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issue.number,
+                body: msg
+              });
+            }
+
+  close-stale-no-log:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close needs-log issues older than 7 days
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const LABEL_NAME = "needs-log";
+            const DAYS = 7;
+            const cutoffMs = Date.now() - DAYS * 24 * 60 * 60 * 1000;
+            const { owner, repo } = context.repo;
+
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: "open",
+              labels: LABEL_NAME,
+              per_page: 100
+            });
+
+            for (const issue of issues) {
+              if (issue.pull_request) continue;
+              const updatedMs = Date.parse(issue.updated_at);
+              if (Number.isNaN(updatedMs) || updatedMs > cutoffMs) continue;
+
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issue.number,
+                body: [
+                  "<!-- noexcuse-log-guard-close -->",
+                  `Closing this issue automatically because no diagnostic log (\`NoExcuse_Diag_*.zip\`, \`mlfg_log_*.txt\`, or \`rdna_mlfg.log\`) was attached within **${DAYS} days**.`,
+                  "",
+                  "If you are still experiencing this issue, please attach your log file and open a new report (or reply here to request a reopen)."
+                ].join("\n")
+              });
+
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: issue.number,
+                state: "closed",
+                state_reason: "not_planned"
+              });
+            }
