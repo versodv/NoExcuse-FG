@@ -2149,6 +2149,58 @@ static int case_ffx_sc_async_off_6x_no_g2r_clump() {
     return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasLive6x || hasStall || hasInv) ? 30 : 0;
 }
 
+// =========================================================================
+// CASE 23: FFX-SC Async=OFF + High-FPS 3X (~90 Base FPS, rem < 8ms) + FG OFF->ON Toggle (Issue #3 Pragmata RX 9060 XT)
+//   - Verifies that 3X at ~90 Base FPS (rem = 7.0-7.9ms < 8.0ms) with Async=OFF + HUDLess=YES + FIFO depth=2
+//     never gets stuck in an inverted-phase loop or false-positive suppression after mode/menu transitions.
+// =========================================================================
+static int case_3x_high_fps_async_off_fifo2_phase() {
+    writeIni("[Settings]\nFrameGenMode=3\nAutoVrrCap=2\nAntiGhostMfg=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R10G10B10A2_UNORM, FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* hudless = env.mkTex(W, H, DXGI_FORMAT_R10G10B10A2_UNORM);
+    std::vector<uint32_t> fill10(W * H, (512u) | (512u << 10) | (512u << 20) | (3u << 30));
+    env.uploadBytes(hudless, W, H, 4, D3D12_RESOURCE_STATE_COMMON, fill10.data());
+
+    bool presentFailed = false;
+    auto runFrame = [&](int f, bool fgOn, bool reset) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadBytes(curBB, W, H, 4, D3D12_RESOURCE_STATE_PRESENT, fill10.data()); curBB->Release(); }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = fgOn ? (void*)commonFgCb : nullptr;
+        cfg.frameGenerationEnabled = fgOn;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = mkRes(hudless, W, H, FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM, 0, FFX_API_RESOURCE_STATE_COMMON);
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        if (fgOn) dispatchPrep(env, f, W, H, d, mv, W, H, reset);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) presentFailed = true;
+        Sleep(9); // ~90-100 Base FPS (rem ~ 6.7-7.4 ms < 8.0 ms in 3X!)
+    };
+
+    for (int f = 1; f <= 25 && !presentFailed; f++) runFrame(f, true, f == 1);
+    for (int f = 26; f <= 30 && !presentFailed; f++) runFrame(f, false, false);
+    for (int f = 31; f <= 60 && !presentFailed; f++) runFrame(f, true, f == 31);
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    hudless->Release(); d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasLive3x   = (log.find("MFG LIVE 3x") != std::string::npos);
+    const size_t invCnt    = countSubstr(log, "Detected inverted G0/R phase");
+    const size_t suppCnt   = countSubstr(log, "Suppressed false-positive inverted-phase loop");
+    const size_t stallCnt  = countSubstr(log, "MFG-STALL");
+    printf("[CASE23 3x_high_fps_async_off_fifo2_phase] fgCallbacks=%d live3x=%d inv=%zu supp=%zu stalls=%zu devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasLive3x ? 1 : 0, invCnt, suppCnt, stallCnt, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasLive3x || invCnt > 1 || suppCnt > 0 || stallCnt > 0) ? 31 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -2199,6 +2251,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "3x_vrr_cap_no_inverted_phase_loop") == 0) return case_3x_vrr_cap_no_inverted_phase_loop();
         if (strcmp(c, "direct_sc_fgoff_pause_no_500ms_stall") == 0) return case_direct_sc_fgoff_pause_no_500ms_stall();
         if (strcmp(c, "ffx_sc_async_off_6x_no_g2r_clump") == 0) return case_ffx_sc_async_off_6x_no_g2r_clump();
+        if (strcmp(c, "3x_high_fps_async_off_fifo2_phase") == 0) return case_3x_high_fps_async_off_fifo2_phase();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -2227,9 +2280,10 @@ int main(int argc, char** argv) {
         "direct_sc_reset1_double_real_4x",
         "3x_vrr_cap_no_inverted_phase_loop",
         "direct_sc_fgoff_pause_no_500ms_stall",
-        "ffx_sc_async_off_6x_no_g2r_clump"
+        "ffx_sc_async_off_6x_no_g2r_clump",
+        "3x_high_fps_async_off_fifo2_phase"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (22 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (23 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

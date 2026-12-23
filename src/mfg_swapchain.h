@@ -446,7 +446,10 @@ struct EngineState {
     std::atomic<uint64_t> pacerPhaseFixCount{0};
     double            lastGenDtR2G0Ms = 0.0;
     double            lastGenRemMs    = 0.0;
+    double            lastGenBaseMs   = 0.0;
     double            lastGenSubDtMs  = 0.0;
+    double            lastGenAmdStepMs = 0.0;
+    double            lastRealGapG2RMs = -1.0;
     int               lastGenMult     = 0;
     int               phaseInvertStreak = 0;
     bool              phaseSkipNextGen  = false;
@@ -1660,7 +1663,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.9.5", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.9.6-preview.1", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1989,6 +1992,7 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
         g_mfg.phaseInvertStreak = 0;
+        g_mfg.lastRealGapG2RMs = -1.0;
         g_mfg.fifoSyncCooldown = 0;
         g_mfg.fifoSyncFullScan = false;
         g_mfg.emaHitchStreak = 0;
@@ -7310,21 +7314,27 @@ static HRESULT handleRealPresent(
             if (g_mfg.phaseSkipNextGen && g_mfg.presentQueueFifo.front().isGenerated) {
                 // Self-heal inverted G0/R FIFO phase in 1 frame WITHOUT shifting extraRing 1 base frame behind G0:
                 // Prev call was AMD's G0(k) (popped {false, k-1}); THIS call is AMD's R(k), while front() is {true, k}, {false, k}.
-                // On HUD-Fix deep-FIFO titles, discard ONLY the single inverted {true, k}/{false, k} pair so live
-                // buffered pairs are preserved; on non-HUD-Fix games, drain down to <= 2 as in v1.5.6.
+                // Only discard a stale {true, false} pair when >= 2 pairs (>= 4 entries) are buffered!
+                // When size <= 2 (typical 1-pair FIFO on Async=OFF titles like Pragmata), popping both entries
+                // empties the FIFO to 0 so the immediately-following G0(k+1) hits an empty queue, runs CASE 2,
+                // and immediately re-inverts the stream (and trips phaseFixEmptyFollowup!). Leaving the single
+                // {true, false} pair intact lets R(k) run CASE 2 and G0(k+1) immediately pop {true} in-phase!
                 g_mfg.phaseSkipNextGen = false;
                 g_mfg.phaseFixJustApplied = true;
                 g_mfg.phaseFixEmptyFollowup = false;
                 g_mfg.phaseFixVerifyBursts = 8;
-                g_mfg.presentQueueFifo.pop_front();
-                if (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated) {
+                g_mfg.lastRealGapG2RMs = -1.0;
+                if (g_mfg.presentQueueFifo.size() >= 4) {
                     g_mfg.presentQueueFifo.pop_front();
-                }
-                if (!hudFixWanted()) {
-                    while (g_mfg.presentQueueFifo.size() > 2 && g_mfg.presentQueueFifo.front().isGenerated) {
+                    if (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated) {
                         g_mfg.presentQueueFifo.pop_front();
-                        if (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated) {
+                    }
+                    if (!hudFixWanted()) {
+                        while (g_mfg.presentQueueFifo.size() > 2 && g_mfg.presentQueueFifo.front().isGenerated) {
                             g_mfg.presentQueueFifo.pop_front();
+                            if (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated) {
+                                g_mfg.presentQueueFifo.pop_front();
+                            }
                         }
                     }
                 }
@@ -7443,7 +7453,10 @@ static HRESULT handleRealPresent(
                 const int64_t minRemTicks     = std::max<int64_t>(
                     (int64_t)(2.0 * qpcMs),
                     (int64_t)(ent.extraCnt + 1) * (int64_t)(1.15 * qpcMs));
-                if (dtR2G0Ticks > amdStep + lateMarginTicks && amdBase > dtR2G0Ticks + minRemTicks) {
+                const bool likelyInverted = (g_mfg.phaseInvertStreak > 0) ||
+                                            (g_mfg.lastRealGapG2RMs >= 0.0 && g_mfg.lastRealGapG2RMs < 0.90 &&
+                                             dtR2G0Ticks >= (amdD1 * 72LL) / 100LL);
+                if (!likelyInverted && dtR2G0Ticks > amdStep + lateMarginTicks && amdBase > dtR2G0Ticks + minRemTicks) {
                     const int64_t remToRealTicks = amdBase - dtR2G0Ticks;
                     if (remToRealTicks < effD1) {
                         effD1 = remToRealTicks;
@@ -7707,13 +7720,16 @@ static HRESULT handleRealPresent(
                 g_mfg.directHaveRealTarget = true;
             }
 
-            const double remMs    = (qpcMs > 0.0) ? ((double)amdD1 / qpcMs) : 0.0;
-            const double baseMs   = (qpcMs > 0.0) ? ((double)amdBase / qpcMs) : 0.0;
-            const double dtR2G0Ms = (prevR > 0 && qpcMs > 0.0) ? (double(enterQpc.QuadPart - prevR) / qpcMs) : dtSincePrevRealMs;
-            g_mfg.lastGenDtR2G0Ms = dtR2G0Ms;
-            g_mfg.lastGenRemMs    = remMs;
-            g_mfg.lastGenSubDtMs  = subDtMs;
-            g_mfg.lastGenMult     = mult;
+            const double remMs     = (qpcMs > 0.0) ? ((double)amdD1 / qpcMs) : 0.0;
+            const double baseMs    = (qpcMs > 0.0) ? ((double)amdBase / qpcMs) : 0.0;
+            const double amdStepMs = (qpcMs > 0.0) ? ((double)amdStep / qpcMs) : 0.0;
+            const double dtR2G0Ms  = (prevR > 0 && qpcMs > 0.0) ? (double(enterQpc.QuadPart - prevR) / qpcMs) : dtSincePrevRealMs;
+            g_mfg.lastGenDtR2G0Ms  = dtR2G0Ms;
+            g_mfg.lastGenRemMs     = remMs;
+            g_mfg.lastGenBaseMs    = baseMs;
+            g_mfg.lastGenSubDtMs   = subDtMs;
+            g_mfg.lastGenAmdStepMs = amdStepMs;
+            g_mfg.lastGenMult      = mult;
             if (g_mfg.phaseFixVerifyBursts > 0)      --g_mfg.phaseFixVerifyBursts;
             if (g_mfg.phaseInvertSuppressBursts > 0) --g_mfg.phaseInvertSuppressBursts;
 
@@ -7874,18 +7890,22 @@ static HRESULT handleRealPresent(
     const double gapLastToRealMs = (!ent.isGenerated && ent.mult >= 3 && g_mfg.lastGenLastPresentQpc > 0 && g_mfg.qpcFreq.QuadPart > 0)
         ? (1000.0 * double(r0.QuadPart - g_mfg.lastGenLastPresentQpc) / double(g_mfg.qpcFreq.QuadPart)) : -1.0;
     if (!directMode && !ent.isGenerated && ent.mult >= 3 && gapLastToRealMs >= 0.0 && g_mfg.pacerHookActive) {
+        g_mfg.lastRealGapG2RMs = gapLastToRealMs;
         // Presenter-thread-local inverted-phase detector:
         // If G0/R ever invert (e.g. after a loading stall or reset frame), CASE 1 mistakenly runs on R after AMD's
         // full *outDelay1 sleep (dtR2G0 >= 0.72 * rem) and AMD's next G0 arrives immediately (< 0.90ms -> gapG2R < 0.90ms).
         // Under VRR / Target FPS cap in 3x (e.g. 180 FPS target or 144Hz manual cap), normal in-phase frames also sleep
         // vrrWaitMs before G0, making raw dtR2G0 ~ rem and gapG2R < 0.90ms. Subtract active VRR wait and verify that any
         // phaseSkipNextGen actually heals the phase (circuit-breaker prevents infinite 2-frame skip + pacerReset=2 loops!).
+        // Use un-tightened amdStepMs and 3x-aware rem floor (>= 5.0ms, base >= 8.0ms) so high-FPS 3x (85-100 Base FPS,
+        // where rem = 6.7-7.9ms < 8.0ms) still detects and self-heals true G0/R inversion in 1 frame!
         const float vrrWaitNow = g_mfg.atomicVrrWaitMs.load(std::memory_order_relaxed);
         const double effDtR2G0Ms = (vrrWaitNow >= 0.5f)
             ? std::max(0.0, g_mfg.lastGenDtR2G0Ms - (double)vrrWaitNow)
             : g_mfg.lastGenDtR2G0Ms;
-        const bool invertedSig = (g_mfg.lastGenMult >= 3) && (g_mfg.lastGenSubDtMs >= 2.0) &&
-                                 (g_mfg.lastGenRemMs >= 8.0) &&
+        const double refStepMs = (g_mfg.lastGenAmdStepMs > 0.0) ? g_mfg.lastGenAmdStepMs : g_mfg.lastGenSubDtMs;
+        const bool invertedSig = (g_mfg.lastGenMult >= 3) && (refStepMs >= 1.8) &&
+                                 (g_mfg.lastGenRemMs >= 5.0) && (g_mfg.lastGenBaseMs >= 8.0) &&
                                  (effDtR2G0Ms >= g_mfg.lastGenRemMs * 0.72) &&
                                  (gapLastToRealMs < 0.90);
         if (invertedSig) {
