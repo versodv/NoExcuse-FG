@@ -7,7 +7,8 @@ body:
     attributes:
       value: |
         Thank you for reporting an issue!
-        Please press **`[F6]`** (or **`Home -> COLLECT LOG [ENTER]`**) in-game (saved next to the game `.exe` as `mlfg_log_YYYYMMDD_HHMMSS.txt`) and attach that file below. If the overlay cannot be opened (crash / black screen), attach **`rdna_mlfg.log`** and **`rdna3_mlfg.ini`** from the game folder instead. User profile paths inside `mlfg_log_*.txt` are automatically replaced with `%USERPROFILE%`.
+        **A diagnostic log is required for all bug reports.** Please press **`[F6]`** (or **`Home -> COLLECT LOG [ENTER]`**) in-game and attach the generated **`NoExcuse_Diag_*.zip`** or **`mlfg_log_YYYYMMDD_HHMMSS.txt`** below. If the overlay cannot be opened (crash / black screen), attach **`rdna_mlfg.log`** and **`rdna3_mlfg.ini`** from the game folder instead. User profile paths are automatically sanitized as `%USERPROFILE%`.
+        > Reports submitted without a real log attachment are automatically labeled `needs-log` and closed after 7 days.
   - type: input
     id: version
     attributes:
@@ -84,8 +85,8 @@ body:
   - type: textarea
     id: log_file
     attributes:
-      label: Attached Log File (mlfg_log_YYYYMMDD_HHMMSS.txt or rdna_mlfg.log)
-      description: Drag & drop `mlfg_log_YYYYMMDD_HHMMSS.txt` (generated via `[F6]` / `Home -> COLLECT LOG`) here, or attach `rdna_mlfg.log` + `rdna3_mlfg.ini` if the overlay could not be opened.
-      placeholder: Drag & drop mlfg_log_YYYYMMDD_HHMMSS.txt (or rdna_mlfg.log) here...
+      label: Attached Log File (REQUIRED — NoExcuse_Diag_*.zip, mlfg_log_*.txt, or rdna_mlfg.log)
+      description: Drag & drop `NoExcuse_Diag_*.zip` or `mlfg_log_YYYYMMDD_HHMMSS.txt` (generated via `[F6]` / `Home -> COLLECT LOG`) here, or attach `rdna_mlfg.log` + `rdna3_mlfg.ini` if the overlay could not be opened. Placeholder text (e.g. "none" / "g") will trigger the `needs-log` guard.
+      placeholder: Drag & drop NoExcuse_Diag_*.zip, mlfg_log_YYYYMMDD_HHMMSS.txt, or rdna_mlfg.log here...
     validations:
       required: true

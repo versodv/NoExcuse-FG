@@ -6,7 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping test **RDNA 4 Native FP8 (MFG-Only)**! Please run the game, press **`[F6]`** (or **`[Home] -> COLLECT LOG [ENTER]`**), and attach the generated **`mlfg_log_YYYYMMDD_HHMMSS.txt`** below. If the game crashes or shows a black screen before the overlay appears, attach **`rdna_mlfg.log`** and **`rdna3_mlfg.ini`** from the game folder instead.
+        Thanks for helping test **RDNA 4 Native FP8 (MFG-Only)**! **A diagnostic log is required.** Please run the game, press **`[F6]`** (or **`[Home] -> COLLECT LOG [ENTER]`**), and attach the generated **`NoExcuse_Diag_*.zip`** or **`mlfg_log_YYYYMMDD_HHMMSS.txt`** below. If the game crashes or shows a black screen before the overlay appears, attach **`rdna_mlfg.log`** and **`rdna3_mlfg.ini`** from the game folder instead.
+        > Reports submitted without a real log attachment are automatically labeled `needs-log` and closed after 7 days.
 
   - type: dropdown
     id: gpu
@@ -106,7 +107,7 @@ body:
   - type: textarea
     id: log_snapshot
     attributes:
-      label: Log Snapshot (mlfg_log_YYYYMMDD_HHMMSS.txt or rdna_mlfg.log)
-      description: Attach or paste `mlfg_log_YYYYMMDD_HHMMSS.txt` (from `[F6]` / `Home -> COLLECT LOG`), or `rdna_mlfg.log` + `rdna3_mlfg.ini` if the overlay could not be opened. User paths are automatically sanitized as `%USERPROFILE%`.
+      label: Log Snapshot (REQUIRED — NoExcuse_Diag_*.zip, mlfg_log_*.txt, or rdna_mlfg.log)
+      description: Attach `NoExcuse_Diag_*.zip` or `mlfg_log_YYYYMMDD_HHMMSS.txt` (from `[F6]` / `Home -> COLLECT LOG`), or `rdna_mlfg.log` + `rdna3_mlfg.ini` if the overlay could not be opened. User paths are automatically sanitized as `%USERPROFILE%`.
     validations:
-      required: false
+      required: true
