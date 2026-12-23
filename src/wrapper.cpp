@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.5.9.6-preview.2";
+static constexpr const char* kProductVersion = "1.5.9.6-preview.3";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -669,7 +669,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.9.6-preview.2 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.9.6-preview.3 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -2339,8 +2339,9 @@ static void optiFgDrawTab(void*) {
     }
 
     if (OPTI_API_HAS(api, Spacing)) api->Spacing();
-    if (OPTI_API_HAS(api, Button) && api->Button("Save Settings##ne_fg_save")) {
-        if (OPTI_API_HAS(api, SaveSettings)) api->SaveSettings(plugin);
+    const bool clickedSave = OPTI_API_HAS(api, Button) && api->Button("Save Settings##ne_fg_save");
+    if ((changed || clickedSave) && OPTI_API_HAS(api, SaveSettings)) {
+        api->SaveSettings(plugin);
     }
 }
 

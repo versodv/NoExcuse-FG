@@ -4580,7 +4580,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     float2 flowMaxU   = max(flowMinU, (flowDim - 0.5f) * flowInvTex);
 
     float2 v3d = bothSplat ? (sp0 - sp1)
-               : (ok0 ? (-2.0f * sp0) : (ok1 ? (2.0f * sp1) : fastVel(uv, flowScale, flowMinU, flowMaxU)));
+               : (ok0 ? (2.0f * sp0) : (ok1 ? (-2.0f * sp1) : fastVel(uv, flowScale, flowMinU, flowMaxU)));
     float v3dPx = length(v3d * imgDim);
 
     // 1. Instant static-camera wave early-out (0 RGB/UAV reads on 99.5% of static menus; snaps isolated 2D cursor to crisp rgb1!)
@@ -4799,7 +4799,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                             int2 tc0 = clamp(int2(floor(pTgt * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
                             uint2 trs0 = r_input_packed_splatted0to05.Load(int3(tc0, 0));
                             bool tok = (trs0.x != 2080340991u && trs0.y >= 1u);
-                            float2 tv3d = tok ? (-2.0f * unpackHalf2Safe(trs0.x)) : v3d;
+                            float2 tv3d = tok ? (2.0f * unpackHalf2Safe(trs0.x)) : v3d;
                             bool tgtIsHud = (!tok || length((tv3d - v3d) * imgDim) > mvContThr);
                             if (!tgtIsHud) {
                                 float3 t0 = r_input_rgb0.SampleLevel(g_sampler_linear, pTgt, 0.0f).rgb;
