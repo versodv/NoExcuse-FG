@@ -768,8 +768,15 @@ struct EngineState {
     ID3D12DescriptorHeap* depthHeap = nullptr;
     UINT                 depthDescInc = 0;
     uint32_t             depthSliceSeq = 0;
-    static constexpr int DEPTH_RING_SLOTS = 4;
+    static constexpr int DEPTH_RING_SLOTS = 8;
     ID3D12Resource*      depthRing[DEPTH_RING_SLOTS] = {};
+    uint64_t             depthSlotFrameId[DEPTH_RING_SLOTS] = {};
+    uint64_t             depthSlotPrevFrameId[DEPTH_RING_SLOTS] = {};
+    int                  depthSlotPrevIdx[DEPTH_RING_SLOTS] = {-1,-1,-1,-1,-1,-1,-1,-1};
+    bool                 depthSlotReset[DEPTH_RING_SLOTS] = {};
+    bool                 depthSlotValid[DEPTH_RING_SLOTS] = {};
+    uint64_t             depthLastPrepFrameId = 0;
+    uint64_t             curDispatchFrameId = 0;
     uint32_t             depthW = 0;
     uint32_t             depthH = 0;
     uint32_t             depthWriteSeq = 0;
@@ -1794,7 +1801,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.9.6-preview.5", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.9.6-preview.6", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -2620,11 +2627,23 @@ static inline uint32_t getFgCreateFlags() {
     return g_mfg.fgCreateFlags.load(std::memory_order_acquire);
 }
 
-static void releaseDepthCaptureResources() {
-    std::lock_guard<std::mutex> lk(g_mfg.depthMtx);
+static void clearDepthRingMetaLocked() {
     g_mfg.depthValidFrames.store(0, std::memory_order_release);
     g_mfg.depthCurSlot.store(-1, std::memory_order_release);
     g_mfg.depthPrevSlot.store(-1, std::memory_order_release);
+    g_mfg.depthLastPrepFrameId = 0;
+    for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
+        g_mfg.depthSlotFrameId[i] = 0;
+        g_mfg.depthSlotPrevFrameId[i] = 0;
+        g_mfg.depthSlotPrevIdx[i] = -1;
+        g_mfg.depthSlotReset[i] = false;
+        g_mfg.depthSlotValid[i] = false;
+    }
+}
+
+static void releaseDepthCaptureResources() {
+    std::lock_guard<std::mutex> lk(g_mfg.depthMtx);
+    clearDepthRingMetaLocked();
     for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
         if (g_mfg.depthRing[i]) { g_mfg.depthRing[i]->Release(); g_mfg.depthRing[i] = nullptr; }
     }
@@ -2732,9 +2751,7 @@ static bool ensureDepthCapturePipelineLocked(ID3D12Device* dev, uint32_t w, uint
         if (g_mfg.depthRootSig) { g_mfg.depthRootSig->Release(); g_mfg.depthRootSig = nullptr; }
         if (g_mfg.depthHeap)    { g_mfg.depthHeap->Release();    g_mfg.depthHeap = nullptr; }
         g_mfg.depthW = 0; g_mfg.depthH = 0;
-        g_mfg.depthValidFrames.store(0, std::memory_order_release);
-        g_mfg.depthCurSlot.store(-1, std::memory_order_release);
-        g_mfg.depthPrevSlot.store(-1, std::memory_order_release);
+        clearDepthRingMetaLocked();
         g_mfg.depthDev = dev;
     }
     if (!g_mfg.depthPso || !g_mfg.depthRootSig || !g_mfg.depthHeap) {
@@ -2797,9 +2814,7 @@ static bool ensureDepthCapturePipelineLocked(ID3D12Device* dev, uint32_t w, uint
         g_mfg.depthDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
     if (g_mfg.depthW != w || g_mfg.depthH != h || !g_mfg.depthRing[0]) {
-        g_mfg.depthValidFrames.store(0, std::memory_order_release);
-        g_mfg.depthCurSlot.store(-1, std::memory_order_release);
-        g_mfg.depthPrevSlot.store(-1, std::memory_order_release);
+        clearDepthRingMetaLocked();
         for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
             if (g_mfg.depthRing[i]) { g_mfg.depthRing[i]->Release(); g_mfg.depthRing[i] = nullptr; }
         }
@@ -2832,6 +2847,7 @@ static void onPrepareDispatchDepth(const void* prepDesc) {
     if (g_mfg.multiplier.load(std::memory_order_relaxed) <= 2) return;
 
     const uint8_t* pr = (const uint8_t*)prepDesc;
+    const uint64_t prepFrameId = *(const uint64_t*)(pr + 16);
     auto* cl = *(ID3D12GraphicsCommandList* const*)(pr + 32);
     const uint32_t renderW = *(const uint32_t*)(pr + 40);
     const uint32_t renderH = *(const uint32_t*)(pr + 44);
@@ -2932,6 +2948,14 @@ static void onPrepareDispatchDepth(const void* prepDesc) {
     cl->ResourceBarrier(nOut, bOut);
 
     const int prevCur = g_mfg.depthCurSlot.load(std::memory_order_relaxed);
+    const uint64_t prevFid = (prevCur >= 0 && prevCur < EngineState::DEPTH_RING_SLOTS && g_mfg.depthSlotValid[prevCur])
+        ? g_mfg.depthSlotFrameId[prevCur] : 0ULL;
+    g_mfg.depthSlotFrameId[writeSlot]     = prepFrameId;
+    g_mfg.depthSlotPrevFrameId[writeSlot] = prevFid;
+    g_mfg.depthSlotPrevIdx[writeSlot]     = reset ? -1 : prevCur;
+    g_mfg.depthSlotReset[writeSlot]       = reset;
+    g_mfg.depthSlotValid[writeSlot]       = true;
+    g_mfg.depthLastPrepFrameId            = prepFrameId;
     g_mfg.depthPrevSlot.store(prevCur, std::memory_order_release);
     g_mfg.depthCurSlot.store(writeSlot, std::memory_order_release);
     const int prevValid = g_mfg.depthValidFrames.load(std::memory_order_relaxed);
@@ -5226,14 +5250,35 @@ static bool tryFusedMultiDispatch(
     }
 
     // 1b. Bind t8 (depth0 = Frame 0 log2(z)) & t9 (depth1 = Frame 1 log2(z)) when Depth-Aware Z-buffer is ready!
+    //     Match exact frameID when populated so Async=ON NEVER binds a 1-frame-ahead Z-buffer!
     bool depthReady = false;
     if (isDepthAwareWanted() && g_mfg.depthValidFrames.load(std::memory_order_acquire) >= 2) {
         std::lock_guard<std::mutex> dlk(g_mfg.depthMtx);
-        const int s0 = g_mfg.depthPrevSlot.load(std::memory_order_acquire);
-        const int s1 = g_mfg.depthCurSlot.load(std::memory_order_acquire);
+        int s0 = -1;
+        int s1 = -1;
+        const uint64_t wantFid = g_mfg.curDispatchFrameId;
+        if (wantFid != 0ULL && g_mfg.depthLastPrepFrameId != 0ULL) {
+            for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
+                if (g_mfg.depthSlotValid[i] && g_mfg.depthSlotFrameId[i] == wantFid) {
+                    s1 = i;
+                    break;
+                }
+            }
+            if (s1 >= 0 && !g_mfg.depthSlotReset[s1]) {
+                const int pIdx = g_mfg.depthSlotPrevIdx[s1];
+                if (pIdx >= 0 && pIdx < EngineState::DEPTH_RING_SLOTS && pIdx != s1 &&
+                    g_mfg.depthSlotValid[pIdx] && g_mfg.depthSlotFrameId[pIdx] == g_mfg.depthSlotPrevFrameId[s1]) {
+                    s0 = pIdx;
+                }
+            }
+        } else {
+            s0 = g_mfg.depthPrevSlot.load(std::memory_order_acquire);
+            s1 = g_mfg.depthCurSlot.load(std::memory_order_acquire);
+        }
         if (g_mfg.depthDev == cp->fgDevice &&
             s0 >= 0 && s0 < EngineState::DEPTH_RING_SLOTS &&
             s1 >= 0 && s1 < EngineState::DEPTH_RING_SLOTS &&
+            s0 != s1 &&
             g_mfg.depthRing[s0] && g_mfg.depthRing[s1])
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC dsv = {};
@@ -10880,6 +10925,7 @@ static uint32_t dispatchFrameGenMfg(
     g_mfg.curDispatchOut = out0;
     g_mfg.curDispatchMult = effMult;
     g_mfg.curDispatchSlot = slot;
+    g_mfg.curDispatchFrameId = *(const uint64_t*)(raw + 304);
     g_mfg.curHudRaw = hudRawTarget;
     g_mfg.dispatchedExtra = false;
     g_mfg.recentCopyHead = 0;

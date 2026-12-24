@@ -1,26 +1,30 @@
-# NoExcuse-FG __TAG__ — `dev` Preview Build (RDNA 4 3x–6x Flip Meter Bypass & No-HUDLess Shadow/Hand Artifact Fix)
+# NoExcuse-FG __TAG__ — `dev` Preview Build (3x–6x Disocclusion Fix, Async Depth frameID Sync & OptiScaler RDNA 2 UI)
 
 > [!NOTE]
-> **Pre-Release Preview (__TAG__ from `dev` vs stable `v1.5.9.5`):** Fixes both remaining RDNA 4 (`RX 9060 XT`) issues reported in *Cyberpunk 2077* (#7): **(1)** bypasses AMD's 2x-hardcoded RDNA 4 Hardware Flip Meter (`SetPresentPace`) whenever live multiplier `>= 3` so `3x–5x` extra frames stop dropping/clumping behind `G0` (while keeping `2x` native HW Flip Meter pacing untouched), and **(2)** eliminates `8×4` blocky dark shadow & hand/leg edge artifacts in `HUDLess=NO` (`PSO_T50_CUSTOM` & `pass190_nohud_post`). Includes all `preview.1–preview.4` fixes (`2x` GPU-phase alignment, `3x` high-FPS `fifo=2` phase recovery #3, persistent `AUTO-HUDLESS-GUARD`, OptiScaler Anti-Lag 2 keepalive & auto-save). Fully reuses existing `v1.5.6–v1.5.9.5` local shader packs with zero recompilation wait. Stable users remain on `v1.5.9.5` (`Latest`) until preview testing completes.
+> **Pre-Release Preview (__TAG__ from `dev` vs stable `v1.5.9.5`):** Fixes the 3x–6x character/boot disocclusion fragments, Async `Depth-Aware` 1-frame Z-buffer desync, and hidden RDNA 2 profile controls in OptiScaler reported in #8 (RX 6900 XT / *Ratchet & Clank: Rift Apart*), benefiting **all installation paths** (official Launcher, direct FFX, and OptiScaler) across **RDNA 4 / 3 / 2** with **0.00 ms added latency**. Includes all `preview.1–preview.5` fixes (RDNA 4 `3x–6x` Flip Meter bypass & No-HUDLess shadow/hand block fix #7, `3x` high-FPS `fifo=2` phase recovery #3, persistent `AUTO-HUDLESS-GUARD`, OptiScaler Anti-Lag 2 keepalive & auto-save). Fully reuses existing `v1.5.6–v1.5.9.5` local shader packs with zero recompilation wait. Stable users remain on `v1.5.9.5` (`Latest`) until preview testing completes.
 
 ## What's New in __TAG__ (vs v1.5.9.5)
 
-### 1. Fix RDNA 4 `3x–5x` Dropped & Clumped Frames via Hardware Flip Meter 3x+ Bypass (`src/mfg_swapchain.h`, #7)
-- **Root Cause:** In AMD's official FSR 4.0.2 SwapChain v2 (`RVA 0x103E18`), RDNA 4's driver Hardware Flip Meter (`pFlipMeter->SetPresentPace`) returns `S_OK`, causing AMD's Presenter Thread (`RVA 0x0FF86E`) to skip its CPU `WaitForFence + waitUntil` loop and hold `G0` inside KMD for a 2x-hardcoded `T/2` (`14–19 ms`). While ideal for `2x` (`0.26–0.45 ms` frame-time jump), in `3x–5x` this trapped our `G1..G3` sub-frames behind `G0` (dropping `G1` as `NA` in `4x/5x` and clumping `G1/G2` at `0.18 ms` after `G0`).
-- **Fix:** Added a live-multiplier-aware inline trampoline at `RVA 0x103E18` (`FlipMeter3x+Bypass=OK`):
-  - **`mult == 2`:** Keeps RDNA 4 Hardware Flip Meter 100% active.
-  - **`mult >= 3` (`3x–6x` / `Auto 3x+`):** Returns `E_FAIL` (`0x80004005`) to cleanly fall through to AMD's built-in CPU `WaitForFence + waitUntil` using our uniform `1/N` `*outDelay0` / `*outDelay1` pacing (matching RDNA 3's uniform `3x–6x` scanout).
+### 1. Fix `3x–6x` Disocclusion Fragments & Overshoot Weight Flip (`tools/gen_mfg_pass190.cpp`, #8)
+- **Root Cause:** On disoccluded background pixels behind fast-moving characters/limbs where AMD's neural mask already rejected the occluded frame (e.g., `ws0Base = 0.02`, `ws1Base = 0.98`), off-midpoint `photoBias`, `agBias`, and far-side `occ` redirection checked only `w > 1e-4` and flipped 100% of weight onto the occluded side — stamping dark character/boot fragments onto clean background (especially noticeable with 1/4-res scaled neural masks on RDNA 2 `FAST` / RDNA 3 scaled modes).
+- **Fix:** Added AMD mask & splat side-validity confidence (`nearConfS0/S1`, `nearConfF0/F1`) across all four `pass190_multi` shader families (`Multi`, `MultiClean`, `MultiDepth`, `MultiCleanDepth`) and `pass190_t50_antighost`:
+  - `photoBias` and `agBias` can never flip weight onto a disoccluded side rejected by AMD's `t = 0.50` mask.
+  - When a far-side warp (`s > 1.0`) overshoots into an occluder while the opposite side is disoccluded, UV sampling smoothly pulls back toward AMD's verified-clean `t = 0.50` (`s = 1.0`) point instead of redirecting into the occluded frame.
+  - Gated slow-motion `Halo Guard` `photoBias` with `smoothstep(2.5, 5.5, v)` so stationary/slow 1–2 px silhouettes keep clean anti-aliasing.
 
-### 2. Fix `8×4` Blocky Shadow & Hand/Leg Artifacts in No-HUDLess Mode (`tools/gen_mfg_pass190.cpp`, #7)
-- **Per-Pixel 3D Mismatch & Thin-Stroke Guards (`applyNoHudlessUiFix` / `applyUiFixPost`):** Eliminated the `8×4` wave-flood bug where `WaveActiveAnyTrue(max(d0_3d, d1_3d) > 0.085)` let clean concrete pixels outside a shadow enter the `k = 1..6` (`±2/±4/±6 px`) swaying-UI search and stamp horizontal shadow stripes onto concrete. Restricted `k > 0` probes to genuine two-sided thin strokes (`twoSidedStroke`), blocked broad dark cast shadows (`broadDarkShadow`), and guarded the inter-letter gap cleaner against punching bright concrete holes inside cast shadows.
-- **Stock-Parity `t = 0.50` Neural Mask (`PSO_T50_CUSTOM`):** Removed the coarse 1/4-res `k0/k1` occlusion override at `t == 0.50` (`abs(DELTA_T) > 0.02f` only) so `2x` trusts AMD's native neural mask weights during dashes and RT-on running, and fixed single-sided `vSpVec` when `ok0 != ok1`.
-- **Tighter Static-Panel Pinning & Ghost Contamination Check (`detectNoHudlessPin` / `pass190_nohud_post`):** Restricted `sBox` to genuinely static 2D HUD panels (`vFlowPx < 1.35*resScale`, `dStatic < 0.032`), prevented `sEdge` false pins on fast-moving 3D concrete adjacent to shadows, and gated `rejectGhostPost` writes on actual ghost contamination so moving first-person hands/legs are never overwritten.
-- Added isolated DX12 pixel-readback regression tests **`CASE 25` (`cp2077_nohudless_shadow_2x_fidelity`)** and **`CASE 26` (`cp2077_nohudless_shadow_3x_fidelity`)** (`0/6000` dark blocks on concrete, `0/11520` bright holes in shadow).
+### 2. Fix `Async=ON` `DEPTH-AWARE` 1-Frame Z-Buffer Desync (`src/mfg_swapchain.h`, #8)
+- **Root Cause:** Under `allowAsync=1`, the game thread can run `PREPARE(N+1)` before AMD's async FG worker dispatches `FG(N)`. Using global `depthPrevSlot / depthCurSlot` without `frameID` matching caused `pass190_multi` to bind 1-frame-ahead `(N, N+1)` depth against `(N-1, N)` RGB, producing 1–2 px jagged silhouette cutouts when `Depth=ON` was enabled.
+- **Fix:** Expanded `DEPTH_RING_SLOTS` from `4` to `8` and recorded exact `frameID` / predecessor metadata per slot from `PREPARE` (`+16`) matched against `FG DISPATCH` (`+304`), cleanly falling back to velocity-only occlusion if no exact match exists.
+- Added isolated DX12 regression test **`CASE 27` (`rdna2_fast_async_depth_disocclusion_4x`)** simulating 1-frame-ahead Async `PREPARE(f+1)` on RDNA 2 `FAST` with `Depth+Guard+AntiGhost=ON` (`darkGhost=0/2900`, `minLum=210`, `devRem=0x00000000`).
 
-### 3. Included from `preview.1–preview.4`
-- **`2x` GPU-Phase Alignment (`ema2xG0LateMs`) & `CASE 24` (#7):** Eliminates `2x` RT-off late-G0 clumping stutter.
-- **Persistent `AUTO-HUDLESS-GUARD` & OptiScaler Auto-Async / Auto-Save / Anti-Lag 2 Keepalive (`0x0C + 0x04`).**
-- **`3x` High-FPS / `fifo=2` Inverted-Phase Recovery & `CASE 23` (#3):** Eliminates repeated `Suppressed false-positive inverted-phase loop` spam.
+### 3. Fix OptiScaler Plugin UI RDNA 2 Detection & Add Live Neural Scale (`src/wrapper.cpp`, #8)
+- Fixed `optiFgDrawTab` checking only `snap.archGen == 2` instead of all RDNA 2 profile codes (`2 / 28 / 29 / 30`), which previously misreported `RDNA 3` and hid the **RDNA 2 Speed Profile** combo on `RX 6000` GPUs running `Quality / Balanced / Fast`.
+- Exposed live hot-swap **RDNA 2 Profile (`Native FP16 100% / Quality / Balanced / Fast`)** + **Neural Scale (`75% / 50%`)** on RDNA 2, and **Neural Scale (`100% / 75% / 50%`)** on RDNA 3, persisted via `OptiScaler.ini` (`NeuralScale`).
+
+### 4. Included from `preview.1–preview.5`
+- **RDNA 4 `3x–5x` Hardware Flip Meter 3x+ Bypass (`RVA 0x103E18`, #7):** Keeps `2x` native HW Flip Meter untouched while routing `3x–6x` to uniform `1/N` CPU pacing.
+- **No-HUDLess `8×4` Shadow & Hand/Leg Block Fix (`CASE 25` & `CASE 26`, #7):** Eliminated wave-flood shadow striping and `t = 0.50` neural mask overrides.
+- **`2x` GPU-Phase Alignment (`ema2xG0LateMs`, `CASE 24`, #7), `3x` High-FPS `fifo=2` Recovery (`CASE 23`, #3), Persistent `AUTO-HUDLESS-GUARD`, and OptiScaler Anti-Lag 2 Keepalive (`0x0C + 0x04`).**
 
 ---
 
@@ -28,8 +32,8 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.6-preview.5` | **AUDIT PASS** |
-| Synthetic DX12 GPU Suites | RDNA 3 `6x`, RDNA 2 `FAST`, Cross-Engine Stress (`26/26`), OptiScaler DLSSG (`36/36`) | **4/4 PASS** |
+| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.6-preview.6` | **AUDIT PASS** |
+| Synthetic DX12 GPU Suites | RDNA 3 `6x`, RDNA 2 `FAST`, Cross-Engine Stress (`27/27`), OptiScaler DLSSG (`36/36`) | **4/4 PASS** |
 
 ---
 

@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.5.9.6-preview.5";
+static constexpr const char* kProductVersion = "1.5.9.6-preview.6";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -669,7 +669,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.9.6-preview.5 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.9.6-preview.6 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -2260,9 +2260,13 @@ static void optiFgDrawTab(void*) {
 
     if (OPTI_API_HAS(api, Section)) api->Section("NoExcuse-FG — Multi-Frame Generation");
 
+    const bool isRdna2 = (snap.archGen == 2 || snap.archGen == 28 || snap.archGen == 29 || snap.archGen == 30);
+    const bool isRdna3 = (snap.archGen == 3);
+    const bool isRdna4 = (snap.archGen == 4);
+
     if (OPTI_API_HAS(api, TextDisabled)) {
         char stBuf[160];
-        const char* archStr = (snap.archGen == 4) ? "RDNA 4" : ((snap.archGen == 2) ? "RDNA 2" : "RDNA 3");
+        const char* archStr = isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting"));
         snprintf(stBuf, sizeof(stBuf), "Live: %dx | Base %.1f FPS -> Out %.1f FPS | MLFG %.2f ms | %s (%d Hz)",
                  snap.activeMult, snap.baseFps, snap.outFps, snap.mlfgGpuMs, archStr, snap.monHz);
         api->TextDisabled(stBuf);
@@ -2328,13 +2332,35 @@ static void optiFgDrawTab(void*) {
         changed = true;
     }
 
-    if (snap.archGen == 2) {
+    if (isRdna2) {
         if (OPTI_API_HAS(api, Section)) api->Section("RDNA 2 Speed Profile");
-        const char* r2Items[4] = { "Native (FP16)", "Quality", "Balanced", "Fast (INT8)" };
+        const char* r2Items[4] = { "Native (FP16 100%)", "Quality (INT8 100%)", "Balanced (INT8 100%)", "Fast (INT8 Scaled)" };
         int32_t r2Idx = std::clamp(cfg.rdna2Int8, 0, 3);
         if (OPTI_API_HAS(api, Combo) && api->Combo("RDNA 2 Profile##ne_fg_r2", &r2Idx, r2Items, 4, nullptr)) {
             cfg.rdna2Int8 = r2Idx;
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "Rdna2Profile", r2Idx);
+            if (r2Idx < 3) cfg.neuralScale = 0;
+            if (OPTI_API_HAS(api, SetInt)) {
+                api->SetInt(plugin, "Rdna2Profile", r2Idx);
+                api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+            }
+            changed = true;
+        }
+        if (cfg.rdna2Int8 == 3) {
+            const char* scItems[2] = { "75% (Auto / Balanced)", "50% (Performance)" };
+            int32_t scIdx = (cfg.neuralScale == 50) ? 1 : 0;
+            if (OPTI_API_HAS(api, Combo) && api->Combo("Neural Scale (Fast)##ne_fg_r2_sc", &scIdx, scItems, 2, nullptr)) {
+                cfg.neuralScale = (scIdx == 1) ? 50 : 75;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                changed = true;
+            }
+        }
+    } else if (isRdna3) {
+        if (OPTI_API_HAS(api, Section)) api->Section("RDNA 3 Neural Resolution Scale");
+        const char* scItems[3] = { "100% (Native)", "75% (Quality)", "50% (Performance)" };
+        int32_t scIdx = (cfg.neuralScale == 50) ? 2 : ((cfg.neuralScale == 75) ? 1 : 0);
+        if (OPTI_API_HAS(api, Combo) && api->Combo("Neural Scale##ne_fg_r3_sc", &scIdx, scItems, 3, nullptr)) {
+            cfg.neuralScale = (scIdx == 2) ? 50 : ((scIdx == 1) ? 75 : 100);
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
             changed = true;
         }
     }
@@ -2373,6 +2399,8 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
         if (v >= 40 && v <= 600) { cfg.dfgTargetFps = v; loadedAny = true; }
         v = api->GetInt(plugin, "Rdna2Profile", -999);
         if (v >= 0 && v <= 3) { cfg.rdna2Int8 = v; loadedAny = true; }
+        v = api->GetInt(plugin, "NeuralScale", -999);
+        if (v == 0 || v == 50 || v == 75 || v == 100) { cfg.neuralScale = v; loadedAny = true; }
     }
     if (OPTI_API_HAS(api, GetBool)) {
         bool b = api->GetBool(plugin, "DfgAuto", cfg.dfgAuto);
