@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.5.9.5-preview.3";
+static constexpr const char* kProductVersion = "1.5.9.6";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -669,7 +669,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.9.5-preview.3 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.9.6 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -1580,7 +1580,8 @@ static void maybeActivelyDetachBrokenHudless(ffxContext* context, uint64_t curFr
         asyncW = g_fgCfgCache.allowAsync;
     }
     ((ffxApiHeader*)cfgCopy)->pNext = nullptr;
-    if (g_cfgForceSync && cfgCopy[57] != 0) { cfgCopy[57] = 0; asyncW = false; }
+    if (g_cfgForceSync) { cfgCopy[57] = 0; asyncW = false; }
+    else                { cfgCopy[57] = asyncW ? 1 : 0; }
     if (g_cfgDebugPacingLines) *(uint32_t*)(cfgCopy + 112) |= 0x10u;
     memset(cfgCopy + 64, 0, 48); // Detach broken exact-zero HUDLessColor -> AMD uses presentColor!
     if (curFrameId != 0ULL) *(uint64_t*)(cfgCopy + 136) = curFrameId;
@@ -1987,32 +1988,35 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
         uint32_t origFlags = *(const uint32_t*)(raw + 112);
         if (scPtr) mfg::onConfigureSwapChain(scPtr);
         mfg::maybeTickHudlessSelfHeal(false);
-        bool modAsync   = (forceSync == 1 && asyncW);
-        bool modFlags   = (g_cfgDebugPacingLines && ((origFlags & 0x10u) == 0));
-        bool modHudless = (hudRes != nullptr) &&
-                          (g_cfgDisableHudless == 1 || (g_cfgDisableHudless == 0 && mfg::shouldAutoDisableHudless()));
+        bool modAsyncOff = (forceSync == 1 && asyncW);
+        bool modAsyncOn  = (forceSync == 0 && fgEn && !asyncW && mfg::isOptiPluginHosted() &&
+                            ((mfg::getFgCreateFlags() & 0x1u) != 0u));
+        bool effAsync    = (asyncW && !modAsyncOff) || modAsyncOn;
+        bool modFlags    = (g_cfgDebugPacingLines && ((origFlags & 0x10u) == 0));
+        bool modHudless  = (hudRes != nullptr) &&
+                           (g_cfgDisableHudless == 1 || (g_cfgDisableHudless == 0 && mfg::shouldAutoDisableHudless()));
         {
             std::lock_guard<std::mutex> clk(g_fgCfgCacheMtx);
             if (context && *context && fgEn && hudRes != nullptr) {
                 g_fgCfgCache.ctx = *context;
                 memcpy(g_fgCfgCache.cfg, raw, sizeof(g_fgCfgCache.cfg));
                 ((ffxApiHeader*)g_fgCfgCache.cfg)->pNext = nullptr;
-                g_fgCfgCache.allowAsync = asyncW && !modAsync;
+                g_fgCfgCache.allowAsync = effAsync;
                 g_fgCfgCache.valid = true;
             } else if (context && *context && g_fgCfgCache.ctx == *context && !fgEn) {
                 g_fgCfgCache.valid = false;
             }
         }
         mfg::onConfigureFg(fgEn, pCb != nullptr);
-        mfg::onTeleFgConfigure(asyncW && !modAsync, hudRes != nullptr && !modHudless, hudRes != nullptr);
+        mfg::onTeleFgConfigure(effAsync, hudRes != nullptr && !modHudless, hudRes != nullptr);
         int cIdx = g_cfgLogCount.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<int> sLastHudState{-1};
         const int curHudState = (fgEn && hudRes != nullptr) ? 1 : 0;
         const int prevHudState = sLastHudState.exchange(curHudState, std::memory_order_relaxed);
         const bool hudTransitioned = (prevHudState != -1 && prevHudState != curHudState);
         if (cIdx < 8 || hudTransitioned) {
-            logMsg("[RDNA-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d flags=0x%X sc=%p presentCb=%p hudless=%p onlyGen=%d forceSync=%d disableHudless=%d%s\n",
-                fgEn ? 1 : 0, asyncW ? 1 : 0, origFlags, scPtr, pCb, hudRes, onlyGen ? 1 : 0, forceSync, modHudless ? 1 : 0,
+            logMsg("[RDNA-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d%s flags=0x%X sc=%p presentCb=%p hudless=%p onlyGen=%d forceSync=%d disableHudless=%d%s\n",
+                fgEn ? 1 : 0, effAsync ? 1 : 0, modAsyncOn ? "(auto)" : "", origFlags, scPtr, pCb, hudRes, onlyGen ? 1 : 0, forceSync, modHudless ? 1 : 0,
                 hudTransitioned ? " [HUDLESS-CHANGE]" : "");
             if ((cIdx == 0 || hudTransitioned) && fgEn && hudRes) {
                 auto* hr = (ID3D12Resource*)hudRes;
@@ -2023,12 +2027,13 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
                     ffx[0], ffx[1], ffx[2], ffx[3], ffx[7], ffx[8]);
             }
         }
-        if (modAsync || modFlags || modHudless) {
+        if (modAsyncOff || modAsyncOn || modFlags || modHudless) {
             // Never const_cast caller descriptor (may reside in PAGE_READONLY memory or be shared across threads)
             // FfxConfigureDescFrameGeneration is 144 bytes (header 16 + fields up to frameID at +136..144)
             alignas(16) uint8_t cfgCopy[144];
             memcpy(cfgCopy, raw, sizeof(cfgCopy));
-            if (modAsync) cfgCopy[57] = 0;
+            if (modAsyncOff) cfgCopy[57] = 0;
+            else if (modAsyncOn) cfgCopy[57] = 1;
             if (modFlags) *(uint32_t*)(cfgCopy + 112) = (origFlags | 0x10u);
             if (modHudless) memset(cfgCopy + 64, 0, 48);
             if (fgCfgNode == desc) {
@@ -2253,12 +2258,20 @@ static void optiFgDrawTab(void*) {
     bool tearFree = snap.tearFree;
     bool changed = false;
 
-    if (OPTI_API_HAS(api, Section)) api->Section("NoExcuse-FG — Multi-Frame Generation");
+    if (OPTI_API_HAS(api, Section)) {
+        char secBuf[96];
+        snprintf(secBuf, sizeof(secBuf), "NoExcuse-FG v%s — Multi-Frame Generation", kProductVersion);
+        api->Section(secBuf);
+    }
+
+    const bool isRdna2 = (snap.archGen == 2 || snap.archGen == 28 || snap.archGen == 29 || snap.archGen == 30);
+    const bool isRdna3 = (snap.archGen == 3);
+    const bool isRdna4 = (snap.archGen == 4);
 
     if (OPTI_API_HAS(api, TextDisabled)) {
         char stBuf[160];
-        const char* archStr = (snap.archGen == 4) ? "RDNA 4" : ((snap.archGen == 2) ? "RDNA 2" : "RDNA 3");
-        snprintf(stBuf, sizeof(stBuf), "Live: %dx | Base %.1f FPS -> Out %.1f FPS | MLFG %.2f ms | %s (%d Hz)",
+        const char* archStr = isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting"));
+        snprintf(stBuf, sizeof(stBuf), "Live: %dx | %.1f->%.1f FPS | MLFG %.2fms | %s @ %dHz",
                  snap.activeMult, snap.baseFps, snap.outFps, snap.mlfgGpuMs, archStr, snap.monHz);
         api->TextDisabled(stBuf);
     }
@@ -2323,13 +2336,38 @@ static void optiFgDrawTab(void*) {
         changed = true;
     }
 
-    if (snap.archGen == 2) {
+    if (isRdna2) {
         if (OPTI_API_HAS(api, Section)) api->Section("RDNA 2 Speed Profile");
-        const char* r2Items[4] = { "Native (FP16)", "Quality", "Balanced", "Fast (INT8)" };
+        const char* r2Items[4] = { "Native (FP16 100%)", "Quality (INT8 100%)", "Balanced (INT8 100%)", "Fast (INT8 Scaled)" };
         int32_t r2Idx = std::clamp(cfg.rdna2Int8, 0, 3);
         if (OPTI_API_HAS(api, Combo) && api->Combo("RDNA 2 Profile##ne_fg_r2", &r2Idx, r2Items, 4, nullptr)) {
             cfg.rdna2Int8 = r2Idx;
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "Rdna2Profile", r2Idx);
+            if (r2Idx < 3) cfg.neuralScale = 0;
+            if (OPTI_API_HAS(api, SetInt)) {
+                api->SetInt(plugin, "Rdna2Profile", r2Idx);
+                api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+            }
+            changed = true;
+        }
+        if (OPTI_API_HAS(api, ItemTooltip)) {
+            api->ItemTooltip("Balanced (INT8 100%) recommended on RX 6800/6900 XT (1440p); Fast (75%) on RX 6600/6700 XT or 4K. Native FP16 is slowest (~2.5x heavier).");
+        }
+        if (cfg.rdna2Int8 == 3) {
+            const char* scItems[2] = { "75% (Auto / Balanced)", "50% (Performance)" };
+            int32_t scIdx = (cfg.neuralScale == 50) ? 1 : 0;
+            if (OPTI_API_HAS(api, Combo) && api->Combo("Neural Scale (Fast)##ne_fg_r2_sc", &scIdx, scItems, 2, nullptr)) {
+                cfg.neuralScale = (scIdx == 1) ? 50 : 75;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                changed = true;
+            }
+        }
+    } else if (isRdna3) {
+        if (OPTI_API_HAS(api, Section)) api->Section("RDNA 3 Neural Resolution Scale");
+        const char* scItems[3] = { "100% (Native)", "75% (Quality)", "50% (Performance)" };
+        int32_t scIdx = (cfg.neuralScale == 50) ? 2 : ((cfg.neuralScale == 75) ? 1 : 0);
+        if (OPTI_API_HAS(api, Combo) && api->Combo("Neural Scale##ne_fg_r3_sc", &scIdx, scItems, 3, nullptr)) {
+            cfg.neuralScale = (scIdx == 2) ? 50 : ((scIdx == 1) ? 75 : 100);
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
             changed = true;
         }
     }
@@ -2339,8 +2377,9 @@ static void optiFgDrawTab(void*) {
     }
 
     if (OPTI_API_HAS(api, Spacing)) api->Spacing();
-    if (OPTI_API_HAS(api, Button) && api->Button("Save Settings##ne_fg_save")) {
-        if (OPTI_API_HAS(api, SaveSettings)) api->SaveSettings(plugin);
+    const bool clickedSave = OPTI_API_HAS(api, Button) && api->Button("Save Settings##ne_fg_save");
+    if ((changed || clickedSave) && OPTI_API_HAS(api, SaveSettings)) {
+        api->SaveSettings(plugin);
     }
 }
 
@@ -2367,6 +2406,8 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
         if (v >= 40 && v <= 600) { cfg.dfgTargetFps = v; loadedAny = true; }
         v = api->GetInt(plugin, "Rdna2Profile", -999);
         if (v >= 0 && v <= 3) { cfg.rdna2Int8 = v; loadedAny = true; }
+        v = api->GetInt(plugin, "NeuralScale", -999);
+        if (v == 0 || v == 50 || v == 75 || v == 100) { cfg.neuralScale = v; loadedAny = true; }
     }
     if (OPTI_API_HAS(api, GetBool)) {
         bool b = api->GetBool(plugin, "DfgAuto", cfg.dfgAuto);
@@ -2873,6 +2914,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
             if (g_zeroTouchMode) zero_touch::uninstall();
             mfg::uninstallDirectDxgiFactoryHook();
             mfg::OverlayInputBlocker::instance().detachAll();
+            mfg::stopGpuProbeThread(false);
             mfg::flushPendingIniSave(true);
             mfg::flushSessionBenchmark("dll-detach");
             if (g_cfgEnablePacingStats) flushPacingReport("detach", true);

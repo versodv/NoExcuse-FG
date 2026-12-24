@@ -2149,6 +2149,545 @@ static int case_ffx_sc_async_off_6x_no_g2r_clump() {
     return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasLive6x || hasStall || hasInv) ? 30 : 0;
 }
 
+// =========================================================================
+// CASE 23: FFX-SC Async=OFF + High-FPS 3X (~90 Base FPS, rem < 8ms) + FG OFF->ON Toggle (Issue #3 Pragmata RX 9060 XT)
+//   - Verifies that 3X at ~90 Base FPS (rem = 7.0-7.9ms < 8.0ms) with Async=OFF + HUDLess=YES + FIFO depth=2
+//     never gets stuck in an inverted-phase loop or false-positive suppression after mode/menu transitions.
+// =========================================================================
+static int case_3x_high_fps_async_off_fifo2_phase() {
+    writeIni("[Settings]\nFrameGenMode=3\nAutoVrrCap=2\nAntiGhostMfg=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R10G10B10A2_UNORM, FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* hudless = env.mkTex(W, H, DXGI_FORMAT_R10G10B10A2_UNORM);
+    std::vector<uint32_t> fill10(W * H, (512u) | (512u << 10) | (512u << 20) | (3u << 30));
+    env.uploadBytes(hudless, W, H, 4, D3D12_RESOURCE_STATE_COMMON, fill10.data());
+
+    bool presentFailed = false;
+    auto runFrame = [&](int f, bool fgOn, bool reset) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadBytes(curBB, W, H, 4, D3D12_RESOURCE_STATE_PRESENT, fill10.data()); curBB->Release(); }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = fgOn ? (void*)commonFgCb : nullptr;
+        cfg.frameGenerationEnabled = fgOn;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = mkRes(hudless, W, H, FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM, 0, FFX_API_RESOURCE_STATE_COMMON);
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        if (fgOn) dispatchPrep(env, f, W, H, d, mv, W, H, reset);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) presentFailed = true;
+        Sleep(9); // ~90-100 Base FPS (rem ~ 6.7-7.4 ms < 8.0 ms in 3X!)
+    };
+
+    for (int f = 1; f <= 25 && !presentFailed; f++) runFrame(f, true, f == 1);
+    for (int f = 26; f <= 30 && !presentFailed; f++) runFrame(f, false, false);
+    for (int f = 31; f <= 60 && !presentFailed; f++) runFrame(f, true, f == 31);
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    hudless->Release(); d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasLive3x   = (log.find("MFG LIVE 3x") != std::string::npos);
+    const size_t invCnt    = countSubstr(log, "Detected inverted G0/R phase");
+    const size_t suppCnt   = countSubstr(log, "Suppressed false-positive inverted-phase loop");
+    const size_t stallCnt  = countSubstr(log, "MFG-STALL");
+    printf("[CASE23 3x_high_fps_async_off_fifo2_phase] fgCallbacks=%d live3x=%d inv=%zu supp=%zu stalls=%zu devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasLive3x ? 1 : 0, invCnt, suppCnt, stallCnt, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasLive3x || invCnt > 1 || suppCnt > 0 || stallCnt > 0) ? 31 : 0;
+}
+
+// =========================================================================
+// CASE 24: Cyberpunk 2077 2X No-HUDLess + Async=ON Pacing & Shadow Edge (Issue #7 RX 9060 XT)
+//   - Exercises 2X PSO_T50_CUSTOM (fixed v3d sign in detectNoHudlessPin / applyNoHudlessUiFix)
+//     and 2X GPU-phase alignment (ema2xG0LateMs) under moving high-contrast shadow/ground frames.
+// =========================================================================
+static int case_cp2077_2x_nohudless_shadow_pacing() {
+    writeIni("[Settings]\nFrameGenMode=2\nAutoVrrCap=2\nDisableHudless=1\nAntiGhostMfg=0\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+
+    std::vector<uint8_t> frameImg(W * H * 4);
+    bool presentFailed = false;
+    for (int f = 1; f <= 60 && !presentFailed; f++) {
+        // Bright concrete background + moving dark shadow rectangle (high-contrast shadow edge)
+        const uint32_t sx0 = 320u + (uint32_t)((f * 6) % 240);
+        const uint32_t sx1 = sx0 + 180u;
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const bool inShadow = (y >= 220u && y <= 500u && x >= sx0 && x <= sx1);
+                const uint8_t v = inShadow ? 28u : 220u;
+                const size_t idx = ((size_t)y * W + x) * 4u;
+                frameImg[idx + 0] = v; frameImg[idx + 1] = v; frameImg[idx + 2] = v; frameImg[idx + 3] = 255u;
+            }
+        }
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, frameImg); curBB->Release(); }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = true;
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) presentFailed = true;
+        Sleep(11); // ~80-90 Base FPS
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasPacer  = (log.find("Uniform 1/N AMD pacer hook ACTIVE") != std::string::npos);
+    const bool hasFmByp  = (log.find("FlipMeter3x+Bypass=OK") != std::string::npos);
+    const size_t stallCnt = countSubstr(log, "MFG-STALL");
+    printf("[CASE24 cp2077_2x_nohudless_shadow_pacing] fgCallbacks=%d pacer=%d fmBypass=%d stalls=%zu devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasPacer ? 1 : 0, hasFmByp ? 1 : 0, stallCnt, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasPacer || !hasFmByp || stallCnt > 0) ? 32 : 0;
+}
+
+// =========================================================================
+// CASE 25: Issue #7 (RX 9060 XT) Cast-Shadow Pixel Fidelity (2x PSO_T50_CUSTOM & 3x PSO_NOHUD_POST)
+//   - Bright sunlit concrete (RGB 223,210,191) moving fast at +20 px/frame (ground G-buffer MV=-20)
+//     with a screen-anchored slowly-swaying dark cast shadow (RGB 51,70,85, +2 px/frame).
+//   - Verifies zero 8x4 blocky dark shadow stamps on bright concrete and zero bright concrete holes
+//     punched inside the dark shadow interior in BOTH 2x (PSO_T50_CUSTOM) and 3x (pass190_nohud_post).
+// =========================================================================
+static int runShadowReadbackPass(int mult, int& outConcreteDarkPx, int& outConcreteTot, int& outShadowBrightPx, int& outShadowTot, HRESULT& outDevRem) {
+    char iniBuf[128];
+    snprintf(iniBuf, sizeof(iniBuf), "[Settings]\nFrameGenMode=%d\nAutoVrrCap=2\nDisableHudless=1\nDepthAwareMfg=0\nFgGuardMfg=0\nAntiGhostMfg=0\n", mult);
+    writeIni(iniBuf);
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = W; sd.Height = H; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 3; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    IDXGISwapChain1* sc1 = nullptr; IDXGISwapChain4* sc4 = nullptr;
+    if (FAILED(env.fac->CreateSwapChainForHwnd(env.cq, env.hwnd, &sd, nullptr, nullptr, &sc1)) || !sc1) {
+        env.cleanup(); return 98;
+    }
+    sc1->QueryInterface(IID_PPV_ARGS(&sc4)); sc1->Release();
+
+    ffxCreateBackendDX12Desc be = {};
+    be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0x8u;
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    g_fgCtx = nullptr;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) { sc4->Release(); env.cleanup(); return 97; }
+
+    ID3D12Resource* d       = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv      = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* realTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* genTex  = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    if (!d || !mv || !realTex || !genTex) {
+        if (d) d->Release(); if (mv) mv->Release(); if (realTex) realTex->Release(); if (genTex) genTex->Release();
+        g_api.destroy(&g_fgCtx, nullptr); sc4->Release(); env.cleanup(); return 96;
+    }
+
+    const float groundVelX = 20.0f;
+    const uint16_t mvGroundX = f32ToF16(-groundVelX);
+    const uint16_t mvZero    = f32ToF16(0.0f);
+    std::vector<float> depthCpu((size_t)W * H, 0.1f / 12.0f);
+    std::vector<uint16_t> mvCpu((size_t)W * H * 2);
+    for (size_t i = 0; i < (size_t)W * H; ++i) {
+        mvCpu[i * 2 + 0] = mvGroundX;
+        mvCpu[i * 2 + 1] = mvZero;
+    }
+
+    FfxConfigureFG cfg = {};
+    cfg.header.type = 0x00020002ULL;
+    cfg.swapChain = sc4;
+    cfg.frameGenerationEnabled = true;
+    cfg.allowAsyncWorkloads = false;
+    cfg.flags = 0x8u;
+    cfg.generationRect = {0, 0, (int)W, (int)H};
+
+    std::vector<uint8_t> rgba((size_t)W * H * 4);
+    bool failed = false;
+    const uint32_t shW = 220u, shY0 = 200u, shY1 = 520u;
+    for (int f = 1; f <= 7; ++f) {
+        const uint32_t shX0 = 520u + (uint32_t)((f - 1) * 2);
+        const uint32_t shX1 = shX0 + shW;
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const bool inSh = (y >= shY0 && y < shY1 && x >= shX0 && x < shX1);
+                const int tileX = ((int)x - (int)(f * (int)groundVelX)) % 96;
+                const bool seam = (tileX == 0 || tileX == 1 || (y % 96u) == 0u);
+                size_t idx = ((size_t)y * W + x) * 4u;
+                if (inSh) {
+                    rgba[idx + 0] = 51u; rgba[idx + 1] = 70u; rgba[idx + 2] = 85u; rgba[idx + 3] = 255u;
+                } else if (seam) {
+                    rgba[idx + 0] = 185u; rgba[idx + 1] = 175u; rgba[idx + 2] = 160u; rgba[idx + 3] = 255u;
+                } else {
+                    rgba[idx + 0] = 223u; rgba[idx + 1] = 210u; rgba[idx + 2] = 191u; rgba[idx + 3] = 255u;
+                }
+            }
+        }
+        env.uploadBytes(d,  W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthCpu.data());
+        env.uploadBytes(mv, W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvCpu.data());
+        env.uploadRgba8(realTex, W, H, D3D12_RESOURCE_STATE_COMMON, rgba);
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, (uint64_t)f, W, H, d, mv, W, H, f == 1);
+
+        env.ca->Reset();
+        env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER bIn[2] = {};
+        bIn[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[0].Transition = {realTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        bIn[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[1].Transition = {genTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        env.cl->ResourceBarrier(2, bIn);
+
+        FfxDispatchFG fd = {};
+        fd.header.type = 0x00020003ULL;
+        fd.commandList = env.cl;
+        fd.presentColor = mkRes(realTex, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        fd.outputs[0]   = mkRes(genTex,  W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 2, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        fd.numGeneratedFrames = 1;
+        fd.reset = (f == 1);
+        fd.backbufferTransferFunction = 0;
+        fd.minMaxLuminance[0] = 0.0f; fd.minMaxLuminance[1] = 1000.0f;
+        fd.generationRect = {0, 0, (int)W, (int)H};
+        fd.frameID = (uint64_t)f;
+        if (g_api.dispatch(&g_fgCtx, &fd.header) != 0) { failed = true; break; }
+
+        D3D12_RESOURCE_BARRIER bOut[2] = {};
+        bOut[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[0].Transition = {realTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+        bOut[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[1].Transition = {genTex, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+        env.cl->ResourceBarrier(2, bOut);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    }
+
+    auto g0 = env.readbackTex(genTex, D3D12_RESOURCE_STATE_COMMON, 4);
+    // At frame 7 (shX0 moves 530 -> 532, shX1 moves 750 -> 752):
+    // Measure dark blocky artifacts in bright concrete outside both edges (x=500..524 and x=758..782)
+    // and bright concrete holes inside shadow interior (x=545..735).
+    outConcreteDarkPx = 0; outConcreteTot = 0;
+    outShadowBrightPx = 0; outShadowTot   = 0;
+    for (uint32_t y = 240; y < 480; y += 2) {
+        for (uint32_t x = 500; x <= 524; ++x) {
+            size_t idx = ((size_t)y * W + x) * 4u;
+            int lum = (g0[idx + 0] * 3 + g0[idx + 1] * 6 + g0[idx + 2]) / 10;
+            if (lum < 140) outConcreteDarkPx++;
+            outConcreteTot++;
+        }
+        for (uint32_t x = 758; x <= 782; ++x) {
+            size_t idx = ((size_t)y * W + x) * 4u;
+            int lum = (g0[idx + 0] * 3 + g0[idx + 1] * 6 + g0[idx + 2]) / 10;
+            if (lum < 140) outConcreteDarkPx++;
+            outConcreteTot++;
+        }
+        for (uint32_t x = 545; x <= 735; x += 2) {
+            size_t idx = ((size_t)y * W + x) * 4u;
+            int lum = (g0[idx + 0] * 3 + g0[idx + 1] * 6 + g0[idx + 2]) / 10;
+            if (lum > 140) outShadowBrightPx++;
+            outShadowTot++;
+        }
+    }
+
+    outDevRem = env.dev->GetDeviceRemovedReason();
+    genTex->Release(); realTex->Release(); d->Release(); mv->Release();
+    g_api.destroy(&g_fgCtx, nullptr);
+    sc4->Release();
+    env.cleanup();
+    return failed ? 1 : 0;
+}
+
+static int case_cp2077_nohudless_shadow_2x_fidelity() {
+    int cDark2 = 0, cTot2 = 0, sBright2 = 0, sTot2 = 0; HRESULT dr2 = S_OK;
+    int rc2 = runShadowReadbackPass(2, cDark2, cTot2, sBright2, sTot2, dr2);
+    printf("[CASE25 cp2077_nohudless_shadow_2x_fidelity] 2x(darkOnConcrete=%d/%d brightInShadow=%d/%d dr=0x%08lX)\n",
+           cDark2, cTot2, sBright2, sTot2, (unsigned long)dr2);
+    const bool ok2 = (rc2 == 0 && SUCCEEDED(dr2) && cTot2 > 0 && sTot2 > 0 && cDark2 <= cTot2 / 25 && sBright2 <= sTot2 / 25);
+    return ok2 ? 0 : 33;
+}
+
+// =========================================================================
+// CASE 26: Issue #7 (RX 9060 XT) Cast-Shadow Pixel Fidelity (3x pass190_multi + pass190_nohud_post)
+// =========================================================================
+static int case_cp2077_nohudless_shadow_3x_fidelity() {
+    int cDark3 = 0, cTot3 = 0, sBright3 = 0, sTot3 = 0; HRESULT dr3 = S_OK;
+    int rc3 = runShadowReadbackPass(3, cDark3, cTot3, sBright3, sTot3, dr3);
+    printf("[CASE26 cp2077_nohudless_shadow_3x_fidelity] 3x(darkOnConcrete=%d/%d brightInShadow=%d/%d dr=0x%08lX)\n",
+           cDark3, cTot3, sBright3, sTot3, (unsigned long)dr3);
+    const bool ok3 = (rc3 == 0 && SUCCEEDED(dr3) && cTot3 > 0 && sTot3 > 0 && cDark3 <= cTot3 / 25 && sBright3 <= sTot3 / 25);
+    return ok3 ? 0 : 34;
+}
+
+// =========================================================================
+// CASE 27: Issue #8 (RX 6900 XT RDNA 2 FAST + Async Depth frameID sync + 4x disocclusion)
+// Mirrors Ratchet & Clank: Rift Apart (HUDLess=YES, RDNA2 FAST 75%, Depth=ON, HaloGuard=ON, AntiGhost=ON):
+//   - Dark foreground character/boot (z=3.0m, vx=+72 px/frame) moving over bright floor (z=18m, vx=-18 px/frame)
+//   - Simulates Async=ON 1-frame-ahead PREPARE(f+1) BEFORE FG(f) runs: verifies 8-slot depth ring matches exact
+//     frameID (f-1, f) instead of binding 1-frame-ahead (f, f+1) depth!
+//   - Verifies trailing disoccluded bright floor behind the dark boot at 4x G0 (t=0.25) has zero dark
+//     disocclusion fragments (nearConfS0/F0 prevents photoBias/agBias/occ from flipping disoccluded floor to FG!)
+// =========================================================================
+static int case_rdna2_fast_async_depth_disocclusion_4x() {
+    writeIni("[Settings]\nFrameGenMode=4\nAutoVrrCap=2\nDirectSwapChainBuffers=1\nForceRDNA2=1\nRDNA2Int8=3\nDepthAwareMfg=1\nFgGuardMfg=1\nAntiGhostMfg=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    struct FfxQueryGetVersionsLocal {
+        ffxApiHeader header; uint64_t createDescType; void* device; uint64_t* outputCount; uint64_t* versionIds; const char** versionNames;
+    } qv = {};
+    qv.header.type = 0x00000004ULL;
+    qv.createDescType = 0x00020001ULL;
+    qv.device = env.dev;
+    uint64_t qCnt = 0; qv.outputCount = &qCnt;
+    g_api.query(nullptr, &qv.header);
+
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = W; sd.Height = H; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2; sd.SampleDesc.Count = 1;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    IDXGISwapChain1* sc1 = nullptr;
+    if (FAILED(env.fac->CreateSwapChainForHwnd(env.cq, env.hwnd, &sd, nullptr, nullptr, &sc1)) || !sc1) {
+        env.cleanup(); return 35;
+    }
+    IDXGISwapChain4* sc4 = nullptr;
+    sc1->QueryInterface(IID_PPV_ARGS(&sc4));
+    sc1->Release();
+
+    ffxCreateBackendDX12Desc be = {};
+    be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    be.device = env.dev;
+    FfxCreateFG fgD = {}; fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0x8u; // ENABLE_DEPTH_INVERTED
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        sc4->Release(); env.cleanup(); return 35;
+    }
+
+    ID3D12Resource* d          = env.mkTex(W, H, DXGI_FORMAT_R32_TYPELESS);
+    ID3D12Resource* mv         = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* realTex    = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* hudlessTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* genTex     = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    if (!d || !mv || !realTex || !hudlessTex || !genTex) {
+        if (d) d->Release(); if (mv) mv->Release(); if (realTex) realTex->Release();
+        if (hudlessTex) hudlessTex->Release(); if (genTex) genTex->Release();
+        g_api.destroy(&g_fgCtx, nullptr); sc4->Release(); env.cleanup(); return 35;
+    }
+
+    const float fgVelX = 72.0f;
+    const float bgVelX = -18.0f;
+    const uint32_t fgW = 140, fgY0 = 220, fgY1 = 500;
+    const uint16_t mvFgX = f32ToF16(-fgVelX);
+    const uint16_t mvBgX = f32ToF16(-bgVelX);
+    const uint16_t mvZero = f32ToF16(0.0f);
+
+    auto fillFrame = [&](int f, std::vector<float>& depthCpu, std::vector<uint16_t>& mvCpu, std::vector<uint8_t>& rgba) {
+        depthCpu.resize((size_t)W * H);
+        mvCpu.resize((size_t)W * H * 2);
+        rgba.resize((size_t)W * H * 4);
+        const double fgX0 = 220.0 + double(f - 1) * (double)fgVelX;
+        const double fgX1 = fgX0 + (double)fgW;
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const bool isFg = ((double)x >= fgX0 && (double)x < fgX1 && y >= fgY0 && y < fgY1);
+                depthCpu[(size_t)y * W + x] = isFg ? (0.1f / 3.0f) : (0.1f / 18.0f);
+                mvCpu[((size_t)y * W + x) * 2 + 0] = isFg ? mvFgX : mvBgX;
+                mvCpu[((size_t)y * W + x) * 2 + 1] = mvZero;
+                size_t idx = ((size_t)y * W + x) * 4;
+                if (isFg) {
+                    rgba[idx + 0] = 35; rgba[idx + 1] = 28; rgba[idx + 2] = 24; rgba[idx + 3] = 255; // dark brown boot
+                } else {
+                    int gx = ((int)floor((double)x - double(f) * (double)bgVelX) / 32) & 1;
+                    int gy = (int)(y / 32) & 1;
+                    uint8_t base = ((gx ^ gy) != 0) ? 236 : 214; // bright floor tiles
+                    rgba[idx + 0] = base; rgba[idx + 1] = (uint8_t)(base - 4); rgba[idx + 2] = (uint8_t)(base - 12); rgba[idx + 3] = 255;
+                }
+            }
+        }
+    };
+
+    FfxConfigureFG cfg = {};
+    cfg.header.type = 0x00020002ULL;
+    cfg.swapChain = sc4;
+    cfg.frameGenerationEnabled = true;
+    cfg.allowAsyncWorkloads = false;
+    cfg.flags = 0x8u;
+    cfg.HUDLessColor = mkRes(hudlessTex, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    cfg.generationRect = {0, 0, (int)W, (int)H};
+
+    std::vector<float> depthCpu, depthAhead;
+    std::vector<uint16_t> mvCpu, mvAhead;
+    std::vector<uint8_t> rgba, rgbaAhead;
+    bool failed = false;
+
+    // Pre-prepare frame 1 first, then for each f = 1..7 simulate Async=ON by calling PREPARE(f+1)
+    // BEFORE dispatching FG(f) (testing that depthRing matches exact frameID f instead of f+1!).
+    fillFrame(1, depthCpu, mvCpu, rgba);
+    env.uploadBytes(d,  W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthCpu.data());
+    env.uploadBytes(mv, W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvCpu.data());
+    dispatchPrep(env, 1ULL, W, H, d, mv, W, H, true);
+
+    for (int f = 1; f <= 7; ++f) {
+        fillFrame(f, depthCpu, mvCpu, rgba);
+        env.uploadRgba8(realTex,    W, H, D3D12_RESOURCE_STATE_COMMON, rgba);
+        env.uploadRgba8(hudlessTex, W, H, D3D12_RESOURCE_STATE_COMMON, rgba);
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        // Simulate Async=ON game thread preparing frame f+1 ahead of async FG(f) dispatch!
+        fillFrame(f + 1, depthAhead, mvAhead, rgbaAhead);
+        env.uploadBytes(d,  W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthAhead.data());
+        env.uploadBytes(mv, W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvAhead.data());
+        dispatchPrep(env, (uint64_t)(f + 1), W, H, d, mv, W, H, false);
+
+        env.ca->Reset();
+        env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER bIn[3] = {};
+        bIn[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[0].Transition = {realTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        bIn[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[1].Transition = {hudlessTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        bIn[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[2].Transition = {genTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        env.cl->ResourceBarrier(3, bIn);
+
+        FfxDispatchFG fd = {};
+        fd.header.type = 0x00020003ULL;
+        fd.commandList = env.cl;
+        fd.presentColor = mkRes(realTex, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        fd.outputs[0]   = mkRes(genTex,  W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 2, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        fd.numGeneratedFrames = 1;
+        fd.reset = (f == 1);
+        fd.backbufferTransferFunction = 0;
+        fd.minMaxLuminance[0] = 0.0f; fd.minMaxLuminance[1] = 1000.0f;
+        fd.generationRect = {0, 0, (int)W, (int)H};
+        fd.frameID = (uint64_t)f;
+        if (g_api.dispatch(&g_fgCtx, &fd.header) != 0) { failed = true; break; }
+
+        D3D12_RESOURCE_BARRIER bOut[3] = {};
+        bOut[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[0].Transition = {realTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+        bOut[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[1].Transition = {hudlessTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+        bOut[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[2].Transition = {genTex, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+        env.cl->ResourceBarrier(3, bOut);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    }
+
+    auto g0 = env.readbackTex(genTex, D3D12_RESOURCE_STATE_COMMON, 4);
+    // At frame 7 G0 (t=0.25 -> tf=6.25), fgX0 = 220 + 5.25 * 72 = 598, fgX1 = 738.
+    // Frame 6 boot was [580, 720]; Frame 7 boot is [652, 792].
+    // Check foreground interior stays dark brown AND trailing disoccluded bright floor left of x=594
+    // (x=564..592, y=260..460 — exactly where Frame 6's boot edge was!) stays clean bright floor!
+    const uint32_t gtFgX0 = 598;
+    size_t fgIdx = ((size_t)360 * W + (gtFgX0 + 70)) * 4;
+    int fgLum = (g0[fgIdx + 0] * 3 + g0[fgIdx + 1] * 6 + g0[fgIdx + 2]) / 10;
+    bool fgSolid = (fgLum < 80);
+    int darkGhostPx = 0, totalBand = 0, minBandLum = 255;
+    for (uint32_t y = 260; y < 460; y += 2) {
+        for (uint32_t x = gtFgX0 - 34; x <= gtFgX0 - 6; ++x) {
+            size_t idx = ((size_t)y * W + x) * 4;
+            int lum = (g0[idx + 0] * 3 + g0[idx + 1] * 6 + g0[idx + 2]) / 10;
+            if (lum < minBandLum) minBandLum = lum;
+            if (lum < 150) darkGhostPx++;
+            totalBand++;
+        }
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    genTex->Release(); hudlessTex->Release(); realTex->Release(); d->Release(); mv->Release();
+    g_api.destroy(&g_fgCtx, nullptr);
+    sc4->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool r2Fast   = (log.find("RDNA2 FAST") != std::string::npos);
+    const bool depthAct = (log.find("DEPTH-AWARE: ACTIVE") != std::string::npos);
+    const bool boundZ   = (log.find("DEPTH-AWARE: Bound t8/t9 logZ") != std::string::npos);
+    const bool cleanDm4 = (log.find("pass190_clean_dm4") != std::string::npos);
+    printf("[CASE27 rdna2_fast_async_depth_disocclusion_4x] r2Fast=%d depthAct=%d boundZ=%d cleanDm4=%d fgLum=%d fgSolid=%d darkGhost=%d/%d minLum=%d devRem=0x%08lX\n",
+           r2Fast ? 1 : 0, depthAct ? 1 : 0, boundZ ? 1 : 0, cleanDm4 ? 1 : 0,
+           fgLum, fgSolid ? 1 : 0, darkGhostPx, totalBand, minBandLum, (unsigned long)devRem);
+    return (failed || FAILED(devRem) || !r2Fast || !depthAct || !boundZ || !cleanDm4 || !fgSolid || darkGhostPx > totalBand / 20) ? 35 : 0;
+}
+
+// =========================================================================
+// CASE 28: Persistent Static Exact-Zero HUDLess (maxFlow=0.0020, Cyberpunk 2077 native FSR4)
+// Verifies AUTO-HUDLESS-GUARD detaches broken all-black HUDLess after seq>=210 even when the camera
+// is completely stationary (mv=0, maxFlow<=0.0032), while CASE 6 still protects <=165-frame loading screens!
+// =========================================================================
+static int case_static_exact_zero_hudless_autodetach_4x() {
+    writeIni("[Settings]\nFrameGenMode=4\nAutoVrrCap=2\nDisableHudless=0\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* blackHud = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    std::vector<uint8_t> zeros(W * H * 4, 0);
+    std::vector<uint8_t> sceneImg(W * H * 4);
+    for (uint32_t i = 0; i < W * H; ++i) {
+        sceneImg[i*4+0] = 120; sceneImg[i*4+1] = 150; sceneImg[i*4+2] = 110; sceneImg[i*4+3] = 255;
+    }
+    env.uploadRgba8(blackHud, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, zeros);
+
+    bool presentFailed = false;
+    for (int f = 1; f <= 350; ++f) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) {
+            env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, sceneImg);
+            curBB->Release();
+        }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = true;
+        cfg.HUDLessColor = mkRes(blackHud, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(2);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    blackHud->Release(); d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool detached  = (log.find("AUTO-HUDLESS-GUARD: Detached broken static exact-zero HUDLess") != std::string::npos);
+    const bool hudlessNo = (log.find("HUDLess=NO") != std::string::npos);
+    printf("[CASE28 static_exact_zero_hudless_autodetach_4x] detached=%d hudlessNo=%d devRem=0x%08lX\n",
+           detached ? 1 : 0, hudlessNo ? 1 : 0, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || !detached || !hudlessNo) ? 36 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -2199,6 +2738,12 @@ int main(int argc, char** argv) {
         if (strcmp(c, "3x_vrr_cap_no_inverted_phase_loop") == 0) return case_3x_vrr_cap_no_inverted_phase_loop();
         if (strcmp(c, "direct_sc_fgoff_pause_no_500ms_stall") == 0) return case_direct_sc_fgoff_pause_no_500ms_stall();
         if (strcmp(c, "ffx_sc_async_off_6x_no_g2r_clump") == 0) return case_ffx_sc_async_off_6x_no_g2r_clump();
+        if (strcmp(c, "3x_high_fps_async_off_fifo2_phase") == 0) return case_3x_high_fps_async_off_fifo2_phase();
+        if (strcmp(c, "cp2077_2x_nohudless_shadow_pacing") == 0) return case_cp2077_2x_nohudless_shadow_pacing();
+        if (strcmp(c, "cp2077_nohudless_shadow_2x_fidelity") == 0) return case_cp2077_nohudless_shadow_2x_fidelity();
+        if (strcmp(c, "cp2077_nohudless_shadow_3x_fidelity") == 0) return case_cp2077_nohudless_shadow_3x_fidelity();
+        if (strcmp(c, "rdna2_fast_async_depth_disocclusion_4x") == 0) return case_rdna2_fast_async_depth_disocclusion_4x();
+        if (strcmp(c, "static_exact_zero_hudless_autodetach_4x") == 0) return case_static_exact_zero_hudless_autodetach_4x();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -2227,9 +2772,15 @@ int main(int argc, char** argv) {
         "direct_sc_reset1_double_real_4x",
         "3x_vrr_cap_no_inverted_phase_loop",
         "direct_sc_fgoff_pause_no_500ms_stall",
-        "ffx_sc_async_off_6x_no_g2r_clump"
+        "ffx_sc_async_off_6x_no_g2r_clump",
+        "3x_high_fps_async_off_fifo2_phase",
+        "cp2077_2x_nohudless_shadow_pacing",
+        "cp2077_nohudless_shadow_2x_fidelity",
+        "cp2077_nohudless_shadow_3x_fidelity",
+        "rdna2_fast_async_depth_disocclusion_4x",
+        "static_exact_zero_hudless_autodetach_4x"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (22 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (28 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

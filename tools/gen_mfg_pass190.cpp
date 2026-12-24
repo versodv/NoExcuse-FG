@@ -291,7 +291,7 @@ half4 detectNoHudlessPin(
     float2 sp0 = unpackHalf2Safe(rawS0.x);
     float2 sp1 = unpackHalf2Safe(rawS1.x);
     float2 v3d = (ok0 && ok1) ? (sp0 - sp1)
-               : (ok0 ? (-2.0f * sp0) : (ok1 ? (2.0f * sp1) : fastVel(uv, flowScale, flowMinU, flowMaxU)));
+               : (ok0 ? (2.0f * sp0) : (ok1 ? (-2.0f * sp1) : fastVel(uv, flowScale, flowMinU, flowMaxU)));
     float v3dPx = length(v3d * imgDim);
 
     if (WaveActiveAllTrue(v3dPx < 1.1f)) {
@@ -424,8 +424,15 @@ half4 detectNoHudlessPin(
     float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
     float2 vFlow = f1 - f0;
     float vFlowPx = length(vFlow * imgDim);
+    // Guard sEdge against 3D ground/concrete pixels adjacent to cast shadows where one side matches v3d and optical flow is fast:
+    if (minMove < 0.040f && vFlowPx > max(2.5f * resScale, 0.35f * v3dPx)) {
+        sEdge = 0.0f;
+    }
+    // Restrict sBox to genuinely static 2D HUD panels so moving cast shadows / first-person hands (1-3.5 px) are never hard-pinned in 4x4 flow blocks:
     float sBox = (v3dPx > 2.5f)
-        ? (smoothstep(2.5f, 5.0f, v3dPx) * (1.0f - smoothstep(0.85f * resScale, max(2.2f * resScale, 0.12f * v3dPx), vFlowPx)))
+        ? (smoothstep(2.5f, 5.0f, v3dPx)
+           * (1.0f - smoothstep(0.45f * resScale, 1.35f * resScale, vFlowPx))
+           * (1.0f - smoothstep(0.012f, 0.032f, dStatic)))
         : 0.0f;
 
     float staticConf  = 1.0f - smoothstep(0.020f, 0.058f, dStatic);
@@ -597,7 +604,7 @@ float3 applyNoHudlessUiFix(
     float2 sp0 = unpackHalf2Safe(rs0.x);
     float2 sp1 = unpackHalf2Safe(rs1.x);
     bool coherent3d = ok0 && ok1 && (length((sp0 + sp1) * imgDim) < 3.0f);
-    float2 v3d = (ok0 && ok1) ? (sp0 - sp1) : (ok0 ? (-2.0f * sp0) : (ok1 ? (2.0f * sp1) : float2(0.0f, 0.0f)));
+    float2 v3d = (ok0 && ok1) ? (sp0 - sp1) : (ok0 ? (2.0f * sp0) : (ok1 ? (-2.0f * sp1) : float2(0.0f, 0.0f)));
     float v3dPx = length(v3d * imgDim);
     if (!WaveActiveAnyTrue(v3dPx > 2.5f)) return synthRgb;
     if (v3dPx <= 2.5f) return synthRgb;
@@ -621,12 +628,15 @@ float3 applyNoHudlessUiFix(
     bool maybeWipe = coherent3d && (length(vCenterIn * imgDim) < max(4.0f * resScale, 0.25f * v3dPx)) && (diffFl3d > max(6.5f * resScale, 0.35f * v3dPx));
     if (!WaveActiveAnyTrue(hasSlowFlow || maybeWipe)) return synthRgb;
 
-    // Photometric 3D-consistency gate (2 fetches ONCE): eliminates 99% of textured 3D world false triggers at 75%/100%!
+    // Photometric 3D-consistency gate (2 fetches ONCE): per-pixel + wave check prevents 8x4 wave-flood striping onto clean concrete outside shadows!
     float3 c0p = r_input_rgb0.Load(int3(xy, 0)).rgb;
     float3 c1p = r_input_rgb1.Load(int3(xy, 0)).rgb;
     float d0_3d_cur = percepDiff3(c0p, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
     float d1_3d_cur = percepDiff3(c1p, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
-    if (!WaveActiveAnyTrue((hasSlowFlow || maybeWipe) && max(d0_3d_cur, d1_3d_cur) > 0.085f)) return synthRgb;
+    float max3dMis = max(d0_3d_cur, d1_3d_cur);
+    float min3dMis = min(d0_3d_cur, d1_3d_cur);
+    if (!WaveActiveAnyTrue((hasSlowFlow || maybeWipe) && max3dMis > 0.085f)) return synthRgb;
+    if (max3dMis <= 0.085f) return synthRgb;
 
     // 1. Swaying 2D dialogue text & 1px divider lock (runs ONLY on ~3-5% waves touching slow 2D UI):
     [branch]
@@ -634,6 +644,8 @@ float3 applyNoHudlessUiFix(
         float3 m0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
         float3 m1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
         float3 bg3d = 0.5f * (m0 + m1);
+        float dMid3dPre = percepDiff3(m0, m1);
+        if (min3dMis < 0.045f && dMid3dPre < 0.045f && percepDiff3(synthRgb, bg3d) < 0.065f) return synthRgb;
 
         float  bestSc = -1.0f;
         float  dSway  = 1.0f;
@@ -642,6 +654,8 @@ float3 applyNoHudlessUiFix(
         float3 c0s = synthRgb, c1s = synthRgb;
         float2 dx2 = float2(2.0f * resScale * invImgDim.x, 0.0f);
         bool horizDom = (abs(v3d.x * imgDim.x) >= abs(v3d.y * imgDim.y));
+        float3 pBg3d = toPerceptual3(bg3d);
+        float  lBg3d = dot(pBg3d, float3(0.299f, 0.587f, 0.114f));
         [loop]
         for (int k = 0; k < 7; ++k) {
             float sgn = (k == 1) ? (4.0f * resScale) : (k == 2) ? (-4.0f * resScale)
@@ -667,6 +681,13 @@ float3 applyNoHudlessUiFix(
                         float dR1 = percepDiff3(cc, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(p1 + dx2, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
                         float errShape = max(abs(dL0 - dL1), abs(dR0 - dR1));
                         float edgeStr = max(dL0, dR0);
+                        bool twoSidedStroke = (min(dL0, dR0) > 0.060f) && (min(dL1, dR1) > 0.060f);
+                        float3 pCc = toPerceptual3(cc);
+                        float lCc = dot(pCc, float3(0.299f, 0.587f, 0.114f));
+                        float satCc = max(pCc.r, max(pCc.g, pCc.b)) - min(pCc.r, min(pCc.g, pCc.b));
+                        bool broadDarkShadow = (lCc + 0.05f < lBg3d) && (satCc < 0.22f) && !twoSidedStroke;
+                        // Blind +-2/4/6px probes (k > 0) exist strictly for thin 2D text/dividers -> never stamp broad shadows or hands!
+                        if (broadDarkShadow || (k > 0 && !twoSidedStroke)) continue;
                         bool gapDeghost = (dVsSyn > 0.085f) && (ds < 0.045f) && (edgeStr > 0.12f) && (errShape < 0.15f)
                                        && (min(percepDiff3(cc, bg3d), percepDiff3(cc, vRefRow)) < 0.065f);
                         if (dVsBg > 0.052f || gapDeghost) {
@@ -713,14 +734,25 @@ float3 applyNoHudlessUiFix(
                 if (swayAlpha >= 0.95f) return synthRgb;
             }
         } else if (!maybeWipe) {
-            // Clean floating-dialogue inter-letter gap where 0-flow/raw blend smeared a passing swaying letter over coherent 3D background:
-            float dMid3d = percepDiff3(m0, m1);
+            // Clean floating-dialogue inter-letter gap where 0-flow/raw blend smeared a passing swaying letter over coherent 3D background;
+            // guard against punching bright concrete holes inside a broad dark cast shadow!
+            float dMid3d = dMid3dPre;
             float dSynBg = percepDiff3(synthRgb, bg3d);
             if (dMid3d < 0.045f && dSynBg > 0.095f && percepDiff3(c0p, c1p) > 0.15f) {
-                float3 flG0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                float3 flG1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                if (percepDiff3(flG0, flG1) > 0.085f) {
-                    synthRgb = bg3d;
+                float lSyn = dot(toPerceptual3(synthRgb), float3(0.299f, 0.587f, 0.114f));
+                bool narrowGapOk = (lSyn + 0.05f >= lBg3d);
+                if (!narrowGapOk) {
+                    float2 gOff = horizDom ? float2(6.0f * resScale * invImgDim.x, 0.0f) : float2(0.0f, 6.0f * resScale * invImgDim.y);
+                    float3 gL = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv - gOff, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 gR = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + gOff, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    narrowGapOk = (percepDiff3(gL, bg3d) < 0.085f && percepDiff3(gR, bg3d) < 0.085f);
+                }
+                if (narrowGapOk) {
+                    float3 flG0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 flG1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    if (percepDiff3(flG0, flG1) > 0.085f) {
+                        synthRgb = bg3d;
+                    }
                 }
             }
         }
@@ -977,7 +1009,7 @@ float3 applyNoHudlessUiFix(
         float2 uvGuard0 = clamp(uv - TARGET_T * vRef, generationRectMinUV, generationRectMaxUV);
         float2 uvGuard1 = clamp(uv + (1.0f - TARGET_T) * vRef, generationRectMinUV, generationRectMaxUV);
         [branch]
-        if (!useBgFallback && (abs(DELTA_T) > 0.02f || hudlessAttachedFactor == 0)) {
+        if (!useBgFallback && abs(DELTA_T) > 0.02f) {
             if (WaveActiveAnyTrue(vRefLen > 8.0f)) {
                 if (vRefLen > 8.0f) {
                     float2 vf0 = fastVel(uvGuard0, flowScale, flowMinU, flowMaxU);
@@ -1027,7 +1059,8 @@ float3 applyNoHudlessUiFix(
 
                 float2 splat0 = unpackHalf2Safe(rawS0.x);
                 float2 splat1 = unpackHalf2Safe(rawS1.x);
-                float2 vSpVec = splat0 - splat1;
+                float2 vSpVec = bothSplat ? (splat0 - splat1)
+                              : (ok0 ? (2.0f * splat0) : (ok1 ? (-2.0f * splat1) : float2(0.0f, 0.0f)));
                 float  vSpPx  = length(vSpVec * imgDim);
                 float  resScaleSp = clamp(imgDim.y * (1.0f / 720.0f), 1.0f, 3.0f);
                 if (hudlessAttachedFactor == 0 && bothSplat && vSpPx > 4.5f && vRefLen < min(14.0f * resScaleSp, 0.42f * vSpPx)) {
@@ -1583,12 +1616,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float ws0Base = w03.x * (1.0f - v1Valid) + w03.y * v0Valid;
     float ws1Base = w03.x * v1Valid          + w03.y * (1.0f - v0Valid);
     float wsPair  = ws0Base + ws1Base;
-    float wsSym   = (wsPair > 1e-4f) ? saturate(2.0f * min(ws0Base, ws1Base) * rcp(wsPair)) : 0.0f;
+    float wsInvPair  = (wsPair > 1e-4f) ? rcp(wsPair) : 0.0f;
+    float wsSym      = saturate(2.0f * min(ws0Base, ws1Base) * wsInvPair);
+    float nearConfS0 = ok0 ? smoothstep(0.18f, 0.42f, ws0Base * wsInvPair) : 0.0f;
+    float nearConfS1 = ok1 ? smoothstep(0.18f, 0.42f, ws1Base * wsInvPair) : 0.0f;
 
     float wf0Base = w03.z;
     float wf1Base = w03.w;
     float wfPair  = wf0Base + wf1Base;
-    float wfSym   = (wfPair > 1e-4f) ? saturate(2.0f * min(wf0Base, wf1Base) * rcp(wfPair)) : 0.0f;
+    float wfInvPair  = (wfPair > 1e-4f) ? rcp(wfPair) : 0.0f;
+    float wfSym      = saturate(2.0f * min(wf0Base, wf1Base) * wfInvPair);
+    float nearConfF0 = smoothstep(0.18f, 0.42f, wf0Base * wfInvPair);
+    float nearConfF1 = smoothstep(0.18f, 0.42f, wf1Base * wfInvPair);
 
     float3 bypassC = float3(0.0f, 0.0f, 0.0f);
     if (earlyBypass) {
@@ -1643,9 +1682,10 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                         float  mFar = length((vFar - myV) * imgDim);
                         float  occ  = smoothstep(max(5.0f, 0.25f * vS1Px), max(10.0f, 0.55f * vS1Px), mFar);
                         if (occ > 1e-3f) {
-                            float sh = ws1 * occ;
-                            ws1 -= sh;
-                            ws0 += sh;
+                            float redir = occ * nearConfS0;
+                            float pull  = occ - redir;
+                            if (redir > 1e-3f) { float sh = ws1 * redir; ws1 -= sh; ws0 += sh; }
+                            if (pull  > 1e-3f) { uvS1 = clamp(uv - lerp(s1, 1.0f, pull) * effS1, generationRectMinUV, generationRectMaxUV); }
                             if (noHud && occ > 0.05f) gHit = true;
                         }
                     } else if (t > 0.5f && ws0 > 1e-4f && vS0Px > 6.0f && !oobS1) {
@@ -1654,9 +1694,10 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                         float  mFar = length((vFar - myV) * imgDim);
                         float  occ  = smoothstep(max(5.0f, 0.25f * vS0Px), max(10.0f, 0.55f * vS0Px), mFar);
                         if (occ > 1e-3f) {
-                            float sh = ws0 * occ;
-                            ws0 -= sh;
-                            ws1 += sh;
+                            float redir = occ * nearConfS1;
+                            float pull  = occ - redir;
+                            if (redir > 1e-3f) { float sh = ws0 * redir; ws0 -= sh; ws1 += sh; }
+                            if (pull  > 1e-3f) { uvS0 = clamp(uv - lerp(s0, 1.0f, pull) * effS0, generationRectMinUV, generationRectMaxUV); }
                             if (noHud && occ > 0.05f) gHit = true;
                         }
                     }
@@ -1677,16 +1718,16 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     }
                     [branch]
                     if (agBiasS > 1e-3f) {
-                        if (t <= 0.5f) { float sh = ws1 * agBiasS; ws1 -= sh; ws0 += sh; }
-                        else           { float sh = ws0 * agBiasS; ws0 -= sh; ws1 += sh; }
+                        if (t <= 0.5f) { float sh = ws1 * (agBiasS * nearConfS0); ws1 -= sh; ws0 += sh; }
+                        else           { float sh = ws0 * (agBiasS * nearConfS1); ws0 -= sh; ws1 += sh; }
                     } else if (isOffMid && !oobS0 && !oobS1 && max(vS0Px, vS1Px) > 6.0f && dPair > 0.065f) {
                         float photoBias = smoothstep(0.065f, 0.16f, dPair) * smoothstep(0.10f, 0.45f, offMidMag);
                         if (t < 0.5f) {
-                            float sh = ws1 * photoBias;
+                            float sh = ws1 * (photoBias * nearConfS0);
                             ws1 -= sh;
                             ws0 += sh;
                         } else {
-                            float sh = ws0 * photoBias;
+                            float sh = ws0 * (photoBias * nearConfS1);
                             ws0 -= sh;
                             ws1 += sh;
                         }
@@ -1721,8 +1762,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     }
                     float rej0 = occS0 * (1.0f - occS1);
                     float rej1 = occS1 * (1.0f - occS0);
-                    if (rej0 > 1e-3f) { float sh = ws0 * rej0; ws0 -= sh; ws1 += sh; if (noHud && rej0 > 0.05f) gHit = true; }
-                    if (rej1 > 1e-3f) { float sh = ws1 * rej1; ws1 -= sh; ws0 += sh; if (noHud && rej1 > 0.05f) gHit = true; }
+                    if (rej0 > 1e-3f) {
+                        float redir1 = rej0 * nearConfS1;
+                        float pull0  = (s0 > 1.0f) ? (rej0 - redir1) : 0.0f;
+                        if (redir1 > 1e-3f) { float sh = ws0 * redir1; ws0 -= sh; ws1 += sh; }
+                        if (pull0  > 1e-3f) { uvS0 = clamp(uv - lerp(s0, 1.0f, pull0) * effS0, generationRectMinUV, generationRectMaxUV); }
+                        if (noHud && rej0 > 0.05f) gHit = true;
+                    }
+                    if (rej1 > 1e-3f) {
+                        float redir0 = rej1 * nearConfS0;
+                        float pull1  = (s1 > 1.0f) ? (rej1 - redir0) : 0.0f;
+                        if (redir0 > 1e-3f) { float sh = ws1 * redir0; ws1 -= sh; ws0 += sh; }
+                        if (pull1  > 1e-3f) { uvS1 = clamp(uv - lerp(s1, 1.0f, pull1) * effS1, generationRectMinUV, generationRectMaxUV); }
+                        if (noHud && rej1 > 0.05f) gHit = true;
+                    }
                 }
 
                 bool   hasS0 = (ws0 > 1e-4f);
@@ -1740,16 +1793,16 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     }
                     [branch]
                     if (agBiasS > 1e-3f) {
-                        if (t <= 0.5f && occS0 < 0.15f)      { float sh = ws1 * agBiasS; ws1 -= sh; ws0 += sh; }
-                        else if (t > 0.5f && occS1 < 0.15f)  { float sh = ws0 * agBiasS; ws0 -= sh; ws1 += sh; }
+                        if (t <= 0.5f && occS0 < 0.15f)      { float sh = ws1 * (agBiasS * nearConfS0); ws1 -= sh; ws0 += sh; }
+                        else if (t > 0.5f && occS1 < 0.15f)  { float sh = ws0 * (agBiasS * nearConfS1); ws0 -= sh; ws1 += sh; }
                     } else if (isOffMid && !oobS0 && !oobS1 && max(vS0Px, vS1Px) > 6.0f && dPair > 0.065f) {
                         float photoBias = smoothstep(0.065f, 0.16f, dPair) * smoothstep(0.10f, 0.45f, offMidMag);
                         if (t < 0.5f && occS0 < 0.15f) {
-                            float sh = ws1 * photoBias;
+                            float sh = ws1 * (photoBias * nearConfS0);
                             ws1 -= sh;
                             ws0 += sh;
                         } else if (t > 0.5f && occS1 < 0.15f) {
-                            float sh = ws0 * photoBias;
+                            float sh = ws0 * (photoBias * nearConfS1);
                             ws0 -= sh;
                             ws1 += sh;
                         }
@@ -1794,9 +1847,10 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                         float  mFar = length((vFar - myV) * imgDim);
                         float  occ  = smoothstep(max(5.0f, 0.25f * vF1Px), max(10.0f, 0.55f * vF1Px), mFar);
                         if (occ > 1e-3f) {
-                            float sh = mw3 * occ;
-                            mw3 -= sh;
-                            mw2 += sh;
+                            float redir = occ * nearConfF0;
+                            float pull  = occ - redir;
+                            if (redir > 1e-3f) { float sh = mw3 * redir; mw3 -= sh; mw2 += sh; }
+                            if (pull  > 1e-3f) { uvF1 = clamp(uv + lerp(s1, 1.0f, pull) * flow1, generationRectMinUV, generationRectMaxUV); }
                             if (noHud && occ > 0.05f) gHit = true;
                         }
                     } else if (t > 0.5f && mw2 > 1e-4f && vF0Px > 6.0f && !oobF1) {
@@ -1807,9 +1861,10 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                         float  mFar = length((vFar - myV) * imgDim);
                         float  occ  = smoothstep(max(5.0f, 0.25f * vF0Px), max(10.0f, 0.55f * vF0Px), mFar);
                         if (occ > 1e-3f) {
-                            float sh = mw2 * occ;
-                            mw2 -= sh;
-                            mw3 += sh;
+                            float redir = occ * nearConfF1;
+                            float pull  = occ - redir;
+                            if (redir > 1e-3f) { float sh = mw2 * redir; mw2 -= sh; mw3 += sh; }
+                            if (pull  > 1e-3f) { uvF0 = clamp(uv + lerp(s0, 1.0f, pull) * flow0, generationRectMinUV, generationRectMaxUV); }
                             if (noHud && occ > 0.05f) gHit = true;
                         }
                     }
@@ -1830,16 +1885,16 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     }
                     [branch]
                     if (agBiasF > 1e-3f) {
-                        if (t <= 0.5f) { float sh = mw3 * agBiasF; mw3 -= sh; mw2 += sh; }
-                        else           { float sh = mw2 * agBiasF; mw2 -= sh; mw3 += sh; }
+                        if (t <= 0.5f) { float sh = mw3 * (agBiasF * nearConfF0); mw3 -= sh; mw2 += sh; }
+                        else           { float sh = mw2 * (agBiasF * nearConfF1); mw2 -= sh; mw3 += sh; }
                     } else if (isOffMid && !oobF0 && !oobF1 && max(vF0Px, vF1Px) > 6.0f && dPair > 0.065f) {
                         float photoBias = smoothstep(0.065f, 0.16f, dPair) * smoothstep(0.10f, 0.45f, offMidMag);
                         if (t < 0.5f) {
-                            float sh = mw3 * photoBias;
+                            float sh = mw3 * (photoBias * nearConfF0);
                             mw3 -= sh;
                             mw2 += sh;
                         } else {
-                            float sh = mw2 * photoBias;
+                            float sh = mw2 * (photoBias * nearConfF1);
                             mw2 -= sh;
                             mw3 += sh;
                         }
@@ -1879,8 +1934,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     }
                     float rej0 = occF0 * (1.0f - occF1);
                     float rej1 = occF1 * (1.0f - occF0);
-                    if (rej0 > 1e-3f) { float sh = mw2 * rej0; mw2 -= sh; mw3 += sh; if (noHud && rej0 > 0.05f) gHit = true; }
-                    if (rej1 > 1e-3f) { float sh = mw3 * rej1; mw3 -= sh; mw2 += sh; if (noHud && rej1 > 0.05f) gHit = true; }
+                    if (rej0 > 1e-3f) {
+                        float redir1 = rej0 * nearConfF1;
+                        float pull0  = (s0 > 1.0f) ? (rej0 - redir1) : 0.0f;
+                        if (redir1 > 1e-3f) { float sh = mw2 * redir1; mw2 -= sh; mw3 += sh; }
+                        if (pull0  > 1e-3f) { uvF0 = clamp(uv + lerp(s0, 1.0f, pull0) * flow0, generationRectMinUV, generationRectMaxUV); }
+                        if (noHud && rej0 > 0.05f) gHit = true;
+                    }
+                    if (rej1 > 1e-3f) {
+                        float redir0 = rej1 * nearConfF0;
+                        float pull1  = (s1 > 1.0f) ? (rej1 - redir0) : 0.0f;
+                        if (redir0 > 1e-3f) { float sh = mw3 * redir0; mw3 -= sh; mw2 += sh; }
+                        if (pull1  > 1e-3f) { uvF1 = clamp(uv + lerp(s1, 1.0f, pull1) * flow1, generationRectMinUV, generationRectMaxUV); }
+                        if (noHud && rej1 > 0.05f) gHit = true;
+                    }
                 }
 
                 bool   hasF0 = (mw2 > 1e-4f);
@@ -1898,16 +1965,16 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     }
                     [branch]
                     if (agBiasF > 1e-3f) {
-                        if (t <= 0.5f && occF0 < 0.15f)      { float sh = mw3 * agBiasF; mw3 -= sh; mw2 += sh; }
-                        else if (t > 0.5f && occF1 < 0.15f)  { float sh = mw2 * agBiasF; mw2 -= sh; mw3 += sh; }
+                        if (t <= 0.5f && occF0 < 0.15f)      { float sh = mw3 * (agBiasF * nearConfF0); mw3 -= sh; mw2 += sh; }
+                        else if (t > 0.5f && occF1 < 0.15f)  { float sh = mw2 * (agBiasF * nearConfF1); mw2 -= sh; mw3 += sh; }
                     } else if (isOffMid && !oobF0 && !oobF1 && max(vF0Px, vF1Px) > 6.0f && dPair > 0.065f) {
                         float photoBias = smoothstep(0.065f, 0.16f, dPair) * smoothstep(0.10f, 0.45f, offMidMag);
                         if (t < 0.5f && occF0 < 0.15f) {
-                            float sh = mw3 * photoBias;
+                            float sh = mw3 * (photoBias * nearConfF0);
                             mw3 -= sh;
                             mw2 += sh;
                         } else if (t > 0.5f && occF1 < 0.15f) {
-                            float sh = mw2 * photoBias;
+                            float sh = mw2 * (photoBias * nearConfF1);
                             mw2 -= sh;
                             mw3 += sh;
                         }
@@ -2383,12 +2450,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float ws0Base = w03.x * (1.0f - v1Valid) + w03.y * v0Valid;
     float ws1Base = w03.x * v1Valid          + w03.y * (1.0f - v0Valid);
     float wsPair  = ws0Base + ws1Base;
-    float wsSym   = (wsPair > 1e-4f) ? saturate(2.0f * min(ws0Base, ws1Base) * rcp(wsPair)) : 0.0f;
+    float wsInvPair  = (wsPair > 1e-4f) ? rcp(wsPair) : 0.0f;
+    float wsSym      = saturate(2.0f * min(ws0Base, ws1Base) * wsInvPair);
+    float nearConfS0 = ok0 ? smoothstep(0.18f, 0.42f, ws0Base * wsInvPair) : 0.0f;
+    float nearConfS1 = ok1 ? smoothstep(0.18f, 0.42f, ws1Base * wsInvPair) : 0.0f;
 
     float wf0Base = w03.z;
     float wf1Base = w03.w;
     float wfPair  = wf0Base + wf1Base;
-    float wfSym   = (wfPair > 1e-4f) ? saturate(2.0f * min(wf0Base, wf1Base) * rcp(wfPair)) : 0.0f;
+    float wfInvPair  = (wfPair > 1e-4f) ? rcp(wfPair) : 0.0f;
+    float wfSym      = saturate(2.0f * min(wf0Base, wf1Base) * wfInvPair);
+    float nearConfF0 = smoothstep(0.18f, 0.42f, wf0Base * wfInvPair);
+    float nearConfF1 = smoothstep(0.18f, 0.42f, wf1Base * wfInvPair);
 
     [loop]
     for (int i = 0; i < NUM_OUTS; ++i) {
@@ -2434,9 +2507,10 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     float  mFar = length((vFar - myV) * imgDim);
                     float  occ  = smoothstep(max(5.0f, 0.25f * vS1Px), max(10.0f, 0.55f * vS1Px), mFar);
                     if (occ > 1e-3f) {
-                        float sh = ws1 * occ;
-                        ws1 -= sh;
-                        ws0 += sh;
+                        float redir = occ * nearConfS0;
+                        float pull  = occ - redir;
+                        if (redir > 1e-3f) { float sh = ws1 * redir; ws1 -= sh; ws0 += sh; }
+                        if (pull  > 1e-3f) { uvS1 = clamp(uv - lerp(s1, 1.0f, pull) * effS1, generationRectMinUV, generationRectMaxUV); }
                     }
                 } else if (t > 0.5f && ws0 > 1e-4f && vS0Px > 6.0f && !oobS1) {
                     float2 myV  = 2.0f * effS0;
@@ -2444,9 +2518,10 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     float  mFar = length((vFar - myV) * imgDim);
                     float  occ  = smoothstep(max(5.0f, 0.25f * vS0Px), max(10.0f, 0.55f * vS0Px), mFar);
                     if (occ > 1e-3f) {
-                        float sh = ws0 * occ;
-                        ws0 -= sh;
-                        ws1 += sh;
+                        float redir = occ * nearConfS1;
+                        float pull  = occ - redir;
+                        if (redir > 1e-3f) { float sh = ws0 * redir; ws0 -= sh; ws1 += sh; }
+                        if (pull  > 1e-3f) { uvS0 = clamp(uv - lerp(s0, 1.0f, pull) * effS0, generationRectMinUV, generationRectMaxUV); }
                     }
                 }
             }
@@ -2464,16 +2539,16 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     : 0.0f;
                 [branch]
                 if (agBiasS > 1e-3f) {
-                    if (t <= 0.5f) { float sh = ws1 * agBiasS; ws1 -= sh; ws0 += sh; }
-                    else           { float sh = ws0 * agBiasS; ws0 -= sh; ws1 += sh; }
+                    if (t <= 0.5f) { float sh = ws1 * (agBiasS * nearConfS0); ws1 -= sh; ws0 += sh; }
+                    else           { float sh = ws0 * (agBiasS * nearConfS1); ws0 -= sh; ws1 += sh; }
                 } else if (isOffMid && max(vS0Px, vS1Px) > 6.0f && dPair > 0.065f) {
                     float photoBias = smoothstep(0.065f, 0.16f, dPair) * smoothstep(0.10f, 0.45f, offMidMag);
                     if (t < 0.5f) {
-                        float sh = ws1 * photoBias;
+                        float sh = ws1 * (photoBias * nearConfS0);
                         ws1 -= sh;
                         ws0 += sh;
                     } else {
-                        float sh = ws0 * photoBias;
+                        float sh = ws0 * (photoBias * nearConfS1);
                         ws0 -= sh;
                         ws1 += sh;
                     }
@@ -2508,8 +2583,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                 }
                 float rej0 = occS0 * (1.0f - occS1);
                 float rej1 = occS1 * (1.0f - occS0);
-                if (rej0 > 1e-3f) { float sh = ws0 * rej0; ws0 -= sh; ws1 += sh; }
-                if (rej1 > 1e-3f) { float sh = ws1 * rej1; ws1 -= sh; ws0 += sh; }
+                if (rej0 > 1e-3f) {
+                    float redir1 = rej0 * nearConfS1;
+                    float pull0  = (s0 > 1.0f) ? (rej0 - redir1) : 0.0f;
+                    if (redir1 > 1e-3f) { float sh = ws0 * redir1; ws0 -= sh; ws1 += sh; }
+                    if (pull0  > 1e-3f) { uvS0 = clamp(uv - lerp(s0, 1.0f, pull0) * effS0, generationRectMinUV, generationRectMaxUV); }
+                }
+                if (rej1 > 1e-3f) {
+                    float redir0 = rej1 * nearConfS0;
+                    float pull1  = (s1 > 1.0f) ? (rej1 - redir0) : 0.0f;
+                    if (redir0 > 1e-3f) { float sh = ws1 * redir0; ws1 -= sh; ws0 += sh; }
+                    if (pull1  > 1e-3f) { uvS1 = clamp(uv - lerp(s1, 1.0f, pull1) * effS1, generationRectMinUV, generationRectMaxUV); }
+                }
             }
 
             bool   hasS0 = (ws0 > 1e-4f);
@@ -2524,16 +2609,16 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     : 0.0f;
                 [branch]
                 if (agBiasS > 1e-3f) {
-                    if (t <= 0.5f && occS0 < 0.15f)      { float sh = ws1 * agBiasS; ws1 -= sh; ws0 += sh; }
-                    else if (t > 0.5f && occS1 < 0.15f)  { float sh = ws0 * agBiasS; ws0 -= sh; ws1 += sh; }
+                    if (t <= 0.5f && occS0 < 0.15f)      { float sh = ws1 * (agBiasS * nearConfS0); ws1 -= sh; ws0 += sh; }
+                    else if (t > 0.5f && occS1 < 0.15f)  { float sh = ws0 * (agBiasS * nearConfS1); ws0 -= sh; ws1 += sh; }
                 } else if (isOffMid && max(vS0Px, vS1Px) > 6.0f && dPair > 0.065f) {
                     float photoBias = smoothstep(0.065f, 0.16f, dPair) * smoothstep(0.10f, 0.45f, offMidMag);
                     if (t < 0.5f && occS0 < 0.15f) {
-                        float sh = ws1 * photoBias;
+                        float sh = ws1 * (photoBias * nearConfS0);
                         ws1 -= sh;
                         ws0 += sh;
                     } else if (t > 0.5f && occS1 < 0.15f) {
-                        float sh = ws0 * photoBias;
+                        float sh = ws0 * (photoBias * nearConfS1);
                         ws0 -= sh;
                         ws1 += sh;
                     }
@@ -2577,9 +2662,10 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     float  mFar = length((vFar - myV) * imgDim);
                     float  occ  = smoothstep(max(5.0f, 0.25f * vF1Px), max(10.0f, 0.55f * vF1Px), mFar);
                     if (occ > 1e-3f) {
-                        float sh = mw3 * occ;
-                        mw3 -= sh;
-                        mw2 += sh;
+                        float redir = occ * nearConfF0;
+                        float pull  = occ - redir;
+                        if (redir > 1e-3f) { float sh = mw3 * redir; mw3 -= sh; mw2 += sh; }
+                        if (pull  > 1e-3f) { uvF1 = clamp(uv + lerp(s1, 1.0f, pull) * flow1, generationRectMinUV, generationRectMaxUV); }
                     }
                 } else if (t > 0.5f && mw2 > 1e-4f && vF0Px > 6.0f && !oobF1) {
                     float2 myV  = -2.0f * flow0;
@@ -2587,9 +2673,10 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     float  mFar = length((vFar - myV) * imgDim);
                     float  occ  = smoothstep(max(5.0f, 0.25f * vF0Px), max(10.0f, 0.55f * vF0Px), mFar);
                     if (occ > 1e-3f) {
-                        float sh = mw2 * occ;
-                        mw2 -= sh;
-                        mw3 += sh;
+                        float redir = occ * nearConfF1;
+                        float pull  = occ - redir;
+                        if (redir > 1e-3f) { float sh = mw2 * redir; mw2 -= sh; mw3 += sh; }
+                        if (pull  > 1e-3f) { uvF0 = clamp(uv + lerp(s0, 1.0f, pull) * flow0, generationRectMinUV, generationRectMaxUV); }
                     }
                 }
             }
@@ -2606,16 +2693,16 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     : 0.0f;
                 [branch]
                 if (agBiasF > 1e-3f) {
-                    if (t <= 0.5f) { float sh = mw3 * agBiasF; mw3 -= sh; mw2 += sh; }
-                    else           { float sh = mw2 * agBiasF; mw2 -= sh; mw3 += sh; }
+                    if (t <= 0.5f) { float sh = mw3 * (agBiasF * nearConfF0); mw3 -= sh; mw2 += sh; }
+                    else           { float sh = mw2 * (agBiasF * nearConfF1); mw2 -= sh; mw3 += sh; }
                 } else if (isOffMid && max(vF0Px, vF1Px) > 6.0f && dPair > 0.065f) {
                     float photoBias = smoothstep(0.065f, 0.16f, dPair) * smoothstep(0.10f, 0.45f, offMidMag);
                     if (t < 0.5f) {
-                        float sh = mw3 * photoBias;
+                        float sh = mw3 * (photoBias * nearConfF0);
                         mw3 -= sh;
                         mw2 += sh;
                     } else {
-                        float sh = mw2 * photoBias;
+                        float sh = mw2 * (photoBias * nearConfF1);
                         mw2 -= sh;
                         mw3 += sh;
                     }
@@ -2650,8 +2737,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                 }
                 float rej0 = occF0 * (1.0f - occF1);
                 float rej1 = occF1 * (1.0f - occF0);
-                if (rej0 > 1e-3f) { float sh = mw2 * rej0; mw2 -= sh; mw3 += sh; }
-                if (rej1 > 1e-3f) { float sh = mw3 * rej1; mw3 -= sh; mw2 += sh; }
+                if (rej0 > 1e-3f) {
+                    float redir1 = rej0 * nearConfF1;
+                    float pull0  = (s0 > 1.0f) ? (rej0 - redir1) : 0.0f;
+                    if (redir1 > 1e-3f) { float sh = mw2 * redir1; mw2 -= sh; mw3 += sh; }
+                    if (pull0  > 1e-3f) { uvF0 = clamp(uv + lerp(s0, 1.0f, pull0) * flow0, generationRectMinUV, generationRectMaxUV); }
+                }
+                if (rej1 > 1e-3f) {
+                    float redir0 = rej1 * nearConfF0;
+                    float pull1  = (s1 > 1.0f) ? (rej1 - redir0) : 0.0f;
+                    if (redir0 > 1e-3f) { float sh = mw3 * redir0; mw3 -= sh; mw2 += sh; }
+                    if (pull1  > 1e-3f) { uvF1 = clamp(uv + lerp(s1, 1.0f, pull1) * flow1, generationRectMinUV, generationRectMaxUV); }
+                }
             }
 
             bool   hasF0 = (mw2 > 1e-4f);
@@ -2666,16 +2763,16 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     : 0.0f;
                 [branch]
                 if (agBiasF > 1e-3f) {
-                    if (t <= 0.5f && occF0 < 0.15f)      { float sh = mw3 * agBiasF; mw3 -= sh; mw2 += sh; }
-                    else if (t > 0.5f && occF1 < 0.15f)  { float sh = mw2 * agBiasF; mw2 -= sh; mw3 += sh; }
+                    if (t <= 0.5f && occF0 < 0.15f)      { float sh = mw3 * (agBiasF * nearConfF0); mw3 -= sh; mw2 += sh; }
+                    else if (t > 0.5f && occF1 < 0.15f)  { float sh = mw2 * (agBiasF * nearConfF1); mw2 -= sh; mw3 += sh; }
                 } else if (isOffMid && max(vF0Px, vF1Px) > 6.0f && dPair > 0.065f) {
                     float photoBias = smoothstep(0.065f, 0.16f, dPair) * smoothstep(0.10f, 0.45f, offMidMag);
                     if (t < 0.5f && occF0 < 0.15f) {
-                        float sh = mw3 * photoBias;
+                        float sh = mw3 * (photoBias * nearConfF0);
                         mw3 -= sh;
                         mw2 += sh;
                     } else if (t > 0.5f && occF1 < 0.15f) {
-                        float sh = mw2 * photoBias;
+                        float sh = mw2 * (photoBias * nearConfF1);
                         mw2 -= sh;
                         mw3 += sh;
                     }
@@ -3185,12 +3282,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float ws0Base = w03.x * (1.0f - v1Valid) + w03.y * v0Valid;
     float ws1Base = w03.x * v1Valid          + w03.y * (1.0f - v0Valid);
     float wsPair  = ws0Base + ws1Base;
-    float wsSym   = (wsPair > 1e-4f) ? saturate(2.0f * min(ws0Base, ws1Base) * rcp(wsPair)) : 0.0f;
+    float wsInvPair  = (wsPair > 1e-4f) ? rcp(wsPair) : 0.0f;
+    float wsSym      = saturate(2.0f * min(ws0Base, ws1Base) * wsInvPair);
+    float nearConfS0 = ok0 ? smoothstep(0.18f, 0.42f, ws0Base * wsInvPair) : 0.0f;
+    float nearConfS1 = ok1 ? smoothstep(0.18f, 0.42f, ws1Base * wsInvPair) : 0.0f;
 
     float wf0Base = w03.z;
     float wf1Base = w03.w;
     float wfPair  = wf0Base + wf1Base;
-    float wfSym   = (wfPair > 1e-4f) ? saturate(2.0f * min(wf0Base, wf1Base) * rcp(wfPair)) : 0.0f;
+    float wfInvPair  = (wfPair > 1e-4f) ? rcp(wfPair) : 0.0f;
+    float wfSym      = saturate(2.0f * min(wf0Base, wf1Base) * wfInvPair);
+    float nearConfF0 = smoothstep(0.18f, 0.42f, wf0Base * wfInvPair);
+    float nearConfF1 = smoothstep(0.18f, 0.42f, wf1Base * wfInvPair);
     bool  canFgRescue = hasDepth && ok0 && ok1 && (wfPair + w4 > 0.25f) &&
         ((needFlow && (wfPair > 0.15f) && length((splat0 + flow0) * imgDim) > 12.0f) ||
          ((w4 > 0.25f) && length(splat0 * imgDim) > 12.0f));
@@ -3251,11 +3354,17 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     float rej0 = occS0 * (1.0f - occS1);
                     float rej1 = occS1 * (1.0f - occS0);
                     if (rej0 > 1e-3f) {
-                        float sh = ws0 * rej0; ws0 -= sh; ws1 += sh;
+                        float redir1 = rej0 * nearConfS1;
+                        float pull0  = (s0 > 1.0f) ? (rej0 - redir1) : 0.0f;
+                        if (redir1 > 1e-3f) { float sh = ws0 * redir1; ws0 -= sh; ws1 += sh; }
+                        if (pull0  > 1e-3f) { uvS0 = clamp(uv - lerp(s0, 1.0f, pull0) * effS0, generationRectMinUV, generationRectMaxUV); }
                         if (noHud && rej0 > 0.05f) gHit = true;
                     }
                     if (rej1 > 1e-3f) {
-                        float sh = ws1 * rej1; ws1 -= sh; ws0 += sh;
+                        float redir0 = rej1 * nearConfS0;
+                        float pull1  = (s1 > 1.0f) ? (rej1 - redir0) : 0.0f;
+                        if (redir0 > 1e-3f) { float sh = ws1 * redir0; ws1 -= sh; ws0 += sh; }
+                        if (pull1  > 1e-3f) { uvS1 = clamp(uv - lerp(s1, 1.0f, pull1) * effS1, generationRectMinUV, generationRectMaxUV); }
                         if (noHud && rej1 > 0.05f) gHit = true;
                     }
                 }
@@ -3274,18 +3383,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                         : 0.0f;
                     [branch]
                     if (agBiasS > 1e-3f) {
-                        if (t <= 0.5f && occS0 < 0.15f)     { float sh = ws1 * agBiasS; ws1 -= sh; ws0 += sh; }
-                        else if (t > 0.5f && occS1 < 0.15f) { float sh = ws0 * agBiasS; ws0 -= sh; ws1 += sh; }
+                        if (t <= 0.5f && occS0 < 0.15f)     { float sh = ws1 * (agBiasS * nearConfS0); ws1 -= sh; ws0 += sh; }
+                        else if (t > 0.5f && occS1 < 0.15f) { float sh = ws0 * (agBiasS * nearConfS1); ws0 -= sh; ws1 += sh; }
                     } else if (isOffMid && dPair > 0.065f && !oobS0 && !oobS1) {
-                        float pBase = (max(vS0Px, vS1Px) > 6.0f) ? smoothstep(0.065f, 0.16f, dPair) : smoothstep(0.16f, 0.32f, dPair);
+                        float vMaxS = max(vS0Px, vS1Px);
+                        float pBase = (vMaxS > 6.0f) ? smoothstep(0.065f, 0.16f, dPair)
+                                                     : (smoothstep(0.16f, 0.32f, dPair) * smoothstep(2.5f, 5.5f, vMaxS));
                         float photoBias = pBase * smoothstep(0.10f, 0.45f, offMidMag);
                         if (photoBias > 1e-3f) {
                             if (t < 0.5f && occS0 < 0.15f) {
-                                float sh = ws1 * photoBias;
+                                float sh = ws1 * (photoBias * nearConfS0);
                                 ws1 -= sh;
                                 ws0 += sh;
                             } else if (t > 0.5f && occS1 < 0.15f) {
-                                float sh = ws0 * photoBias;
+                                float sh = ws0 * (photoBias * nearConfS1);
                                 ws0 -= sh;
                                 ws1 += sh;
                             }
@@ -3328,11 +3439,17 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     float rej0 = occF0 * (1.0f - occF1);
                     float rej1 = occF1 * (1.0f - occF0);
                     if (rej0 > 1e-3f) {
-                        float sh = mw2 * rej0; mw2 -= sh; mw3 += sh;
+                        float redir1 = rej0 * nearConfF1;
+                        float pull0  = (s0 > 1.0f) ? (rej0 - redir1) : 0.0f;
+                        if (redir1 > 1e-3f) { float sh = mw2 * redir1; mw2 -= sh; mw3 += sh; }
+                        if (pull0  > 1e-3f) { uvF0 = clamp(uv + lerp(s0, 1.0f, pull0) * flow0, generationRectMinUV, generationRectMaxUV); }
                         if (noHud && rej0 > 0.05f) gHit = true;
                     }
                     if (rej1 > 1e-3f) {
-                        float sh = mw3 * rej1; mw3 -= sh; mw2 += sh;
+                        float redir0 = rej1 * nearConfF0;
+                        float pull1  = (s1 > 1.0f) ? (rej1 - redir0) : 0.0f;
+                        if (redir0 > 1e-3f) { float sh = mw3 * redir0; mw3 -= sh; mw2 += sh; }
+                        if (pull1  > 1e-3f) { uvF1 = clamp(uv + lerp(s1, 1.0f, pull1) * flow1, generationRectMinUV, generationRectMaxUV); }
                         if (noHud && rej1 > 0.05f) gHit = true;
                     }
                 }
@@ -3350,18 +3467,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                         : 0.0f;
                     [branch]
                     if (agBiasF > 1e-3f) {
-                        if (t <= 0.5f && occF0 < 0.15f)     { float sh = mw3 * agBiasF; mw3 -= sh; mw2 += sh; }
-                        else if (t > 0.5f && occF1 < 0.15f) { float sh = mw2 * agBiasF; mw2 -= sh; mw3 += sh; }
+                        if (t <= 0.5f && occF0 < 0.15f)     { float sh = mw3 * (agBiasF * nearConfF0); mw3 -= sh; mw2 += sh; }
+                        else if (t > 0.5f && occF1 < 0.15f) { float sh = mw2 * (agBiasF * nearConfF1); mw2 -= sh; mw3 += sh; }
                     } else if (isOffMid && dPair > 0.065f && !oobF0 && !oobF1) {
-                        float pBase = (max(vF0Px, vF1Px) > 6.0f) ? smoothstep(0.065f, 0.16f, dPair) : smoothstep(0.16f, 0.32f, dPair);
+                        float vMaxF = max(vF0Px, vF1Px);
+                        float pBase = (vMaxF > 6.0f) ? smoothstep(0.065f, 0.16f, dPair)
+                                                     : (smoothstep(0.16f, 0.32f, dPair) * smoothstep(2.5f, 5.5f, vMaxF));
                         float photoBias = pBase * smoothstep(0.10f, 0.45f, offMidMag);
                         if (photoBias > 1e-3f) {
                             if (t < 0.5f && occF0 < 0.15f) {
-                                float sh = mw3 * photoBias;
+                                float sh = mw3 * (photoBias * nearConfF0);
                                 mw3 -= sh;
                                 mw2 += sh;
                             } else if (t > 0.5f && occF1 < 0.15f) {
-                                float sh = mw2 * photoBias;
+                                float sh = mw2 * (photoBias * nearConfF1);
                                 mw2 -= sh;
                                 mw3 += sh;
                             }
@@ -3932,12 +4051,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float ws0Base = w03.x * (1.0f - v1Valid) + w03.y * v0Valid;
     float ws1Base = w03.x * v1Valid          + w03.y * (1.0f - v0Valid);
     float wsPair  = ws0Base + ws1Base;
-    float wsSym   = (wsPair > 1e-4f) ? saturate(2.0f * min(ws0Base, ws1Base) * rcp(wsPair)) : 0.0f;
+    float wsInvPair  = (wsPair > 1e-4f) ? rcp(wsPair) : 0.0f;
+    float wsSym      = saturate(2.0f * min(ws0Base, ws1Base) * wsInvPair);
+    float nearConfS0 = ok0 ? smoothstep(0.18f, 0.42f, ws0Base * wsInvPair) : 0.0f;
+    float nearConfS1 = ok1 ? smoothstep(0.18f, 0.42f, ws1Base * wsInvPair) : 0.0f;
 
     float wf0Base = w03.z;
     float wf1Base = w03.w;
     float wfPair  = wf0Base + wf1Base;
-    float wfSym   = (wfPair > 1e-4f) ? saturate(2.0f * min(wf0Base, wf1Base) * rcp(wfPair)) : 0.0f;
+    float wfInvPair  = (wfPair > 1e-4f) ? rcp(wfPair) : 0.0f;
+    float wfSym      = saturate(2.0f * min(wf0Base, wf1Base) * wfInvPair);
+    float nearConfF0 = smoothstep(0.18f, 0.42f, wf0Base * wfInvPair);
+    float nearConfF1 = smoothstep(0.18f, 0.42f, wf1Base * wfInvPair);
     bool  canFgRescue = hasDepth && ok0 && ok1 && (wfPair + w4 > 0.25f) &&
         ((needFlow && (wfPair > 0.15f) && length((splat0 + flow0) * imgDim) > 12.0f) ||
          ((w4 > 0.25f) && length(splat0 * imgDim) > 12.0f));
@@ -3985,8 +4110,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     occS0, occS1);
                 float rej0 = occS0 * (1.0f - occS1);
                 float rej1 = occS1 * (1.0f - occS0);
-                if (rej0 > 1e-3f) { float sh = ws0 * rej0; ws0 -= sh; ws1 += sh; }
-                if (rej1 > 1e-3f) { float sh = ws1 * rej1; ws1 -= sh; ws0 += sh; }
+                if (rej0 > 1e-3f) {
+                    float redir1 = rej0 * nearConfS1;
+                    float pull0  = (s0 > 1.0f) ? (rej0 - redir1) : 0.0f;
+                    if (redir1 > 1e-3f) { float sh = ws0 * redir1; ws0 -= sh; ws1 += sh; }
+                    if (pull0  > 1e-3f) { uvS0 = clamp(uv - lerp(s0, 1.0f, pull0) * effS0, generationRectMinUV, generationRectMaxUV); }
+                }
+                if (rej1 > 1e-3f) {
+                    float redir0 = rej1 * nearConfS0;
+                    float pull1  = (s1 > 1.0f) ? (rej1 - redir0) : 0.0f;
+                    if (redir0 > 1e-3f) { float sh = ws1 * redir0; ws1 -= sh; ws0 += sh; }
+                    if (pull1  > 1e-3f) { uvS1 = clamp(uv - lerp(s1, 1.0f, pull1) * effS1, generationRectMinUV, generationRectMaxUV); }
+                }
             }
 
             bool   hasS0 = (ws0 > 1e-4f);
@@ -4002,18 +4137,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     : 0.0f;
                 [branch]
                 if (agBiasS > 1e-3f) {
-                    if (t <= 0.5f && occS0 < 0.15f)     { float sh = ws1 * agBiasS; ws1 -= sh; ws0 += sh; }
-                    else if (t > 0.5f && occS1 < 0.15f) { float sh = ws0 * agBiasS; ws0 -= sh; ws1 += sh; }
+                    if (t <= 0.5f && occS0 < 0.15f)     { float sh = ws1 * (agBiasS * nearConfS0); ws1 -= sh; ws0 += sh; }
+                    else if (t > 0.5f && occS1 < 0.15f) { float sh = ws0 * (agBiasS * nearConfS1); ws0 -= sh; ws1 += sh; }
                 } else if (isOffMid && dPair > 0.065f) {
-                    float pBase = (max(vS0Px, vS1Px) > 6.0f) ? smoothstep(0.065f, 0.16f, dPair) : smoothstep(0.16f, 0.32f, dPair);
+                    float vMaxS = max(vS0Px, vS1Px);
+                    float pBase = (vMaxS > 6.0f) ? smoothstep(0.065f, 0.16f, dPair)
+                                                 : (smoothstep(0.16f, 0.32f, dPair) * smoothstep(2.5f, 5.5f, vMaxS));
                     float photoBias = pBase * smoothstep(0.10f, 0.45f, offMidMag);
                     if (photoBias > 1e-3f) {
                         if (t < 0.5f && occS0 < 0.15f) {
-                            float sh = ws1 * photoBias;
+                            float sh = ws1 * (photoBias * nearConfS0);
                             ws1 -= sh;
                             ws0 += sh;
                         } else if (t > 0.5f && occS1 < 0.15f) {
-                            float sh = ws0 * photoBias;
+                            float sh = ws0 * (photoBias * nearConfS1);
                             ws0 -= sh;
                             ws1 += sh;
                         }
@@ -4055,8 +4192,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     occF0, occF1);
                 float rej0 = occF0 * (1.0f - occF1);
                 float rej1 = occF1 * (1.0f - occF0);
-                if (rej0 > 1e-3f) { float sh = mw2 * rej0; mw2 -= sh; mw3 += sh; }
-                if (rej1 > 1e-3f) { float sh = mw3 * rej1; mw3 -= sh; mw2 += sh; }
+                if (rej0 > 1e-3f) {
+                    float redir1 = rej0 * nearConfF1;
+                    float pull0  = (s0 > 1.0f) ? (rej0 - redir1) : 0.0f;
+                    if (redir1 > 1e-3f) { float sh = mw2 * redir1; mw2 -= sh; mw3 += sh; }
+                    if (pull0  > 1e-3f) { uvF0 = clamp(uv + lerp(s0, 1.0f, pull0) * flow0, generationRectMinUV, generationRectMaxUV); }
+                }
+                if (rej1 > 1e-3f) {
+                    float redir0 = rej1 * nearConfF0;
+                    float pull1  = (s1 > 1.0f) ? (rej1 - redir0) : 0.0f;
+                    if (redir0 > 1e-3f) { float sh = mw3 * redir0; mw3 -= sh; mw2 += sh; }
+                    if (pull1  > 1e-3f) { uvF1 = clamp(uv + lerp(s1, 1.0f, pull1) * flow1, generationRectMinUV, generationRectMaxUV); }
+                }
             }
 
             bool   hasF0 = (mw2 > 1e-4f);
@@ -4071,18 +4218,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     : 0.0f;
                 [branch]
                 if (agBiasF > 1e-3f) {
-                    if (t <= 0.5f && occF0 < 0.15f)     { float sh = mw3 * agBiasF; mw3 -= sh; mw2 += sh; }
-                    else if (t > 0.5f && occF1 < 0.15f) { float sh = mw2 * agBiasF; mw2 -= sh; mw3 += sh; }
+                    if (t <= 0.5f && occF0 < 0.15f)     { float sh = mw3 * (agBiasF * nearConfF0); mw3 -= sh; mw2 += sh; }
+                    else if (t > 0.5f && occF1 < 0.15f) { float sh = mw2 * (agBiasF * nearConfF1); mw2 -= sh; mw3 += sh; }
                 } else if (isOffMid && dPair > 0.065f) {
-                    float pBase = (max(vF0Px, vF1Px) > 6.0f) ? smoothstep(0.065f, 0.16f, dPair) : smoothstep(0.16f, 0.32f, dPair);
+                    float vMaxF = max(vF0Px, vF1Px);
+                    float pBase = (vMaxF > 6.0f) ? smoothstep(0.065f, 0.16f, dPair)
+                                                 : (smoothstep(0.16f, 0.32f, dPair) * smoothstep(2.5f, 5.5f, vMaxF));
                     float photoBias = pBase * smoothstep(0.10f, 0.45f, offMidMag);
                     if (photoBias > 1e-3f) {
                         if (t < 0.5f && occF0 < 0.15f) {
-                            float sh = mw3 * photoBias;
+                            float sh = mw3 * (photoBias * nearConfF0);
                             mw3 -= sh;
                             mw2 += sh;
                         } else if (t > 0.5f && occF1 < 0.15f) {
-                            float sh = mw2 * photoBias;
+                            float sh = mw2 * (photoBias * nearConfF1);
                             mw2 -= sh;
                             mw3 += sh;
                         }
@@ -4426,7 +4575,7 @@ void rejectGhostPost(
 
 float3 applyUiFixPost(
     float2 uv, float t, float3 synthRgb, float2 vC, float2 v3d, float v3dPx,
-    float2 vSlow, bool hasSlowFlow, bool wipeReady, bool u0IsUi, bool u1IsUi, float wWipe,
+    float2 vSlow, bool hasSlowFlow, float min3dMis, bool wipeReady, bool u0IsUi, bool u1IsUi, float wWipe,
     float3 c0, float3 c1, float2 imgDim, float2 invImgDim)
 {
     [branch]
@@ -4435,6 +4584,8 @@ float3 applyUiFixPost(
         float3 m0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
         float3 m1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
         float3 bg3d = 0.5f * (m0 + m1);
+        float dMid3dPre = percepDiff3(m0, m1);
+        if (min3dMis < 0.045f && dMid3dPre < 0.045f && percepDiff3(synthRgb, bg3d) < 0.065f) return synthRgb;
 
         float  bestSc = -1.0f;
         float  dSway  = 1.0f;
@@ -4443,6 +4594,8 @@ float3 applyUiFixPost(
         float3 c0s = synthRgb, c1s = synthRgb;
         float2 dx2 = float2(2.0f * resScale * invImgDim.x, 0.0f);
         bool horizDom = (abs(v3d.x * imgDim.x) >= abs(v3d.y * imgDim.y));
+        float3 pBg3d = toPerceptual3(bg3d);
+        float  lBg3d = dot(pBg3d, float3(0.299f, 0.587f, 0.114f));
         [loop]
         for (int k = 0; k < 7; ++k) {
             float sgn = (k == 1) ? (4.0f * resScale) : (k == 2) ? (-4.0f * resScale)
@@ -4468,6 +4621,12 @@ float3 applyUiFixPost(
                         float dR1 = percepDiff3(cc, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(p1 + dx2, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
                         float errShape = max(abs(dL0 - dL1), abs(dR0 - dR1));
                         float edgeStr = max(dL0, dR0);
+                        bool twoSidedStroke = (min(dL0, dR0) > 0.060f) && (min(dL1, dR1) > 0.060f);
+                        float3 pCc = toPerceptual3(cc);
+                        float lCc = dot(pCc, float3(0.299f, 0.587f, 0.114f));
+                        float satCc = max(pCc.r, max(pCc.g, pCc.b)) - min(pCc.r, min(pCc.g, pCc.b));
+                        bool broadDarkShadow = (lCc + 0.05f < lBg3d) && (satCc < 0.22f) && !twoSidedStroke;
+                        if (broadDarkShadow || (k > 0 && !twoSidedStroke)) continue;
                         bool gapDeghost = (dVsSyn > 0.085f) && (ds < 0.045f) && (edgeStr > 0.12f) && (errShape < 0.15f)
                                        && (min(percepDiff3(cc, bg3d), percepDiff3(cc, vRefRow)) < 0.065f);
                         if (dVsBg > 0.052f || gapDeghost) {
@@ -4514,14 +4673,25 @@ float3 applyUiFixPost(
                 if (swayAlpha >= 0.95f) return synthRgb;
             }
         } else if (!wipeReady) {
-            // Clean floating-dialogue inter-letter gap where 0-flow/raw blend smeared a passing swaying letter over coherent 3D background:
-            float dMid3d = percepDiff3(m0, m1);
+            // Clean floating-dialogue inter-letter gap where 0-flow/raw blend smeared a passing swaying letter over coherent 3D background;
+            // guard against punching bright concrete holes inside a broad dark cast shadow!
+            float dMid3d = dMid3dPre;
             float dSynBg = percepDiff3(synthRgb, bg3d);
             if (dMid3d < 0.045f && dSynBg > 0.095f && percepDiff3(c0, c1) > 0.15f) {
-                float3 flG0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                float3 flG1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                if (percepDiff3(flG0, flG1) > 0.085f) {
-                    synthRgb = bg3d;
+                float lSyn = dot(toPerceptual3(synthRgb), float3(0.299f, 0.587f, 0.114f));
+                bool narrowGapOk = (lSyn + 0.05f >= lBg3d);
+                if (!narrowGapOk) {
+                    float2 gOff = horizDom ? float2(6.0f * resScale * invImgDim.x, 0.0f) : float2(0.0f, 6.0f * resScale * invImgDim.y);
+                    float3 gL = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv - gOff, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 gR = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + gOff, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    narrowGapOk = (percepDiff3(gL, bg3d) < 0.085f && percepDiff3(gR, bg3d) < 0.085f);
+                }
+                if (narrowGapOk) {
+                    float3 flG0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 flG1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    if (percepDiff3(flG0, flG1) > 0.085f) {
+                        synthRgb = bg3d;
+                    }
                 }
             }
         }
@@ -4580,7 +4750,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     float2 flowMaxU   = max(flowMinU, (flowDim - 0.5f) * flowInvTex);
 
     float2 v3d = bothSplat ? (sp0 - sp1)
-               : (ok0 ? (-2.0f * sp0) : (ok1 ? (2.0f * sp1) : fastVel(uv, flowScale, flowMinU, flowMaxU)));
+               : (ok0 ? (2.0f * sp0) : (ok1 ? (-2.0f * sp1) : fastVel(uv, flowScale, flowMinU, flowMaxU)));
     float v3dPx = length(v3d * imgDim);
 
     // 1. Instant static-camera wave early-out (0 RGB/UAV reads on 99.5% of static menus; snaps isolated 2D cursor to crisp rgb1!)
@@ -4677,8 +4847,13 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                     float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
                     float2 vFlow = f1 - f0;
                     float vFlowPx = length(vFlow * imgDim);
+                    if (minMove < 0.040f && vFlowPx > max(2.5f * resScalePin, 0.35f * v3dPx)) {
+                        sEdge = 0.0f;
+                    }
                     float sBox = (v3dPx > 2.5f)
-                        ? (smoothstep(2.5f, 5.0f, v3dPx) * (1.0f - smoothstep(0.85f * resScalePin, max(2.2f * resScalePin, 0.12f * v3dPx), vFlowPx)))
+                        ? (smoothstep(2.5f, 5.0f, v3dPx)
+                           * (1.0f - smoothstep(0.45f * resScalePin, 1.35f * resScalePin, vFlowPx))
+                           * (1.0f - smoothstep(0.012f, 0.032f, dStatic)))
                         : 0.0f;
                     float staticConf  = 1.0f - smoothstep(0.020f, 0.058f, dStatic);
                     float motionScale = smoothstep(1.1f, 2.4f, v3dPx);
@@ -4762,6 +4937,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     bool   u0IsUi = false, u1IsUi = false;
     float  wWipe = 0.0f;
     float  max3dMismatch = 0.0f;
+    float  min3dMismatch = 0.0f;
 
     bool uiContrast = (wSpanC > 0.11f) || (WaveActiveMax(dStatic) > 0.11f);
     [branch]
@@ -4784,7 +4960,9 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
             float d0_3d = percepDiff3(c0, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
             float d1_3d = percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
             max3dMismatch = max(d0_3d, d1_3d);
+            min3dMismatch = min(d0_3d, d1_3d);
             needUiFixWave = WaveActiveAnyTrue((hasSlowFlow || maybeWipe) && max3dMismatch > 0.125f);
+            hasSlowFlow = hasSlowFlow && (max3dMismatch > 0.095f);
             if (needUiFixWave && maybeWipe && dStatic > 0.075f) {
                 u0IsUi = (d0_3d > 0.095f);
                 u1IsUi = (d1_3d > 0.095f);
@@ -4799,7 +4977,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                             int2 tc0 = clamp(int2(floor(pTgt * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
                             uint2 trs0 = r_input_packed_splatted0to05.Load(int3(tc0, 0));
                             bool tok = (trs0.x != 2080340991u && trs0.y >= 1u);
-                            float2 tv3d = tok ? (-2.0f * unpackHalf2Safe(trs0.x)) : v3d;
+                            float2 tv3d = tok ? (2.0f * unpackHalf2Safe(trs0.x)) : v3d;
                             bool tgtIsHud = (!tok || length((tv3d - v3d) * imgDim) > mvContThr);
                             if (!tgtIsHud) {
                                 float3 t0 = r_input_rgb0.SampleLevel(g_sampler_linear, pTgt, 0.0f).rgb;
@@ -4898,12 +5076,17 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                 float3 spRgb1 = ghostCand ? r_input_rgb1.SampleLevel(g_sampler_linear, uvS1, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
                 float gk0 = 1.0f, gk1 = 1.0f;
                 rejectGhostPost(ghostCand, c0, c1, uvS0, uvS1, spRgb0, spRgb1, v3d, v3dPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, gk0, gk1);
+                float dSpPair = percepDiff3(spRgb0, spRgb1);
                 if (gk0 < 0.85f && gk1 > 0.5f) {
-                    outC = lerp(outC, spRgb1, 1.0f - gk0);
-                    modified = true;
+                    if (percepDiff3(outC, spRgb1) > 0.045f && percepDiff3(outC, spRgb0) < dSpPair * 0.85f) {
+                        outC = lerp(outC, spRgb1, 1.0f - gk0);
+                        modified = true;
+                    }
                 } else if (gk1 < 0.85f && gk0 > 0.5f) {
-                    outC = lerp(outC, spRgb0, 1.0f - gk1);
-                    modified = true;
+                    if (percepDiff3(outC, spRgb0) > 0.045f && percepDiff3(outC, spRgb1) < dSpPair * 0.85f) {
+                        outC = lerp(outC, spRgb0, 1.0f - gk1);
+                        modified = true;
+                    }
                 } else if (ghostCand && (flowScale.x < 0.85f) && coherent3d && (vCPx < 0.55f * v3dPx) && percepDiff3(spRgb0, spRgb1) < 0.055f && length((vC - v3d) * imgDim) > 4.0f) {
                     float3 bgMid = lerp(spRgb0, spRgb1, t);
                     if (percepDiff3(outC, bgMid) > 0.10f) {
@@ -4923,7 +5106,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
         // C) Swaying dialogue text / 2px divider + wiping yellow bar fix (< 2% of waves!)
         [branch]
         if (needUiFixWave) {
-            float3 fixedC = applyUiFixPost(uv, t, outC, vC, v3d, v3dPx, vSlow, hasSlowFlow, wipeReady, u0IsUi, u1IsUi, wWipe, c0, c1, imgDim, invImgDim);
+            float3 fixedC = applyUiFixPost(uv, t, outC, vC, v3d, v3dPx, vSlow, hasSlowFlow, min3dMismatch, wipeReady, u0IsUi, u1IsUi, wWipe, c0, c1, imgDim, invImgDim);
             if (percepDiff3(fixedC, outC) > 0.004f) {
                 outC = fixedC;
                 modified = true;
@@ -5157,7 +5340,8 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
                     float dPair = percepDiff3C(sp0, sp1);
                     if (dPair > 0.045f) {
                         float vIncS = length((splat0 + splat1) * imgDim);
-                        float agBias = smoothstep(2.5f, 7.5f, vIncS) * smoothstep(0.045f, 0.130f, dPair);
+                        float nearConfS0 = smoothstep(0.18f, 0.42f, ws0 * rcp(max(ws0 + ws1, 1e-5f)));
+                        float agBias = smoothstep(2.5f, 7.5f, vIncS) * smoothstep(0.045f, 0.130f, dPair) * nearConfS0;
                         if (agBias > 1e-3f) { float sh = ws1 * agBias; ws1 -= sh; ws0 += sh; }
                     }
                 }
@@ -5193,7 +5377,8 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
                 if (hasF0 && hasF1) {
                     float dPair = percepDiff3C(fl0, fl1);
                     float vIncF = length((flow0 + flow1) * imgDim);
-                    float agBias = smoothstep(3.0f, 9.0f, vIncF) * smoothstep(0.040f, 0.120f, dPair);
+                    float nearConfF0 = smoothstep(0.18f, 0.42f, mw2 * rcp(max(mw2 + mw3, 1e-5f)));
+                    float agBias = smoothstep(3.0f, 9.0f, vIncF) * smoothstep(0.040f, 0.120f, dPair) * nearConfF0;
                     if (agBias > 1e-3f) { float sh = mw3 * agBias; mw3 -= sh; mw2 += sh; }
                 }
                 if (mw2 > 0.004f) { accumRgb += mw2 * fl0; sumW += mw2; }
