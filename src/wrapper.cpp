@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.5.9.6-preview.6";
+static constexpr const char* kProductVersion = "1.5.9.6";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -669,7 +669,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.9.6-preview.6 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.9.6 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -2258,7 +2258,11 @@ static void optiFgDrawTab(void*) {
     bool tearFree = snap.tearFree;
     bool changed = false;
 
-    if (OPTI_API_HAS(api, Section)) api->Section("NoExcuse-FG — Multi-Frame Generation");
+    if (OPTI_API_HAS(api, Section)) {
+        char secBuf[96];
+        snprintf(secBuf, sizeof(secBuf), "NoExcuse-FG v%s — Multi-Frame Generation", kProductVersion);
+        api->Section(secBuf);
+    }
 
     const bool isRdna2 = (snap.archGen == 2 || snap.archGen == 28 || snap.archGen == 29 || snap.archGen == 30);
     const bool isRdna3 = (snap.archGen == 3);
@@ -2267,7 +2271,7 @@ static void optiFgDrawTab(void*) {
     if (OPTI_API_HAS(api, TextDisabled)) {
         char stBuf[160];
         const char* archStr = isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting"));
-        snprintf(stBuf, sizeof(stBuf), "Live: %dx | Base %.1f FPS -> Out %.1f FPS | MLFG %.2f ms | %s (%d Hz)",
+        snprintf(stBuf, sizeof(stBuf), "Live: %dx | %.1f->%.1f FPS | MLFG %.2fms | %s @ %dHz",
                  snap.activeMult, snap.baseFps, snap.outFps, snap.mlfgGpuMs, archStr, snap.monHz);
         api->TextDisabled(stBuf);
     }
@@ -2344,6 +2348,9 @@ static void optiFgDrawTab(void*) {
                 api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
             }
             changed = true;
+        }
+        if (OPTI_API_HAS(api, ItemTooltip)) {
+            api->ItemTooltip("Balanced (INT8 100%) recommended on RX 6800/6900 XT (1440p); Fast (75%) on RX 6600/6700 XT or 4K. Native FP16 is slowest (~2.5x heavier).");
         }
         if (cfg.rdna2Int8 == 3) {
             const char* scItems[2] = { "75% (Auto / Balanced)", "50% (Performance)" };
@@ -2907,6 +2914,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
             if (g_zeroTouchMode) zero_touch::uninstall();
             mfg::uninstallDirectDxgiFactoryHook();
             mfg::OverlayInputBlocker::instance().detachAll();
+            mfg::stopGpuProbeThread(false);
             mfg::flushPendingIniSave(true);
             mfg::flushSessionBenchmark("dll-detach");
             if (g_cfgEnablePacingStats) flushPacingReport("detach", true);

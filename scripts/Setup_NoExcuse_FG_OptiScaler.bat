@@ -46,24 +46,47 @@ if exist "%~dp0OptiScaler.ini" (
 )
 
 if not exist "%~dp0OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" (
-    > "%~dp0OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" (
-        echo [Settings]
-        echo ConfigVersion=158
-        echo FrameGenMode=3
-        echo FrameGenMultiplier=3
-        echo AutoVrrCap=1
-        echo ManualVrrHz=144
-        echo DfgAuto=1
-        echo DfgTargetFps=180
-        echo OverlayTheme=crimson
-        echo DepthAwareMfg=0
-        echo FgGuardMfg=0
-        echo AntiGhostMfg=0
-        echo TearFree=0
-        echo NeuralScale=100
-        echo DisableHudless=0
+    if exist "%~dp0rdna3_mlfg.ini" (
+        copy /y "%~dp0rdna3_mlfg.ini" "%~dp0OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" >nul
+        echo   - Installed documented rdna3_mlfg.ini [OK]
+    ) else if exist "%~dp0..\config\rdna3_mlfg.ini" (
+        copy /y "%~dp0..\config\rdna3_mlfg.ini" "%~dp0OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" >nul
+        echo   - Installed documented rdna3_mlfg.ini [OK]
+    ) else (
+        > "%~dp0OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" (
+            echo [Settings]
+            echo ConfigVersion=158
+            echo FrameGenMode=AUTO
+            echo FrameGenMultiplier=2
+            echo AutoVrrCap=1
+            echo ManualVrrHz=144
+            echo DfgAuto=1
+            echo DfgTargetFps=180
+            echo TargetBaseFps=0
+            echo ForceSyncPacing=0
+            echo EnablePacingStats=0
+            echo DebugPacingLines=0
+            echo ForceRDNA2=0
+            echo RDNA2Int8=3
+            echo NeuralScale=0
+            echo AllowAbove4K=0
+            echo DisableLog=0
+            echo GpuTimestamps=1
+            echo Telemetry=1
+            echo BlockInputInMenu=1
+            echo OverlayTheme=vice
+            echo HudFix=1
+            echo DisableHudless=0
+            echo TearFree=0
+            echo HighPriorityPresentQueue=1
+            echo DepthAwareMfg=0
+            echo FgGuardMfg=0
+            echo AntiGhostMfg=0
+        )
+        echo   - Created default rdna3_mlfg.ini ^(Auto-HUDLess Guard enabled^) [OK]
     )
-    echo   - Created default rdna3_mlfg.ini ^(Auto-HUDLess Guard enabled^) [OK]
+) else (
+    echo   - Existing documented rdna3_mlfg.ini found [OK]
 )
 
 echo.

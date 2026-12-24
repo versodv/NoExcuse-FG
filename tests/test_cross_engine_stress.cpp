@@ -2636,6 +2636,58 @@ static int case_rdna2_fast_async_depth_disocclusion_4x() {
     return (failed || FAILED(devRem) || !r2Fast || !depthAct || !boundZ || !cleanDm4 || !fgSolid || darkGhostPx > totalBand / 20) ? 35 : 0;
 }
 
+// =========================================================================
+// CASE 28: Persistent Static Exact-Zero HUDLess (maxFlow=0.0020, Cyberpunk 2077 native FSR4)
+// Verifies AUTO-HUDLESS-GUARD detaches broken all-black HUDLess after seq>=210 even when the camera
+// is completely stationary (mv=0, maxFlow<=0.0032), while CASE 6 still protects <=165-frame loading screens!
+// =========================================================================
+static int case_static_exact_zero_hudless_autodetach_4x() {
+    writeIni("[Settings]\nFrameGenMode=4\nAutoVrrCap=2\nDisableHudless=0\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* blackHud = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    std::vector<uint8_t> zeros(W * H * 4, 0);
+    std::vector<uint8_t> sceneImg(W * H * 4);
+    for (uint32_t i = 0; i < W * H; ++i) {
+        sceneImg[i*4+0] = 120; sceneImg[i*4+1] = 150; sceneImg[i*4+2] = 110; sceneImg[i*4+3] = 255;
+    }
+    env.uploadRgba8(blackHud, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, zeros);
+
+    bool presentFailed = false;
+    for (int f = 1; f <= 350; ++f) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) {
+            env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, sceneImg);
+            curBB->Release();
+        }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = true;
+        cfg.HUDLessColor = mkRes(blackHud, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(2);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    blackHud->Release(); d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool detached  = (log.find("AUTO-HUDLESS-GUARD: Detached broken static exact-zero HUDLess") != std::string::npos);
+    const bool hudlessNo = (log.find("HUDLess=NO") != std::string::npos);
+    printf("[CASE28 static_exact_zero_hudless_autodetach_4x] detached=%d hudlessNo=%d devRem=0x%08lX\n",
+           detached ? 1 : 0, hudlessNo ? 1 : 0, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || !detached || !hudlessNo) ? 36 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -2691,6 +2743,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "cp2077_nohudless_shadow_2x_fidelity") == 0) return case_cp2077_nohudless_shadow_2x_fidelity();
         if (strcmp(c, "cp2077_nohudless_shadow_3x_fidelity") == 0) return case_cp2077_nohudless_shadow_3x_fidelity();
         if (strcmp(c, "rdna2_fast_async_depth_disocclusion_4x") == 0) return case_rdna2_fast_async_depth_disocclusion_4x();
+        if (strcmp(c, "static_exact_zero_hudless_autodetach_4x") == 0) return case_static_exact_zero_hudless_autodetach_4x();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -2724,9 +2777,10 @@ int main(int argc, char** argv) {
         "cp2077_2x_nohudless_shadow_pacing",
         "cp2077_nohudless_shadow_2x_fidelity",
         "cp2077_nohudless_shadow_3x_fidelity",
-        "rdna2_fast_async_depth_disocclusion_4x"
+        "rdna2_fast_async_depth_disocclusion_4x",
+        "static_exact_zero_hudless_autodetach_4x"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (27 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (28 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

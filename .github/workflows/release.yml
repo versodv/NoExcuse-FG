@@ -79,7 +79,7 @@ jobs:
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Path "$stage\tools_bin" -Force | Out-Null
 
-          Copy-Item "dist\amd_fidelityfx_framegeneration_dx12.dll","dist\rdna3_mlfg.ini","dist\install_game.bat","dist\install_game.ps1","dist\uninstall_game.bat","dist\setup_shaders.bat","dist\setup_shaders.ps1","README.md","docs\INSTALL_TR.md","LICENSE" "$stage\" -Force
+          Copy-Item "dist\amd_fidelityfx_framegeneration_dx12.dll","config\rdna3_mlfg.ini","dist\install_game.bat","dist\install_game.ps1","dist\uninstall_game.bat","dist\setup_shaders.bat","dist\setup_shaders.ps1","README.md","docs\INSTALL_TR.md","LICENSE" "$stage\" -Force
           Copy-Item "dist\tools_bin\*.exe" "$stage\tools_bin\" -Force
 
           $zipName = "noexcuse-fg-$tag-release.zip"
@@ -90,6 +90,7 @@ jobs:
           if (Test-Path $optiStage) { Remove-Item $optiStage -Recurse -Force }
           New-Item -ItemType Directory -Path "$optiStage\OptiScaler\custom\NoExcuse-FG\ffx_fg","$optiStage\OptiScaler\custom\NoExcuse-FG\dlssg","$optiStage\tools_bin" -Force | Out-Null
           Copy-Item "dist\amd_fidelityfx_framegeneration_dx12.dll" "$optiStage\OptiScaler\custom\NoExcuse-FG\ffx_fg\" -Force
+          Copy-Item "config\rdna3_mlfg.ini" "$optiStage\OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" -Force
           Copy-Item "dist\amd_fidelityfx_framegeneration_dx12.dll" "$optiStage\OptiScaler\custom\NoExcuse-FG\dlssg\" -Force
           Copy-Item "scripts\Setup_NoExcuse_FG_OptiScaler.bat","scripts\README_OptiScaler_Plugin.txt","dist\setup_shaders.ps1","LICENSE" "$optiStage\" -Force
           Copy-Item "dist\tools_bin\*.exe" "$optiStage\tools_bin\" -Force
