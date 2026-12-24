@@ -1439,14 +1439,74 @@ static bool installAmdPacerHook(HMODULE origDll) {
         }
     }
 
+    // RDNA 4 Hardware Flip Meter 3x-6x bypass (Issue #7 RX 9060 XT):
+    // Inside official AMD FSR 4.0.2 DLL (Site 4 SwapChain v2, RVA 0x103E18), AMD invokes its RDNA 4 driver
+    // Flip Meter (pFlipMeter->SetPresentPace at [r14+0x1798] vtable+0x30) and skips CPU WaitForFence/waitUntil.
+    // That hardware pacer is hardcoded for 2x (holding G0 in KMD for T/2 = 14-19ms), which gives 0.26-0.45ms
+    // pacing at 2x but traps 3x-5x extra sub-frames G1..G3 behind G0 (dropping G1 as NA and clumping G2/G3 at
+    // 0.18ms after G0). Bypassing SetPresentPace (returning E_FAIL -> RVA 0x103F0D) whenever live mult >= 3
+    // cleanly falls through to AMD's built-in CPU WaitForFence + waitUntil using our exact uniform 1/N delays!
+    static_assert(sizeof(g_mfg.multiplier) == sizeof(int32_t) && alignof(decltype(g_mfg.multiplier)) >= 4,
+                  "g_mfg.multiplier must be a 32-bit aligned atomic<int> for inline FlipMeter trampoline");
+    static const uint8_t kFlipMeterSig[18] = {
+        0xBB,0x05,0x40,0x00,0x80,
+        0x4D,0x39,0xBE,0x98,0x17,0x00,0x00,
+        0x0F,0x84,0xE3,0x00,0x00,0x00
+    };
+    bool flipMeterPatched = false;
+    uint8_t* fmSite = (uint8_t*)origDll + 0x103E18u;
+    if (memcmp(fmSite, kFlipMeterSig, sizeof(kFlipMeterSig)) == 0) {
+        uint8_t* fmTramp = trampPage + 5u * 128u;
+        uint8_t* p = fmTramp;
+        auto emitBytes = [&](const std::initializer_list<uint8_t>& bs) {
+            for (uint8_t b : bs) *p++ = b;
+        };
+        auto emitU64 = [&](uint64_t v) { memcpy(p, &v, 8); p += 8; };
+
+        const uint64_t multAddr = (uint64_t)(uintptr_t)&g_mfg.multiplier;
+        const uint64_t contAddr = (uint64_t)(uintptr_t)((uint8_t*)origDll + 0x103E2Au);
+        const uint64_t skipAddr = (uint64_t)(uintptr_t)((uint8_t*)origDll + 0x103F0Du);
+
+        emitBytes({0xBB, 0x05, 0x40, 0x00, 0x80});             // mov ebx, 0x80004005 (E_FAIL)
+        emitBytes({0x48, 0xB8}); emitU64(multAddr);            // mov rax, &g_mfg.multiplier
+        emitBytes({0x83, 0x38, 0x03});                         // cmp dword ptr [rax], 3
+        uint8_t* jgeOff = p + 1;
+        emitBytes({0x7D, 0x00});                               // jge .skip_fm (rel8 patched below)
+        emitBytes({0x4D, 0x39, 0xBE, 0x98, 0x17, 0x00, 0x00}); // cmp qword ptr [r14+0x1798], r15
+        uint8_t* jeOff = p + 1;
+        emitBytes({0x74, 0x00});                               // je  .skip_fm (rel8 patched below)
+        emitBytes({0x48, 0xB8}); emitU64(contAddr);            // mov rax, origDll + 0x103E2A
+        emitBytes({0xFF, 0xE0});                               // jmp rax
+        // .skip_fm:
+        *jgeOff = (uint8_t)(p - (jgeOff + 1));
+        *jeOff  = (uint8_t)(p - (jeOff + 1));
+        emitBytes({0x48, 0xB8}); emitU64(skipAddr);            // mov rax, origDll + 0x103F0D
+        emitBytes({0xFF, 0xE0});                               // jmp rax
+
+        DWORD oldP = 0;
+        if (VirtualProtect(fmSite, 18, PAGE_EXECUTE_READWRITE, &oldP)) {
+            uint8_t jmp[18] = {
+                0xFF, 0x25, 0x00, 0x00, 0x00, 0x00,
+                0, 0, 0, 0, 0, 0, 0, 0,
+                0x90, 0x90, 0x90, 0x90
+            };
+            uint64_t trampAddr = (uint64_t)(uintptr_t)fmTramp;
+            memcpy(jmp + 6, &trampAddr, 8);
+            memcpy(fmSite, jmp, 18);
+            VirtualProtect(fmSite, 18, oldP, &oldP);
+            FlushInstructionCache(GetCurrentProcess(), fmSite, 18);
+            flipMeterPatched = true;
+        }
+    }
+
     DWORD oldTp = 0;
     VirtualProtect(trampPage, 4096, PAGE_EXECUTE_READ, &oldTp);
     FlushInstructionCache(GetCurrentProcess(), trampPage, 4096);
 
     g_mfg.pacerHookActive = (patchedCount > 0);
     if (g_mfg.log) {
-        g_mfg.log("[RDNA-MLFG] Patched MLFG 4.0.2 uniform 1/N pacer & zero-stall reset hook (%d/5 SwapChain copies) -> %s\n",
-            patchedCount, g_mfg.pacerHookActive ? "OK" : "FALLBACK");
+        g_mfg.log("[RDNA-MLFG] Patched MLFG 4.0.2 uniform 1/N pacer & zero-stall reset hook (%d/5 SwapChain copies, FlipMeter3x+Bypass=%s) -> %s\n",
+            patchedCount, flipMeterPatched ? "OK" : "SKIP", g_mfg.pacerHookActive ? "OK" : "FALLBACK");
     }
     return g_mfg.pacerHookActive;
 }
@@ -1734,7 +1794,7 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.9.6-preview.4", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.9.6-preview.5", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;

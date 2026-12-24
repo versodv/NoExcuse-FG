@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.5.9.6-preview.4";
+static constexpr const char* kProductVersion = "1.5.9.6-preview.5";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -669,7 +669,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.9.6-preview.4 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.9.6-preview.5 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");

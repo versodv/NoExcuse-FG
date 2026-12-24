@@ -424,8 +424,15 @@ half4 detectNoHudlessPin(
     float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
     float2 vFlow = f1 - f0;
     float vFlowPx = length(vFlow * imgDim);
+    // Guard sEdge against 3D ground/concrete pixels adjacent to cast shadows where one side matches v3d and optical flow is fast:
+    if (minMove < 0.040f && vFlowPx > max(2.5f * resScale, 0.35f * v3dPx)) {
+        sEdge = 0.0f;
+    }
+    // Restrict sBox to genuinely static 2D HUD panels so moving cast shadows / first-person hands (1-3.5 px) are never hard-pinned in 4x4 flow blocks:
     float sBox = (v3dPx > 2.5f)
-        ? (smoothstep(2.5f, 5.0f, v3dPx) * (1.0f - smoothstep(0.85f * resScale, max(2.2f * resScale, 0.12f * v3dPx), vFlowPx)))
+        ? (smoothstep(2.5f, 5.0f, v3dPx)
+           * (1.0f - smoothstep(0.45f * resScale, 1.35f * resScale, vFlowPx))
+           * (1.0f - smoothstep(0.012f, 0.032f, dStatic)))
         : 0.0f;
 
     float staticConf  = 1.0f - smoothstep(0.020f, 0.058f, dStatic);
@@ -621,12 +628,15 @@ float3 applyNoHudlessUiFix(
     bool maybeWipe = coherent3d && (length(vCenterIn * imgDim) < max(4.0f * resScale, 0.25f * v3dPx)) && (diffFl3d > max(6.5f * resScale, 0.35f * v3dPx));
     if (!WaveActiveAnyTrue(hasSlowFlow || maybeWipe)) return synthRgb;
 
-    // Photometric 3D-consistency gate (2 fetches ONCE): eliminates 99% of textured 3D world false triggers at 75%/100%!
+    // Photometric 3D-consistency gate (2 fetches ONCE): per-pixel + wave check prevents 8x4 wave-flood striping onto clean concrete outside shadows!
     float3 c0p = r_input_rgb0.Load(int3(xy, 0)).rgb;
     float3 c1p = r_input_rgb1.Load(int3(xy, 0)).rgb;
     float d0_3d_cur = percepDiff3(c0p, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
     float d1_3d_cur = percepDiff3(c1p, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
-    if (!WaveActiveAnyTrue((hasSlowFlow || maybeWipe) && max(d0_3d_cur, d1_3d_cur) > 0.085f)) return synthRgb;
+    float max3dMis = max(d0_3d_cur, d1_3d_cur);
+    float min3dMis = min(d0_3d_cur, d1_3d_cur);
+    if (!WaveActiveAnyTrue((hasSlowFlow || maybeWipe) && max3dMis > 0.085f)) return synthRgb;
+    if (max3dMis <= 0.085f) return synthRgb;
 
     // 1. Swaying 2D dialogue text & 1px divider lock (runs ONLY on ~3-5% waves touching slow 2D UI):
     [branch]
@@ -634,6 +644,8 @@ float3 applyNoHudlessUiFix(
         float3 m0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
         float3 m1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
         float3 bg3d = 0.5f * (m0 + m1);
+        float dMid3dPre = percepDiff3(m0, m1);
+        if (min3dMis < 0.045f && dMid3dPre < 0.045f && percepDiff3(synthRgb, bg3d) < 0.065f) return synthRgb;
 
         float  bestSc = -1.0f;
         float  dSway  = 1.0f;
@@ -642,6 +654,8 @@ float3 applyNoHudlessUiFix(
         float3 c0s = synthRgb, c1s = synthRgb;
         float2 dx2 = float2(2.0f * resScale * invImgDim.x, 0.0f);
         bool horizDom = (abs(v3d.x * imgDim.x) >= abs(v3d.y * imgDim.y));
+        float3 pBg3d = toPerceptual3(bg3d);
+        float  lBg3d = dot(pBg3d, float3(0.299f, 0.587f, 0.114f));
         [loop]
         for (int k = 0; k < 7; ++k) {
             float sgn = (k == 1) ? (4.0f * resScale) : (k == 2) ? (-4.0f * resScale)
@@ -667,6 +681,13 @@ float3 applyNoHudlessUiFix(
                         float dR1 = percepDiff3(cc, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(p1 + dx2, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
                         float errShape = max(abs(dL0 - dL1), abs(dR0 - dR1));
                         float edgeStr = max(dL0, dR0);
+                        bool twoSidedStroke = (min(dL0, dR0) > 0.060f) && (min(dL1, dR1) > 0.060f);
+                        float3 pCc = toPerceptual3(cc);
+                        float lCc = dot(pCc, float3(0.299f, 0.587f, 0.114f));
+                        float satCc = max(pCc.r, max(pCc.g, pCc.b)) - min(pCc.r, min(pCc.g, pCc.b));
+                        bool broadDarkShadow = (lCc + 0.05f < lBg3d) && (satCc < 0.22f) && !twoSidedStroke;
+                        // Blind +-2/4/6px probes (k > 0) exist strictly for thin 2D text/dividers -> never stamp broad shadows or hands!
+                        if (broadDarkShadow || (k > 0 && !twoSidedStroke)) continue;
                         bool gapDeghost = (dVsSyn > 0.085f) && (ds < 0.045f) && (edgeStr > 0.12f) && (errShape < 0.15f)
                                        && (min(percepDiff3(cc, bg3d), percepDiff3(cc, vRefRow)) < 0.065f);
                         if (dVsBg > 0.052f || gapDeghost) {
@@ -713,14 +734,25 @@ float3 applyNoHudlessUiFix(
                 if (swayAlpha >= 0.95f) return synthRgb;
             }
         } else if (!maybeWipe) {
-            // Clean floating-dialogue inter-letter gap where 0-flow/raw blend smeared a passing swaying letter over coherent 3D background:
-            float dMid3d = percepDiff3(m0, m1);
+            // Clean floating-dialogue inter-letter gap where 0-flow/raw blend smeared a passing swaying letter over coherent 3D background;
+            // guard against punching bright concrete holes inside a broad dark cast shadow!
+            float dMid3d = dMid3dPre;
             float dSynBg = percepDiff3(synthRgb, bg3d);
             if (dMid3d < 0.045f && dSynBg > 0.095f && percepDiff3(c0p, c1p) > 0.15f) {
-                float3 flG0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                float3 flG1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                if (percepDiff3(flG0, flG1) > 0.085f) {
-                    synthRgb = bg3d;
+                float lSyn = dot(toPerceptual3(synthRgb), float3(0.299f, 0.587f, 0.114f));
+                bool narrowGapOk = (lSyn + 0.05f >= lBg3d);
+                if (!narrowGapOk) {
+                    float2 gOff = horizDom ? float2(6.0f * resScale * invImgDim.x, 0.0f) : float2(0.0f, 6.0f * resScale * invImgDim.y);
+                    float3 gL = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv - gOff, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 gR = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + gOff, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    narrowGapOk = (percepDiff3(gL, bg3d) < 0.085f && percepDiff3(gR, bg3d) < 0.085f);
+                }
+                if (narrowGapOk) {
+                    float3 flG0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 flG1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vCenterIn, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    if (percepDiff3(flG0, flG1) > 0.085f) {
+                        synthRgb = bg3d;
+                    }
                 }
             }
         }
@@ -977,7 +1009,7 @@ float3 applyNoHudlessUiFix(
         float2 uvGuard0 = clamp(uv - TARGET_T * vRef, generationRectMinUV, generationRectMaxUV);
         float2 uvGuard1 = clamp(uv + (1.0f - TARGET_T) * vRef, generationRectMinUV, generationRectMaxUV);
         [branch]
-        if (!useBgFallback && (abs(DELTA_T) > 0.02f || hudlessAttachedFactor == 0)) {
+        if (!useBgFallback && abs(DELTA_T) > 0.02f) {
             if (WaveActiveAnyTrue(vRefLen > 8.0f)) {
                 if (vRefLen > 8.0f) {
                     float2 vf0 = fastVel(uvGuard0, flowScale, flowMinU, flowMaxU);
@@ -1027,7 +1059,8 @@ float3 applyNoHudlessUiFix(
 
                 float2 splat0 = unpackHalf2Safe(rawS0.x);
                 float2 splat1 = unpackHalf2Safe(rawS1.x);
-                float2 vSpVec = splat0 - splat1;
+                float2 vSpVec = bothSplat ? (splat0 - splat1)
+                              : (ok0 ? (2.0f * splat0) : (ok1 ? (-2.0f * splat1) : float2(0.0f, 0.0f)));
                 float  vSpPx  = length(vSpVec * imgDim);
                 float  resScaleSp = clamp(imgDim.y * (1.0f / 720.0f), 1.0f, 3.0f);
                 if (hudlessAttachedFactor == 0 && bothSplat && vSpPx > 4.5f && vRefLen < min(14.0f * resScaleSp, 0.42f * vSpPx)) {
@@ -4426,7 +4459,7 @@ void rejectGhostPost(
 
 float3 applyUiFixPost(
     float2 uv, float t, float3 synthRgb, float2 vC, float2 v3d, float v3dPx,
-    float2 vSlow, bool hasSlowFlow, bool wipeReady, bool u0IsUi, bool u1IsUi, float wWipe,
+    float2 vSlow, bool hasSlowFlow, float min3dMis, bool wipeReady, bool u0IsUi, bool u1IsUi, float wWipe,
     float3 c0, float3 c1, float2 imgDim, float2 invImgDim)
 {
     [branch]
@@ -4435,6 +4468,8 @@ float3 applyUiFixPost(
         float3 m0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
         float3 m1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
         float3 bg3d = 0.5f * (m0 + m1);
+        float dMid3dPre = percepDiff3(m0, m1);
+        if (min3dMis < 0.045f && dMid3dPre < 0.045f && percepDiff3(synthRgb, bg3d) < 0.065f) return synthRgb;
 
         float  bestSc = -1.0f;
         float  dSway  = 1.0f;
@@ -4443,6 +4478,8 @@ float3 applyUiFixPost(
         float3 c0s = synthRgb, c1s = synthRgb;
         float2 dx2 = float2(2.0f * resScale * invImgDim.x, 0.0f);
         bool horizDom = (abs(v3d.x * imgDim.x) >= abs(v3d.y * imgDim.y));
+        float3 pBg3d = toPerceptual3(bg3d);
+        float  lBg3d = dot(pBg3d, float3(0.299f, 0.587f, 0.114f));
         [loop]
         for (int k = 0; k < 7; ++k) {
             float sgn = (k == 1) ? (4.0f * resScale) : (k == 2) ? (-4.0f * resScale)
@@ -4468,6 +4505,12 @@ float3 applyUiFixPost(
                         float dR1 = percepDiff3(cc, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(p1 + dx2, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
                         float errShape = max(abs(dL0 - dL1), abs(dR0 - dR1));
                         float edgeStr = max(dL0, dR0);
+                        bool twoSidedStroke = (min(dL0, dR0) > 0.060f) && (min(dL1, dR1) > 0.060f);
+                        float3 pCc = toPerceptual3(cc);
+                        float lCc = dot(pCc, float3(0.299f, 0.587f, 0.114f));
+                        float satCc = max(pCc.r, max(pCc.g, pCc.b)) - min(pCc.r, min(pCc.g, pCc.b));
+                        bool broadDarkShadow = (lCc + 0.05f < lBg3d) && (satCc < 0.22f) && !twoSidedStroke;
+                        if (broadDarkShadow || (k > 0 && !twoSidedStroke)) continue;
                         bool gapDeghost = (dVsSyn > 0.085f) && (ds < 0.045f) && (edgeStr > 0.12f) && (errShape < 0.15f)
                                        && (min(percepDiff3(cc, bg3d), percepDiff3(cc, vRefRow)) < 0.065f);
                         if (dVsBg > 0.052f || gapDeghost) {
@@ -4514,14 +4557,25 @@ float3 applyUiFixPost(
                 if (swayAlpha >= 0.95f) return synthRgb;
             }
         } else if (!wipeReady) {
-            // Clean floating-dialogue inter-letter gap where 0-flow/raw blend smeared a passing swaying letter over coherent 3D background:
-            float dMid3d = percepDiff3(m0, m1);
+            // Clean floating-dialogue inter-letter gap where 0-flow/raw blend smeared a passing swaying letter over coherent 3D background;
+            // guard against punching bright concrete holes inside a broad dark cast shadow!
+            float dMid3d = dMid3dPre;
             float dSynBg = percepDiff3(synthRgb, bg3d);
             if (dMid3d < 0.045f && dSynBg > 0.095f && percepDiff3(c0, c1) > 0.15f) {
-                float3 flG0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                float3 flG1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                if (percepDiff3(flG0, flG1) > 0.085f) {
-                    synthRgb = bg3d;
+                float lSyn = dot(toPerceptual3(synthRgb), float3(0.299f, 0.587f, 0.114f));
+                bool narrowGapOk = (lSyn + 0.05f >= lBg3d);
+                if (!narrowGapOk) {
+                    float2 gOff = horizDom ? float2(6.0f * resScale * invImgDim.x, 0.0f) : float2(0.0f, 6.0f * resScale * invImgDim.y);
+                    float3 gL = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv - gOff, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 gR = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + gOff, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    narrowGapOk = (percepDiff3(gL, bg3d) < 0.085f && percepDiff3(gR, bg3d) < 0.085f);
+                }
+                if (narrowGapOk) {
+                    float3 flG0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 flG1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    if (percepDiff3(flG0, flG1) > 0.085f) {
+                        synthRgb = bg3d;
+                    }
                 }
             }
         }
@@ -4677,8 +4731,13 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                     float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
                     float2 vFlow = f1 - f0;
                     float vFlowPx = length(vFlow * imgDim);
+                    if (minMove < 0.040f && vFlowPx > max(2.5f * resScalePin, 0.35f * v3dPx)) {
+                        sEdge = 0.0f;
+                    }
                     float sBox = (v3dPx > 2.5f)
-                        ? (smoothstep(2.5f, 5.0f, v3dPx) * (1.0f - smoothstep(0.85f * resScalePin, max(2.2f * resScalePin, 0.12f * v3dPx), vFlowPx)))
+                        ? (smoothstep(2.5f, 5.0f, v3dPx)
+                           * (1.0f - smoothstep(0.45f * resScalePin, 1.35f * resScalePin, vFlowPx))
+                           * (1.0f - smoothstep(0.012f, 0.032f, dStatic)))
                         : 0.0f;
                     float staticConf  = 1.0f - smoothstep(0.020f, 0.058f, dStatic);
                     float motionScale = smoothstep(1.1f, 2.4f, v3dPx);
@@ -4762,6 +4821,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     bool   u0IsUi = false, u1IsUi = false;
     float  wWipe = 0.0f;
     float  max3dMismatch = 0.0f;
+    float  min3dMismatch = 0.0f;
 
     bool uiContrast = (wSpanC > 0.11f) || (WaveActiveMax(dStatic) > 0.11f);
     [branch]
@@ -4784,7 +4844,9 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
             float d0_3d = percepDiff3(c0, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
             float d1_3d = percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
             max3dMismatch = max(d0_3d, d1_3d);
+            min3dMismatch = min(d0_3d, d1_3d);
             needUiFixWave = WaveActiveAnyTrue((hasSlowFlow || maybeWipe) && max3dMismatch > 0.125f);
+            hasSlowFlow = hasSlowFlow && (max3dMismatch > 0.095f);
             if (needUiFixWave && maybeWipe && dStatic > 0.075f) {
                 u0IsUi = (d0_3d > 0.095f);
                 u1IsUi = (d1_3d > 0.095f);
@@ -4898,12 +4960,17 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                 float3 spRgb1 = ghostCand ? r_input_rgb1.SampleLevel(g_sampler_linear, uvS1, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
                 float gk0 = 1.0f, gk1 = 1.0f;
                 rejectGhostPost(ghostCand, c0, c1, uvS0, uvS1, spRgb0, spRgb1, v3d, v3dPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, gk0, gk1);
+                float dSpPair = percepDiff3(spRgb0, spRgb1);
                 if (gk0 < 0.85f && gk1 > 0.5f) {
-                    outC = lerp(outC, spRgb1, 1.0f - gk0);
-                    modified = true;
+                    if (percepDiff3(outC, spRgb1) > 0.045f && percepDiff3(outC, spRgb0) < dSpPair * 0.85f) {
+                        outC = lerp(outC, spRgb1, 1.0f - gk0);
+                        modified = true;
+                    }
                 } else if (gk1 < 0.85f && gk0 > 0.5f) {
-                    outC = lerp(outC, spRgb0, 1.0f - gk1);
-                    modified = true;
+                    if (percepDiff3(outC, spRgb0) > 0.045f && percepDiff3(outC, spRgb1) < dSpPair * 0.85f) {
+                        outC = lerp(outC, spRgb0, 1.0f - gk1);
+                        modified = true;
+                    }
                 } else if (ghostCand && (flowScale.x < 0.85f) && coherent3d && (vCPx < 0.55f * v3dPx) && percepDiff3(spRgb0, spRgb1) < 0.055f && length((vC - v3d) * imgDim) > 4.0f) {
                     float3 bgMid = lerp(spRgb0, spRgb1, t);
                     if (percepDiff3(outC, bgMid) > 0.10f) {
@@ -4923,7 +4990,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
         // C) Swaying dialogue text / 2px divider + wiping yellow bar fix (< 2% of waves!)
         [branch]
         if (needUiFixWave) {
-            float3 fixedC = applyUiFixPost(uv, t, outC, vC, v3d, v3dPx, vSlow, hasSlowFlow, wipeReady, u0IsUi, u1IsUi, wWipe, c0, c1, imgDim, invImgDim);
+            float3 fixedC = applyUiFixPost(uv, t, outC, vC, v3d, v3dPx, vSlow, hasSlowFlow, min3dMismatch, wipeReady, u0IsUi, u1IsUi, wWipe, c0, c1, imgDim, invImgDim);
             if (percepDiff3(fixedC, outC) > 0.004f) {
                 outC = fixedC;
                 modified = true;
