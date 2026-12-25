@@ -566,7 +566,7 @@ static uint32_t handleAmdPacerHookImpl(
             // Require BOTH low Presenter FIFO depth AND non-blocking origProxyPresent (<3.5ms)
             // so Anti-Lag 2 stalls (10-50ms origProxyMs) NEVER feed into an upward ratchet, while
             // healthy frames still pull G0 out of persistent GPU lag.
-            const bool hasPhaseRoom = (pacerFifoSize <= 2u) && (origProxyCur < 3.5f);
+            const bool hasPhaseRoom = (pacerFifoSize <= 2u) && (effProxyCur < 3.5f);
             if (hasPhaseRoom) {
                 const double g0Lag = (double)g_mfg.emaG0GpuLagMs.load(std::memory_order_relaxed);
                 const double g1Lag = (double)g_mfg.emaG1GpuLagMs.load(std::memory_order_relaxed);
@@ -583,7 +583,7 @@ static uint32_t handleAmdPacerHookImpl(
             // making G0 land at ~1.0*baseT and R clump onto G0 at ~0.3ms (zero *outDelay1 margin left).
             // When R->G0 consistently exceeds G0->R while Presenter FIFO has headroom (fifo <= 2, origProxy < 3.5ms),
             // gently nudge Presenter phase later so G0 lands right on GPU completion and R scans out at 0.5*baseT!
-            const bool hasPhaseRoom = (pacerFifoSize <= 2u) && (origProxyCur < 3.5f);
+            const bool hasPhaseRoom = (pacerFifoSize <= 2u) && (effProxyCur < 3.5f);
             if (hasPhaseRoom) {
                 const double late2x = (double)g_mfg.ema2xG0LateMs.load(std::memory_order_relaxed);
                 if (late2x > 0.65) {
@@ -596,7 +596,7 @@ static uint32_t handleAmdPacerHookImpl(
         const int64_t pacedBaseT = effBaseT + phaseAddT;
         const int64_t stepT      = std::max<int64_t>(1, pacedBaseT / (int64_t)mult);
         int64_t compT = 0;
-        if (!atVrrCeiling && mult >= 5 && !al2ActiveCur && origProxyCur < 6.0f) {
+        if (!atVrrCeiling && mult >= 5 && !al2ActiveCur && effProxyCur < 6.0f) {
             const double mlfgMs = (double)g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed);
             if (mlfgMs > 4.0) {
                 const int64_t g0FloorT = (int64_t)(mlfgMs * 0.65 * qpcMs);
@@ -839,8 +839,10 @@ static void* acquireDirectAmdAntiLag2Ext() {
     if (g_mfg.al2DirectProbed && g_mfg.al2DirectDev == dev) {
         return g_mfg.al2DirectExt;
     }
-    g_mfg.qc.releaseGpuResources();
-    g_mfg.scGameQueue = nullptr;
+    if (g_mfg.al2DirectDev && g_mfg.al2DirectDev != dev) {
+        g_mfg.qc.releaseGpuResources();
+        g_mfg.scGameQueue = nullptr;
+    }
     if (g_mfg.al2DirectExt) {
         ((IUnknown*)g_mfg.al2DirectExt)->Release();
         g_mfg.al2DirectExt = nullptr;
@@ -943,11 +945,12 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
                 g_mfg.qc.attachExt(pExt, true);
                 return pExt;
             }
+            g_mfg.qc.notifyExternalAl2State(true);
             g_mfg.al2NegCachedSc = sc;
             g_mfg.al2NegProbeTick = nowTick;
             static std::atomic<bool> sLoggedNonNativeReal{false};
             if (!sLoggedNonNativeReal.exchange(true, std::memory_order_relaxed) && g_mfg.log) {
-                g_mfg.log("[RDNA-MLFG] MFG: Skipping non-native Anti-Lag 2 proxy on realSC (ext=%p mod=%s, expected amdxc64.dll)\n",
+                g_mfg.log("[RDNA-MLFG] MFG: Skipping non-native Anti-Lag 2 proxy on realSC (ext=%p mod=%s, expected amdxc64.dll; QueueCut still locked Off)\n",
                     pExt, modName[0] ? modName : "unknown");
             }
             return nullptr;
@@ -976,16 +979,18 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
                     g_mfg.qc.attachExt(pExt, true);
                     return pExt;
                 }
+                g_mfg.qc.notifyExternalAl2State(true);
                 g_mfg.al2NegCachedSc = sc;
                 g_mfg.al2NegProbeTick = nowTick;
                 static std::atomic<bool> sLoggedNonNativePxy{false};
                 if (!sLoggedNonNativePxy.exchange(true, std::memory_order_relaxed) && g_mfg.log) {
-                    g_mfg.log("[RDNA-MLFG] MFG: Skipping non-native Anti-Lag 2 proxy on proxySC (ext=%p mod=%s, expected amdxc64.dll)\n",
+                    g_mfg.log("[RDNA-MLFG] MFG: Skipping non-native Anti-Lag 2 proxy on proxySC (ext=%p mod=%s, expected amdxc64.dll; QueueCut still locked Off)\n",
                         pExt, modName[0] ? modName : "unknown");
                 }
                 return nullptr;
             }
         }
+        g_mfg.qc.notifyExternalAl2State(false);
         g_mfg.al2NegCachedSc = sc;
         g_mfg.al2NegProbeTick = nowTick;
         static std::atomic<bool> sLoggedMiss{false};

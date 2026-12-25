@@ -80,7 +80,8 @@ static HRESULT handleProxyPresent(
     const int curLiveSc  = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
     const bool optiHosted = g_mfg.optiPluginHosted.load(std::memory_order_acquire);
     if (optiHosted) g_mfg.overlay.m_menuOpen = false;
-    bool uiChanged = optiHosted ? false : g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog, curArchGen, curLiveI8, curLiveSc);
+    const bool al2Now = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
+    bool uiChanged = optiHosted ? false : g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog, curArchGen, curLiveI8, curLiveSc, false, al2Now);
     static const bool s_testHotSwap = (GetEnvironmentVariableA("MLFG_TEST_HOTSWAP", nullptr, 0) > 0);
     if (s_testHotSwap) {
         static int s_hsFrame = 0;
@@ -479,7 +480,12 @@ static HRESULT handleProxyPresent(
                 fgOn, cfg.selectedMode, curMult,
                 (float)dtMs, (float)rawRenderMs,
                 g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed),
-                (float)vrrWaitMs, syncInterval);
+                (float)vrrWaitMs, syncInterval,
+                g_mfg.qc.mode.load(std::memory_order_relaxed),
+                g_mfg.qc.activePath.load(std::memory_order_relaxed),
+                g_mfg.qc.liveActive.load(std::memory_order_relaxed),
+                g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
+                g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed));
         }
     }
     g_mfg.lastGamePresentQpc = now.QuadPart;
@@ -1566,9 +1572,10 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
     const int curLiveSc  = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
     const bool optiHosted = g_mfg.optiPluginHosted.load(std::memory_order_acquire);
     if (optiHosted) g_mfg.overlay.m_menuOpen = false;
+    const bool al2Now = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
     bool uiChanged = optiHosted ? false : g_mfg.overlay.pollInput(
         g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog,
-        curArchGen, curLiveI8, curLiveSc, g_mfg.isLarpHost);
+        curArchGen, curLiveI8, curLiveSc, g_mfg.isLarpHost, al2Now);
 
     if (uiChanged) {
         bool multChanged = false;
@@ -1694,7 +1701,12 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
                 fgOn, cfg.selectedMode, curMult,
                 (float)dtMs, (float)std::max(1.0, dtMs - (double)vrrWait),
                 g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed),
-                vrrWait, syncInterval);
+                vrrWait, syncInterval,
+                g_mfg.qc.mode.load(std::memory_order_relaxed),
+                g_mfg.qc.activePath.load(std::memory_order_relaxed),
+                g_mfg.qc.liveActive.load(std::memory_order_relaxed),
+                g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
+                -1.0f);
         }
     }
     g_mfg.directPrevRealTickQpc = enterQpc;

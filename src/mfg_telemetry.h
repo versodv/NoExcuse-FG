@@ -99,6 +99,13 @@ struct ModeStats {
     uint64_t mlfgSamples  = 0;
     double   sumVrrWaitMs = 0.0;
     uint64_t vrrSamples   = 0;
+    double   sumQcSleepMs   = 0.0;
+    double   sumQcPxyMs     = 0.0;
+    uint64_t qcSamples      = 0;
+    uint64_t qcActiveFrames = 0;
+    uint64_t qcPxySamples   = 0;
+    int      lastQcMode     = 0;
+    int      lastQcPath     = 0;
     uint32_t peakVramMB   = 0;
     uint32_t peakSharedMB = 0;
 
@@ -110,10 +117,14 @@ struct ModeStats {
         prevOutDtMs = 0.0f;
         sumCpuMs = sumGpuUtil = sumMlfgGpuMs = maxMlfgGpuMs = sumVrrWaitMs = 0.0;
         cpuSamples = gpuSamples = mlfgSamples = vrrSamples = 0;
+        sumQcSleepMs = sumQcPxyMs = 0.0;
+        qcSamples = qcActiveFrames = qcPxySamples = 0;
+        lastQcMode = lastQcPath = 0;
         peakVramMB = peakSharedMB = 0;
     }
 
-    void addBase(float dtMs, float cpuMs, float gpuUtilPct, float mlfgGpuMs, float vrrWaitMs, uint32_t vramMB, uint32_t sharedMB) {
+    void addBase(float dtMs, float cpuMs, float gpuUtilPct, float mlfgGpuMs, float vrrWaitMs, uint32_t vramMB, uint32_t sharedMB,
+                 int qcMode = 0, int qcPath = 0, bool qcActive = false, float qcSleepMs = 0.0f, float qcPxyMs = -1.0f) {
         if (!std::isfinite(dtMs) || dtMs <= 0.25f || dtMs >= 2000.0f) return;
         if (baseDtMs.capacity() == 0) baseDtMs.reserve(4096);
         totalBaseFrames++;
@@ -132,6 +143,12 @@ struct ModeStats {
             mlfgSamples++;
         }
         if (std::isfinite(vrrWaitMs) && vrrWaitMs >= 0.0f && vrrWaitMs < 100.0f) { sumVrrWaitMs += vrrWaitMs; vrrSamples++; }
+        qcSamples++;
+        lastQcMode = qcMode;
+        lastQcPath = qcPath;
+        if (qcActive) qcActiveFrames++;
+        if (std::isfinite(qcSleepMs) && qcSleepMs >= 0.0f && qcSleepMs < 100.0f) { sumQcSleepMs += qcSleepMs; }
+        if (std::isfinite(qcPxyMs) && qcPxyMs >= 0.0f && qcPxyMs < 100.0f) { sumQcPxyMs += qcPxyMs; qcPxySamples++; }
         if (vramMB > peakVramMB) peakVramMB = vramMB;
         if (sharedMB > peakSharedMB) peakSharedMB = sharedMB;
     }
@@ -174,6 +191,10 @@ struct CsvBenchRow {
     uint32_t renderH;
     uint32_t displayW;
     uint32_t displayH;
+    int      qcMode;
+    int      qcActive;
+    float    qcSleepMs;
+    float    qcPxyMs;
 };
 
 struct RecentBaseSample {
@@ -195,7 +216,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.9.8";
+    std::string versionStr = "1.6.0";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -480,7 +501,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.9.8", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.6.0", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);
@@ -773,7 +794,8 @@ public:
 
     void recordBaseFrame(
         bool fgOn, int selectedMode, int activeMult,
-        float baseDtMs, float cpuMs, float gpuUtilPct, float vrrWaitMs, UINT syncInterval)
+        float baseDtMs, float cpuMs, float gpuUtilPct, float vrrWaitMs, UINT syncInterval,
+        int qcMode = 0, int qcPath = 0, bool qcActive = false, float qcSleepMs = 0.0f, float qcPxyMs = -1.0f)
     {
         if (!telemetryEnabled.load(std::memory_order_relaxed)) return;
         drainOutRing();
@@ -792,7 +814,8 @@ public:
             std::lock_guard<std::mutex> lk(mtx);
             prof.lastSyncInterval = syncInterval;
             sessionReportFlushed = false;
-            sessionBuckets[bucket].addBase(baseDtMs, cpuMs, gpuUtilPct, mlfgMs, vrrWaitMs, vramMB, sharedMB);
+            sessionBuckets[bucket].addBase(baseDtMs, cpuMs, gpuUtilPct, mlfgMs, vrrWaitMs, vramMB, sharedMB,
+                                           qcMode, qcPath, qcActive, qcSleepMs, qcPxyMs);
 
             if (baseDtMs > 0.25f && baseDtMs < 500.0f) {
                 recentBase.push_back({ nowTick, bucket, fgOn ? activeMult : 1, baseDtMs, cpuMs, mlfgMs, gpuUtilPct, vramMB });
@@ -803,7 +826,8 @@ public:
 
             if (benchRecording.load(std::memory_order_relaxed)) {
                 const int sc = (bucket == BUCKET_FG_OFF) ? 0 : std::clamp(activeScaleIdx.load(std::memory_order_relaxed), 0, SCALE_COUNT - 1);
-                manualScaleBuckets[sc][bucket].addBase(baseDtMs, cpuMs, gpuUtilPct, mlfgMs, vrrWaitMs, vramMB, sharedMB);
+                manualScaleBuckets[sc][bucket].addBase(baseDtMs, cpuMs, gpuUtilPct, mlfgMs, vrrWaitMs, vramMB, sharedMB,
+                                                       qcMode, qcPath, qcActive, qcSleepMs, qcPxyMs);
                 if (manualRows.size() < 120000) {
                     LARGE_INTEGER nowQ{};
                     QueryPerformanceCounter(&nowQ);
@@ -814,7 +838,8 @@ public:
                         (bucket == BUCKET_FG_OFF) ? 100 : scalePctVal(sc),
                         baseDtMs, fgOn ? (baseDtMs / (float)std::max(1, activeMult)) : baseDtMs,
                         cpuMs, gpuEst, mlfgMs, gpuUtilPct, vramMB, budgetMB,
-                        prof.renderW, prof.renderH, prof.displayW, prof.displayH
+                        prof.renderW, prof.renderH, prof.displayW, prof.displayH,
+                        qcMode, qcActive ? 1 : 0, qcSleepMs, (qcPxyMs >= 0.0f) ? qcPxyMs : 0.0f
                     });
                 }
             }
@@ -1909,12 +1934,56 @@ private:
         return out;
     }
 
+    static const char* teleQcModeStr(int m) {
+        switch (m) {
+            case 1: return "Auto";
+            case 2: return "Conservative";
+            case 3: return "Aggressive";
+            default: return "Off";
+        }
+    }
+
+    static const char* teleQcPathStr(int p) {
+        switch (p) {
+            case 1: return "NativeAL2";
+            case 2: return "Pxy";
+            case 3: return "Fence";
+            default: return "Off";
+        }
+    }
+
+    static void appendQcSummaryRow(std::string& out, bool& hdrPrinted, const char* rowLabel, const ModeStats& st) {
+        if (st.totalBaseFrames < 5 || st.qcSamples == 0) return;
+        if (!hdrPrinted) {
+            out += "----------------------------------------------------------------------------------------------------------------------------------------\n";
+            hdrPrinted = true;
+        }
+        const double activePct = 100.0 * (double)st.qcActiveFrames / (double)st.qcSamples;
+        const double avgSlpMs  = st.sumQcSleepMs / (double)st.qcSamples;
+        char buf[256];
+        if (st.qcPxySamples > 0) {
+            const double avgPxyMs = st.sumQcPxyMs / (double)st.qcPxySamples;
+            snprintf(buf, sizeof(buf),
+                "  QueueCut : %-8s | Mode=%-12s | Path=%-9s | Active=%3.0f%% | Input-Shift(slp)=%5.2fms | Present-Queue(pxy)=%5.2fms\n",
+                rowLabel, teleQcModeStr(st.lastQcMode), teleQcPathStr(st.lastQcPath), activePct, avgSlpMs, avgPxyMs);
+        } else {
+            snprintf(buf, sizeof(buf),
+                "  QueueCut : %-8s | Mode=%-12s | Path=%-9s | Active=%3.0f%% | Input-Shift(slp)=%5.2fms\n",
+                rowLabel, teleQcModeStr(st.lastQcMode), teleQcPathStr(st.lastQcPath), activePct, avgSlpMs);
+        }
+        out += buf;
+    }
+
     static std::string buildReportText(
         const GraphicsProfile& prof, const char* title, const char* reason, const ModeStats buckets[BUCKET_COUNT])
     {
         std::string out = buildReportHeader(prof, title, reason);
         for (int i = 0; i < BUCKET_COUNT; ++i) {
             appendReportRow(out, bucketName(i), buckets[i]);
+        }
+        bool qcHdr = false;
+        for (int i = 0; i < BUCKET_COUNT; ++i) {
+            appendQcSummaryRow(out, qcHdr, bucketName(i), buckets[i]);
         }
         out += "========================================================================================================================================\n";
         return out;
@@ -1944,6 +2013,20 @@ private:
             for (int b = BUCKET_2X; b < BUCKET_COUNT; ++b) {
                 for (int s = 0; s < SCALE_COUNT; ++s) {
                     appendReportRow(out, bucketScaleName(b, s, lbl), scaleBuckets[s][b]);
+                }
+            }
+        }
+        bool qcHdr = false;
+        appendQcSummaryRow(out, qcHdr, bucketName(BUCKET_FG_OFF), scaleBuckets[0][BUCKET_FG_OFF]);
+        if (activeScales <= 1) {
+            for (int b = BUCKET_2X; b < BUCKET_COUNT; ++b) {
+                appendQcSummaryRow(out, qcHdr, bucketName(b), scaleBuckets[onlyScale][b]);
+            }
+        } else {
+            char lbl[24];
+            for (int b = BUCKET_2X; b < BUCKET_COUNT; ++b) {
+                for (int s = 0; s < SCALE_COUNT; ++s) {
+                    appendQcSummaryRow(out, qcHdr, bucketScaleName(b, s, lbl), scaleBuckets[s][b]);
                 }
             }
         }
@@ -1986,14 +2069,15 @@ private:
             snapProf.allowAsync ? "ON" : "OFF", snapProf.hudlessAttached ? "YES" : "NO");
 
         std::string csv(csvHdr);
-        csv += "elapsed_ms,mode,mult,scale_pct,base_dt_ms,out_dt_ms,cpu_ms,gpu_est_ms,mlfg_gpu_ms,gpu_util_pct,vram_used_mb,vram_budget_mb,render_w,render_h,display_w,display_h\n";
-        csv.reserve(rowsCopy.size() * 100 + 256);
-        char line[256];
+        csv += "elapsed_ms,mode,mult,scale_pct,base_dt_ms,out_dt_ms,cpu_ms,gpu_est_ms,mlfg_gpu_ms,gpu_util_pct,vram_used_mb,vram_budget_mb,render_w,render_h,display_w,display_h,qc_mode,qc_active,qc_sleep_ms,qc_pxy_ms\n";
+        csv.reserve(rowsCopy.size() * 120 + 256);
+        char line[320];
         for (const auto& r : rowsCopy) {
-            snprintf(line, sizeof(line), "%.2f,%s,%d,%d,%.3f,%.3f,%.2f,%.2f,%.3f,%.1f,%u,%u,%u,%u,%u,%u\n",
+            snprintf(line, sizeof(line), "%.2f,%s,%d,%d,%.3f,%.3f,%.2f,%.2f,%.3f,%.1f,%u,%u,%u,%u,%u,%u,%s,%d,%.2f,%.2f\n",
                 r.elapsedMs, bucketName(r.bucket), r.mult, r.scalePct, r.baseDtMs, r.outDtMs,
                 r.cpuMs, r.gpuEstMs, r.mlfgGpuMs, r.gpuUtilPct,
-                r.vramUsedMB, r.vramBudgetMB, r.renderW, r.renderH, r.displayW, r.displayH);
+                r.vramUsedMB, r.vramBudgetMB, r.renderW, r.renderH, r.displayW, r.displayH,
+                teleQcModeStr(r.qcMode), r.qcActive, r.qcSleepMs, r.qcPxyMs);
             csv += line;
         }
         writeTextFile(snapProf.gameDir + csvName, csv);

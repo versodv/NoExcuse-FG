@@ -6,7 +6,7 @@
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.9.8", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.6.0", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -63,7 +63,7 @@ static void initEngine(
                 if (GetFileAttributesA(bakPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
                     CopyFileA(iniPath.c_str(), bakPath.c_str(), TRUE);
                 }
-                WritePrivateProfileStringA("Settings", "ConfigVersion", "158", iniPath.c_str());
+                WritePrivateProfileStringA("Settings", "ConfigVersion", "159", iniPath.c_str());
                 char tmpCheck[32] = {};
                 if (GetPrivateProfileStringA("Settings", "DepthAwareMfg", "", tmpCheck, sizeof(tmpCheck), iniPath.c_str()) == 0) {
                     WritePrivateProfileStringA("Settings", "DepthAwareMfg", "0", iniPath.c_str());
@@ -85,6 +85,29 @@ static void initEngine(
                 }
                 if (g_mfg.log) {
                     g_mfg.log("[RDNA-MLFG] Legacy rdna3_mlfg.ini auto-migrated (ConfigVersion %d -> 158, defaultTheme=vice, backup: rdna3_mlfg.ini.bak)\n", iniVer);
+                }
+            }
+            if (iniVer < 159) {
+                const DWORD attrs = GetFileAttributesA(iniPath.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+                    SetFileAttributesA(iniPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+                }
+                std::string bakPath = iniPath + ".bak";
+                if (GetFileAttributesA(bakPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    CopyFileA(iniPath.c_str(), bakPath.c_str(), TRUE);
+                }
+                WritePrivateProfileStringA("Settings", "ConfigVersion", "159", iniPath.c_str());
+                char envQc[16] = {};
+                if (GetEnvironmentVariableA("MLFG_QUEUECUT", envQc, sizeof(envQc)) == 0 &&
+                    GetEnvironmentVariableA("MLFG_NOEXCUSE_LL", envQc, sizeof(envQc)) == 0) {
+                    char qcCheck[32] = {};
+                    DWORD qcCheckLen = GetPrivateProfileStringA("Settings", "QueueCut", "", qcCheck, sizeof(qcCheck), iniPath.c_str());
+                    if (qcCheckLen == 0 || _stricmp(qcCheck, "off") == 0 || strcmp(qcCheck, "0") == 0) {
+                        WritePrivateProfileStringA("Settings", "QueueCut", "Auto", iniPath.c_str());
+                        if (g_mfg.log) {
+                            g_mfg.log("[RDNA-MLFG] rdna3_mlfg.ini auto-migrated (ConfigVersion %d -> 159, QueueCut=Off -> Auto)\n", iniVer);
+                        }
+                    }
                 }
             }
         }
@@ -113,14 +136,14 @@ static void initEngine(
             antiGhostInit = (GetPrivateProfileIntA("Settings", "AntiGhostMfg", initialCfg.antiGhost ? 1 : 0, iniPath.c_str()) != 0);
         }
         g_mfg.antiGhostLive.store(antiGhostInit, std::memory_order_release);
-        int qcModeInit = QC_MODE_OFF;
+        int qcModeInit = QC_MODE_AUTO;
         char qcbuf[32] = {};
         auto parseQcStr = [](const char* s) -> int {
             if (_stricmp(s, "off") == 0 || strcmp(s, "0") == 0) return QC_MODE_OFF;
             if (_stricmp(s, "conservative") == 0 || strcmp(s, "2") == 0) return QC_MODE_CONSERVATIVE;
             if (_stricmp(s, "aggressive") == 0 || strcmp(s, "3") == 0) return QC_MODE_AGGRESSIVE;
             if (_stricmp(s, "auto") == 0 || strcmp(s, "1") == 0) return QC_MODE_AUTO;
-            return QC_MODE_OFF;
+            return QC_MODE_AUTO;
         };
         if (GetEnvironmentVariableA("MLFG_QUEUECUT", qcbuf, sizeof(qcbuf)) > 0 ||
             GetEnvironmentVariableA("MLFG_NOEXCUSE_LL", qcbuf, sizeof(qcbuf)) > 0) {
@@ -492,7 +515,7 @@ static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& 
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
         SetFileAttributesA(iniPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
     }
-    WritePrivateProfileStringA("Settings", "ConfigVersion", "158", iniPath.c_str());
+    WritePrivateProfileStringA("Settings", "ConfigVersion", "159", iniPath.c_str());
     char buf[32];
     if (cfg.selectedMode == MODE_DFG) {
         WritePrivateProfileStringA("Settings", "FrameGenMode", "DFG", iniPath.c_str());

@@ -1,43 +1,28 @@
 #pragma once
 // ============================================================================
-// NoExcuse-QC (QueueCut) — MFG-Aware Hardware-Backlog Low-Latency Engine (DX12)
+// NoExcuse-QC (QueueCut) — AL2-Absent Low-Latency Engine (DX12)
 // ============================================================================
-// Replaces AMD Radeon Anti-Lag 2's stock 2X-only Delag loop when Anti-Lag 2 is
-// enabled in-game, intercepting IAmdExtAntiLagApi::UpdateAntiLagState (vtable[3])
-// right before game input polling.
-//
-// Architecture Highlights:
-//   1. True Hardware GPU-Completion Watcher (0% CPU Event Thread):
-//      Signals a lightweight ID3D12Fence on the game's own Graphics Queue
-//      AFTER origProxyPresent (so Async=OFF MLFG work is included on scGameQueue;
-//      NEVER touches AMD's Presenter Queue).
-//      A dedicated kernel-event thread wakes the exact microsecond the GPU
-//      completes each frame, measuring exact:
-//        - T_gpu_period = tGpuDone(k) - tGpuDone(k-1)
-//        - QueueWaitMs  = tGpuDone(k-1) - tSubmit(k)
-//          (exact hardware queue residency, 100% immune to single-frame GPU spikes!)
-//   2. Hardware GPU-Start-Anchored Queue-Cut Controller + inFlight <= 1 Clamp:
-//      Eliminates BOTH open-loop FPS-cap pacing (which slept on negative backlog and
-//      padded fast frames) AND integrator limit cycles / double-sleep after fence clamps.
-//      Anchors input wakeup directly to live GPU execution start:
-//        `tTargetWake = tGpuStart(k) + m_gpuOffsetMs`
-//      where `tGpuStart(k) = max(tGpuDone(k-1), tSubmit(k))`, with HARD ZERO-SLEEP
-//      whenever `inFlight == 0` or `backlog <= target` (`m_gpuOffsetMs -> 0`).
-//      Absorbs CPU variance cleanly while never stalling fast GPU frames or
-//      underrunning AMD's Presenter FIFO!
-//   3. Full Anti-Lag 2 Protocol Coverage + Lazy-Arm Safety:
-//      Intercepts BOTH `UpdateAntiLagState(nullptr)` AND `APIData_v2`
-//      `signalGetUserInputIdx` (0x10). Arms AMD Delag bypass (eMode=2) ONLY once
-//      an actual per-frame input tick arrives on the hooked interface — if a game
-//      never routes input ticks through that interface, native Anti-Lag 2 stays
-//      untouched automatically!
+// Reduces render-queue input latency ONLY in games where AMD Radeon Anti-Lag 2
+// is NOT active, with zero conflict against native Anti-Lag 2:
+//   - Passive Observer Hook: hooks IAmdExtAntiLagApi::UpdateAntiLagState ONLY to
+//     observe whether the game has Anti-Lag 2 active (v1 eMode=1, nullptr/v2 ticks).
+//     NEVER sends eMode=2, NEVER swallows ticks, NEVER interferes with amdxc64.dll!
+//   - Whenever Anti-Lag 2 is detected (SwapChain PrivateData, passive hook, or
+//     external proxy like FakeNVAPI/OptiScaler), QueueCut stays 100% disabled
+//     across ALL paths (FFX-SC Sync/Async, Direct-SC, FG=OFF) and locks Off in HUD.
+//   - When Anti-Lag 2 is NOT active:
+//       1) FFX-SC + FG=ON  -> Post-Present Asymmetric Pxy-Shift (QC_PATH_PXY):
+//          Shifts wasted origProxyPresent block time to immediately after Present
+//          (right before next-frame input polling) with warmup, mode-switch decay,
+//          GPU-utilization headroom guards, and hard VRR coordination gate.
+//       2) Direct-SC / FG=OFF -> Hardware GPU-Completion Fence Controller (QC_PATH_FENCE):
+//          0% CPU kernel-event watcher + inFlight<=1 clamp + GPU-start-anchored wakeup.
 //
 // Modes:
-//   - QC_MODE_OFF          (0): Disabled (native AMD Anti-Lag 2 passthrough)
-//   - QC_MODE_AUTO         (1): Default — starts +1.20ms cushion, smoothly tightens
-//                               to +0.55ms when stable, relaxes to +1.50ms on sustained bubbles
-//   - QC_MODE_CONSERVATIVE (2): Max GPU% & 1% Low (+1.40ms cushion + inFlight<=1)
-//   - QC_MODE_AGGRESSIVE   (3): Lowest possible input lag (+0.25ms cushion + inFlight<=1)
+//   - QC_MODE_OFF          (0): Disabled
+//   - QC_MODE_AUTO         (1): Default — adaptive headroom with warmup, deadband & GPU guard
+//   - QC_MODE_CONSERVATIVE (2): Max GPU% & 1% Low (+1.40ms fence / +3.20ms pxy cushion)
+//   - QC_MODE_AGGRESSIVE   (3): Lowest possible input lag (+0.25ms fence / +1.20ms pxy cushion)
 // ============================================================================
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -132,13 +117,13 @@ public:
     std::atomic<bool>     hookInstalled{false};
     std::atomic<bool>     gameAl2Enabled{false};
     std::atomic<uint32_t> gameAl2MaxFps{0};
-    std::atomic<bool>     amdDelagBypassed{false};
+    std::atomic<bool>     amdDelagBypassed{false};     // Always false (zero-conflict policy: never sends eMode=2)
     std::atomic<bool>     liveActive{false};           // true when QueueCut Pxy or Fence engine is actively pacing
-    std::atomic<bool>     yieldedToNativeAl2{false};   // true in FFX-SC + FG=ON + AL2=ON (both Async=OFF & Async=ON)
+    std::atomic<bool>     yieldedToNativeAl2{false};   // true whenever AL2 is detected while mode != Off (ALL paths!)
     std::atomic<int>      activePath{QC_PATH_NONE};    // 0=Off, 1=NativeAL2, 2=Pxy, 3=Fence
     std::atomic<int>      autoEffectiveProfile{QC_MODE_CONSERVATIVE}; // 2=Conservative, 3=Aggressive-lean
     std::atomic<float>    liveSleepMs{0.0f};
-    std::atomic<float>    livePxyTargetMs{2.6f};
+    std::atomic<float>    livePxyTargetMs{2.8f};
     std::atomic<float>    liveCpuWorkMs{0.0f};
     std::atomic<float>    liveFrameMs{0.0f};
     std::atomic<float>    liveBacklogMs{0.0f};
@@ -177,9 +162,11 @@ public:
 
         m_autoTightenScore = 0;
         m_pxyAutoTightenScore = 0;
+        m_pxyStableFrames = 0;
+        m_pxyUnderflowStreak = 0;
         if (m == QC_MODE_CONSERVATIVE) {
             m_targetBacklogMs = 1.40;
-            m_pxyAutoBaseMs = 3.20;
+            m_pxyAutoBaseMs = 2.10;
             autoEffectiveProfile.store(QC_MODE_CONSERVATIVE, std::memory_order_relaxed);
         } else if (m == QC_MODE_AGGRESSIVE) {
             m_targetBacklogMs = 0.25;
@@ -187,70 +174,84 @@ public:
             autoEffectiveProfile.store(QC_MODE_AGGRESSIVE, std::memory_order_relaxed);
         } else if (m == QC_MODE_AUTO) {
             m_targetBacklogMs = 1.20;
-            m_pxyAutoBaseMs = 2.60;
+            m_pxyAutoBaseMs = 2.20;
             autoEffectiveProfile.store(QC_MODE_CONSERVATIVE, std::memory_order_relaxed);
         } else {
             m_pxySleepMs = 0.0;
+            m_gpuOffsetMs = 0.0;
         }
         liveSafetyMarginMs.store((float)m_targetBacklogMs, std::memory_order_relaxed);
         livePxyTargetMs.store((float)m_pxyAutoBaseMs, std::memory_order_relaxed);
 
-        // Rule 1: ANY FFX-SC + FG=ON + AL2=ON (both Async=OFF and Async=ON!) always yields to Native AL2!
+        // Zero-Conflict Rule: whenever Anti-Lag 2 is active in the game (ANY path: FFX-SC, Direct-SC, FG=ON/OFF),
+        // QueueCut ALWAYS stays completely disabled and yields to Native Anti-Lag 2!
         const bool fgNow     = m_lastFgActive.load(std::memory_order_acquire);
         const bool directNow = m_isDirectSc.load(std::memory_order_acquire);
         const bool al2On     = gameAl2Enabled.load(std::memory_order_acquire);
-        const bool wantYield = (m != QC_MODE_OFF) && al2On && fgNow && !directNow;
+        const bool wantYield = (m != QC_MODE_OFF) && al2On;
         yieldedToNativeAl2.store(wantYield, std::memory_order_release);
+        amdDelagBypassed.store(false, std::memory_order_release);
 
-        if (hookInstalled.load(std::memory_order_acquire)) {
-            const bool haveTicks = (inputTickCount.load(std::memory_order_acquire) > 0);
-            const bool wantBypass = (m != QC_MODE_OFF) && al2On && haveTicks && !wantYield;
-            applyAmdDelagBypassState(wantBypass);
-            liveActive.store(wantBypass, std::memory_order_release);
-            if (!wantBypass) {
-                liveSleepMs.store(0.0f, std::memory_order_relaxed);
-            }
-        }
         if (m == QC_MODE_OFF) {
             liveActive.store(false, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
             activePath.store(QC_PATH_NONE, std::memory_order_release);
         } else if (wantYield) {
+            m_pxySleepMs = 0.0;
+            m_gpuOffsetMs = 0.0;
+            liveActive.store(false, std::memory_order_release);
+            liveSleepMs.store(0.0f, std::memory_order_relaxed);
             activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
-        } else if (fgNow && !directNow && !al2On) {
+        } else if (fgNow && !directNow) {
             activePath.store(QC_PATH_PXY, std::memory_order_release);
-        } else if (directNow || !fgNow) {
+        } else {
             activePath.store(QC_PATH_FENCE, std::memory_order_release);
         }
         if (m_log) {
-            m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Mode -> %s (path=%s, al2Enabled=%d, ticks=%llu, bypass=%d, yield=%d)\n",
+            m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Mode -> %s (path=%s, al2Detected=%d, yield=%d)\n",
                   queueCutModeName(m),
                   queueCutPathName(activePath.load(std::memory_order_relaxed)),
                   al2On ? 1 : 0,
-                  (unsigned long long)inputTickCount.load(std::memory_order_relaxed),
-                  amdDelagBypassed.load(std::memory_order_relaxed) ? 1 : 0,
                   wantYield ? 1 : 0);
         }
     }
 
+    // External SwapChain PrivateData Anti-Lag 2 state update (covers native, OptiScaler, and FakeNVAPI proxies).
+    // If the game disables PrivateData mid-session and no active hook eMode=1 is present, cleanly unlocks QueueCut!
+    void notifyExternalAl2State(bool privDataEnabled) {
+        const bool prev = m_al2PrivDataActive.exchange(privDataEnabled, std::memory_order_acq_rel);
+        if (privDataEnabled) {
+            m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        if (prev != privDataEnabled) {
+            syncAl2StateAndContext();
+        }
+    }
+
     // Update live SwapChain/FG pipeline context:
-    //   Rule 1: ANY FFX-SC + FG=ON + AL2=ON (both Async=OFF and Async=ON!) yields immediately to
-    //           Native AMD Anti-Lag 2 (eMode=1 + 0x0C+0x04 keepalive) so amdxc64.dll's hardware/UMD
-    //           FG flip-bucket phase lock is never broken by eMode=2.
-    //   Rule 2: FFX-SC + FG=ON + AL2=OFF runs post-Present asymmetric pxy - margin shift (QC_PATH_PXY);
-    //           Direct-SC and FG=OFF run the hardware GPU-fence controller (QC_PATH_FENCE).
+    //   Rule 1 (Absolute Zero-Conflict): Whenever Anti-Lag 2 is active in the game (FFX-SC Sync/Async,
+    //           Direct-SC, or FG=OFF), QueueCut stays 100% disabled & yields to Native Anti-Lag 2!
+    //   Rule 2 (AL2 Absent):
+    //           - FFX-SC + FG=ON -> Post-Present asymmetric pxy - margin shift (QC_PATH_PXY)
+    //           - Direct-SC or FG=OFF -> Hardware GPU-fence controller (QC_PATH_FENCE)
     void setPipelineContext(bool fgActive, bool allowAsync, bool isDirectSc) {
-        m_lastFgActive.store(fgActive, std::memory_order_release);
+        const bool prevFg = m_lastFgActive.exchange(fgActive, std::memory_order_acq_rel);
         m_lastAllowAsync.store(allowAsync, std::memory_order_release);
         m_isDirectSc.store(isDirectSc, std::memory_order_release);
+        if (prevFg != fgActive) {
+            m_pxyStableFrames = 0;
+            m_pxyUnderflowStreak = 0;
+            if (!fgActive) m_pxySleepMs = 0.0;
+        }
 
         const int curMode = mode.load(std::memory_order_acquire);
         const bool al2On  = gameAl2Enabled.load(std::memory_order_acquire);
-        const bool wantYield = (curMode != QC_MODE_OFF) && al2On && fgActive && !isDirectSc;
+        const bool wantYield = (curMode != QC_MODE_OFF) && al2On;
         const bool prevYield = yieldedToNativeAl2.exchange(wantYield, std::memory_order_acq_rel);
 
         if (curMode == QC_MODE_OFF) {
             m_pxySleepMs = 0.0;
+            m_gpuOffsetMs = 0.0;
             liveActive.store(false, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
             activePath.store(QC_PATH_NONE, std::memory_order_release);
@@ -258,33 +259,32 @@ public:
         }
 
         if (wantYield) {
-            if (amdDelagBypassed.load(std::memory_order_acquire)) {
-                applyAmdDelagBypassState(false);
-            }
             m_pxySleepMs = 0.0;
+            m_gpuOffsetMs = 0.0;
+            m_pxyStableFrames = 0;
             liveActive.store(false, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
             activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
             if (!prevYield && !m_yieldLogged.exchange(true, std::memory_order_relaxed) && m_log) {
-                m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Yielding to Native Anti-Lag 2 (FFX-SC + AL2=ON, async=%d; preserving eMode=1 + 0x0C+0x04 keepalive)\n",
-                      allowAsync ? 1 : 0);
+                m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Yielding to Native Anti-Lag 2 (AL2 detected, direct=%d fg=%d async=%d; QueueCut locked Off)\n",
+                      isDirectSc ? 1 : 0, fgActive ? 1 : 0, allowAsync ? 1 : 0);
             }
-        } else if (fgActive && !isDirectSc && !al2On) {
+        } else if (fgActive && !isDirectSc) {
             activePath.store(QC_PATH_PXY, std::memory_order_release);
-        } else if (isDirectSc || !fgActive) {
+        } else {
             m_pxySleepMs = 0.0;
             activePath.store(QC_PATH_FENCE, std::memory_order_release);
         }
     }
 
-    // Check whether a given vtable[3] pointer is our own hook (so isNativeAmdAntiLag2Ext stays true!)
+    // Check whether a given vtable[3] pointer is our own passive observer hook (so isNativeAmdAntiLag2Ext stays true!)
     bool isOurHookFn(void* fnPtr) const {
         return fnPtr != nullptr && fnPtr == reinterpret_cast<void*>(&NoExcuseQC::hookUpdateAntiLagState);
     }
 
-    // Attach vtable[3] hook onto IAmdExtAntiLagApi (discovered via SwapChain PrivateData or direct query).
+    // Attach passive observer vtable[3] hook onto IAmdExtAntiLagApi (discovered via SwapChain PrivateData or direct query).
     // Safe to call repeatedly; hooks only once per distinct vtable.
-    // Lazy-arm safety: does NOT disable AMD Delag until a real per-frame input tick arrives on the hook!
+    // Passive-only guarantee: NEVER sends eMode=2 or swallows any call — strictly observes whether AL2 is enabled!
     bool attachExt(void* pExt, bool assumeGameAl2Enabled) {
         if (!pExt) return false;
         void** vt = *(void***)pExt;
@@ -295,25 +295,22 @@ public:
             vt[3] == reinterpret_cast<void*>(&NoExcuseQC::hookUpdateAntiLagState) &&
             m_extAtomic.load(std::memory_order_relaxed) == pExt)
         {
-            if (assumeGameAl2Enabled && !gameAl2Enabled.load(std::memory_order_relaxed)) {
-                gameAl2Enabled.store(true, std::memory_order_release);
-                setPipelineContext(
-                    m_lastFgActive.load(std::memory_order_acquire),
-                    m_lastAllowAsync.load(std::memory_order_acquire),
-                    m_isDirectSc.load(std::memory_order_acquire));
+            if (assumeGameAl2Enabled) {
+                notifyExternalAl2State(true);
             }
             return true;
         }
 
-        bool needContextSync = false;
+        bool needSync = false;
         {
             std::lock_guard<std::mutex> lk(m_hookMtx);
             if (vt[3] == reinterpret_cast<void*>(&NoExcuseQC::hookUpdateAntiLagState)) {
                 m_ext = pExt;
                 m_extAtomic.store(pExt, std::memory_order_release);
-                if (assumeGameAl2Enabled && !gameAl2Enabled.load(std::memory_order_relaxed)) {
-                    gameAl2Enabled.store(true, std::memory_order_release);
-                    needContextSync = true;
+                if (assumeGameAl2Enabled) {
+                    m_al2PrivDataActive.store(true, std::memory_order_release);
+                    m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
+                    needSync = true;
                 }
             } else {
                 if (m_hookedVt && m_hookedVt != vt && m_origUpdateFn) {
@@ -341,22 +338,20 @@ public:
                 hookInstalled.store(true, std::memory_order_release);
 
                 if (assumeGameAl2Enabled) {
-                    gameAl2Enabled.store(true, std::memory_order_release);
-                    needContextSync = true;
+                    m_al2PrivDataActive.store(true, std::memory_order_release);
+                    m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
+                    needSync = true;
                 }
 
                 if (m_log) {
-                    m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Hooked IAmdExtAntiLagApi::UpdateAntiLagState (ext=%p vt=%p orig=%p mode=%s al2=%d lazyArm=1)\n",
+                    m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Hooked IAmdExtAntiLagApi::UpdateAntiLagState (ext=%p vt=%p orig=%p mode=%s al2=%d passiveObserver=1)\n",
                           pExt, vt, (void*)origFn, queueCutModeName(mode.load(std::memory_order_relaxed)),
-                          gameAl2Enabled.load(std::memory_order_relaxed) ? 1 : 0);
+                          (assumeGameAl2Enabled || gameAl2Enabled.load(std::memory_order_relaxed)) ? 1 : 0);
                 }
             }
         }
-        if (needContextSync) {
-            setPipelineContext(
-                m_lastFgActive.load(std::memory_order_acquire),
-                m_lastAllowAsync.load(std::memory_order_acquire),
-                m_isDirectSc.load(std::memory_order_acquire));
+        if (needSync) {
+            syncAl2StateAndContext();
         }
         return true;
     }
@@ -385,12 +380,14 @@ public:
         {
             std::lock_guard<std::mutex> lk(m_hookMtx);
             if (m_hookedVt && m_origUpdateFn) {
-                if (amdDelagBypassed.load(std::memory_order_acquire) && m_ext) {
-                    applyAmdDelagBypassStateLocked(false);
-                }
                 restoreVtableLocked();
             }
             hookInstalled.store(false, std::memory_order_release);
+            gameAl2Enabled.store(false, std::memory_order_release);
+            m_al2PrivDataActive.store(false, std::memory_order_release);
+            m_hookAl2Enabled.store(false, std::memory_order_release);
+            m_sawExplicitAl2V1.store(false, std::memory_order_release);
+            amdDelagBypassed.store(false, std::memory_order_release);
             liveActive.store(false, std::memory_order_release);
             yieldedToNativeAl2.store(false, std::memory_order_release);
             activePath.store(QC_PATH_NONE, std::memory_order_release);
@@ -434,14 +431,11 @@ public:
         if (!gameQueue) return;
         const int curMode = mode.load(std::memory_order_acquire);
         if (curMode == QC_MODE_OFF) return;
-        if (yieldedToNativeAl2.load(std::memory_order_acquire)) return;
-        // Signal GPU fence only for the GPU-fence path (Direct-SC or FG=OFF). FFX-SC + FG=ON + AL2=OFF uses
+        if (gameAl2Enabled.load(std::memory_order_acquire) || yieldedToNativeAl2.load(std::memory_order_acquire)) return;
+        // Signal GPU fence only for the AL2-absent GPU-fence path (Direct-SC or FG=OFF). FFX-SC + FG=ON + AL2=OFF uses
         // the post-Present asymmetric pxy - margin engine (QC_PATH_PXY) with zero extra GPU fence overhead!
         const bool wantFence = isDirectSc || !fgActive;
         if (!wantFence) return;
-        if (!liveActive.load(std::memory_order_acquire) && hookInstalled.load(std::memory_order_acquire) && gameAl2Enabled.load(std::memory_order_acquire)) {
-            return;
-        }
 
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
@@ -537,9 +531,10 @@ public:
         }
 
         if (fgActive) {
-            // Rule 1: FFX-SC + FG=ON + AL2=ON -> Native AL2 owns the frame loop (zero post-Present sleep!)
+            // Rule 1: AL2 Active -> Native AL2 owns the frame loop (zero post-Present sleep!)
             if (gameAl2Enabled.load(std::memory_order_acquire) || yieldedToNativeAl2.load(std::memory_order_acquire)) {
                 m_pxySleepMs = 0.0;
+                m_pxyStableFrames = 0;
                 liveSleepMs.store(0.0f, std::memory_order_relaxed);
                 liveActive.store(false, std::memory_order_release);
                 activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
@@ -549,9 +544,19 @@ public:
             // Rule 2: FFX-SC + FG=ON + AL2=OFF -> Asymmetric pxy - margin closed-loop shift!
             activePath.store(QC_PATH_PXY, std::memory_order_release);
 
+            // Detect live multiplier change (e.g., DFG step or manual 2x->6x): decay stale sleep & re-settle briefly
+            const int multNow = m_lastMult.load(std::memory_order_relaxed);
+            if (m_pxyLastMult != 0 && multNow != m_pxyLastMult) {
+                m_pxySleepMs *= 0.50;
+                m_pxyStableFrames = 0;
+                m_pxyAutoTightenScore = 0;
+            }
+            m_pxyLastMult = multNow;
+
             // Hard VRR coordination gate: when VRR cap is actively sleeping (>= 0.5ms), disable Pxy sleep
             if (vrrWaitMs >= 0.5f) {
                 m_pxySleepMs = 0.0;
+                m_pxyStableFrames = 0;
                 liveSleepMs.store(0.0f, std::memory_order_relaxed);
                 liveActive.store(false, std::memory_order_release);
                 return;
@@ -570,68 +575,111 @@ public:
                 liveCpuWorkMs.store((float)m_pxyEmaCpuMs, std::memory_order_relaxed);
             }
 
+            if (baseDtMs >= 3.0 && baseDtMs <= 80.0) {
+                if (m_pxyEmaPeriodMs <= 0.01) {
+                    m_pxyEmaPeriodMs = baseDtMs;
+                } else {
+                    const double clampedDt = std::min(baseDtMs, m_pxyEmaPeriodMs * 1.50);
+                    m_pxyEmaPeriodMs = m_pxyEmaPeriodMs * 0.88 + clampedDt * 0.12;
+                }
+            }
+
             // Compute mode-specific dynamic targetPxyMs (baseMargin + k * cpuJitter)
-            double targetPxyMs = 2.60;
+            double targetPxyMs = 2.20;
+            const float gpuPctNow   = m_lastGpuUtilPct.load(std::memory_order_relaxed);
+            const bool  gpuTrusted  = m_lastGpuProbeTrust.load(std::memory_order_relaxed) && (gpuPctNow > 1.0f);
+            const bool  gpuStarving = gpuTrusted && (gpuPctNow < ((curMode == QC_MODE_AUTO) ? 82.0f : 80.0f));
+            const bool  gpuHasRoom  = gpuTrusted && (gpuPctNow < ((curMode == QC_MODE_AUTO) ? 88.0f : 86.0f));
+            const bool  validSample = (origProxyMs >= 0.0 && origProxyMs <= 45.0) &&
+                                      (baseDtMs <= 0.0 || baseDtMs <= 80.0);
+
             if (curMode == QC_MODE_CONSERVATIVE) {
-                targetPxyMs = std::clamp(3.20 + 1.20 * m_pxyEmaCpuJitMs, 3.20, 6.00);
+                // Active across 2x-6x (where baseline pxy is often 2.2-4.1ms) while capping sleep fraction
+                // tightly so GPU% and 1% Low stay virtually identical to Off.
+                targetPxyMs = std::clamp(2.10 + 0.75 * m_pxyEmaCpuJitMs, 2.10, 4.00);
                 autoEffectiveProfile.store(QC_MODE_CONSERVATIVE, std::memory_order_relaxed);
             } else if (curMode == QC_MODE_AGGRESSIVE) {
                 targetPxyMs = std::clamp(1.20 + 0.60 * m_pxyEmaCpuJitMs, 1.20, 3.20);
                 autoEffectiveProfile.store(QC_MODE_AGGRESSIVE, std::memory_order_relaxed);
             } else {
-                // QC_MODE_AUTO: starts at 2.60ms, smoothly tightens toward 1.80ms when pxy stays healthy,
-                // relaxes up to 3.60ms on any underflow (origProxyMs < 0.80ms)
-                if (origProxyMs < 0.80) {
+                // QC_MODE_AUTO: starts at 2.20ms, gently tightens toward 1.75ms after 24 healthy GPU-bound frames,
+                // immediately relaxes up to 3.50ms on any underflow (origProxyMs < 1.00ms) or GPU starvation!
+                if (!validSample) {
                     m_pxyAutoTightenScore = 0;
-                    m_pxyAutoBaseMs = std::min(3.60, m_pxyAutoBaseMs + 0.25);
-                } else if (origProxyMs >= m_pxyAutoBaseMs + 0.35 && origProxyMs <= 45.0) {
+                } else if (origProxyMs < 1.00 || gpuStarving) {
+                    m_pxyAutoTightenScore = 0;
+                    m_pxyAutoBaseMs = std::min(3.50, m_pxyAutoBaseMs + 0.35);
+                } else if (!gpuHasRoom && origProxyMs >= m_pxyAutoBaseMs + 0.30 && origProxyMs <= 45.0) {
                     if (m_pxyAutoTightenScore < 60) m_pxyAutoTightenScore++;
-                    if (m_pxyAutoTightenScore >= 15) {
-                        m_pxyAutoBaseMs = std::max(1.80, m_pxyAutoBaseMs - 0.04);
+                    if (m_pxyAutoTightenScore >= 24) {
+                        m_pxyAutoBaseMs = std::max(1.75, m_pxyAutoBaseMs - 0.025);
                     }
                 }
-                targetPxyMs = std::clamp(m_pxyAutoBaseMs + 1.00 * m_pxyEmaCpuJitMs, 1.80, 5.20);
-                autoEffectiveProfile.store((m_pxyAutoTightenScore >= 15) ? QC_MODE_AGGRESSIVE : QC_MODE_CONSERVATIVE,
+                targetPxyMs = std::clamp(m_pxyAutoBaseMs + 0.85 * m_pxyEmaCpuJitMs, 1.75, 4.50);
+                autoEffectiveProfile.store((m_pxyAutoTightenScore >= 24) ? QC_MODE_AGGRESSIVE : QC_MODE_CONSERVATIVE,
                                            std::memory_order_relaxed);
             }
             livePxyTargetMs.store((float)targetPxyMs, std::memory_order_relaxed);
             liveSafetyMarginMs.store((float)targetPxyMs, std::memory_order_relaxed);
 
-            // Asymmetric slew-rate PI update (skip loading/PSO stall outliers > 45ms!)
-            const float gpuPctNow   = m_lastGpuUtilPct.load(std::memory_order_relaxed);
-            const bool  gpuTrusted  = m_lastGpuProbeTrust.load(std::memory_order_relaxed) && (gpuPctNow > 1.0f);
-            const bool  gpuStarving = gpuTrusted && (gpuPctNow < 80.0f);
-            const bool  gpuHasRoom  = gpuTrusted && (gpuPctNow < 86.0f);
-            const bool validSample = (origProxyMs >= 0.0 && origProxyMs <= 45.0) &&
-                                     (baseDtMs <= 0.0 || baseDtMs <= 80.0);
-            if (validSample) {
+            // Asymmetric slew-rate PI update (decay cleanly on loading/PSO stall outliers > 45ms!)
+            if (!validSample) {
+                // Major stall / loading screen -> decay sleep so post-load frames never stall on stale sleep
+                m_pxyStableFrames = 0;
+                m_pxyUnderflowStreak = 0;
+                m_pxySleepMs = (baseDtMs > 80.0 || origProxyMs > 80.0) ? 0.0 : (m_pxySleepMs * 0.50);
+            } else {
+                if (m_pxyStableFrames < 30) m_pxyStableFrames++;
+                const bool warmupDone = (curMode != QC_MODE_AUTO) || (m_pxyStableFrames >= 6);
+                const double deadband = (curMode == QC_MODE_AUTO) ? 0.20 : 0.15;
                 const double errMs = origProxyMs - targetPxyMs;
+
+                if (origProxyMs < 0.50) {
+                    if (m_pxyUnderflowStreak < 10) m_pxyUnderflowStreak++;
+                } else {
+                    m_pxyUnderflowStreak = 0;
+                }
+
                 if (gpuStarving) {
-                    // GPU utilization dropped below 80% -> never hold post-Present sleep during CPU/Presenter starvation!
+                    // GPU utilization dropped below guard -> immediately release post-Present sleep!
                     if (m_pxySleepMs > 0.50) {
                         starveCount.fetch_add(1, std::memory_order_relaxed);
                     }
-                    const double dropMs = std::max(1.50, (82.0 - (double)gpuPctNow) * 0.25);
+                    const double dropMs = std::max(1.50, (84.0 - (double)gpuPctNow) * 0.28);
                     m_pxySleepMs = std::max(0.0, m_pxySleepMs - dropMs);
-                } else if (origProxyMs < 0.80) {
+                } else if (m_pxyUnderflowStreak >= 2) {
+                    // Repeated deep underflow -> fast proportional collapse to protect base FPS & 1% Low
+                    if (m_pxySleepMs > 0.50) {
+                        starveCount.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    m_pxySleepMs = std::max(0.0, m_pxySleepMs * 0.50 - 1.50);
+                } else if (origProxyMs < 0.85) {
                     // Underflow / Presenter or GPU queue nearly drained -> immediate fast backoff!
                     if (m_pxySleepMs > 0.50) {
                         starveCount.fetch_add(1, std::memory_order_relaxed);
                     }
-                    const double dropMs = std::max(1.20, (targetPxyMs - origProxyMs) * 1.50);
+                    const double dropMs = std::max(1.25, (targetPxyMs - origProxyMs) * 1.50);
                     m_pxySleepMs = std::max(0.0, m_pxySleepMs - dropMs);
-                } else if (errMs < -0.15) {
+                } else if (curMode != QC_MODE_AGGRESSIVE && m_pxyEmaPeriodMs >= 4.0 && baseDtMs > m_pxyEmaPeriodMs * 1.35) {
+                    // Single-frame hitch detected -> ease sleep slightly to protect 1% Low recovery
+                    m_pxySleepMs *= 0.75;
+                } else if (errMs < -deadband) {
                     // Fast downward trim to protect base FPS & 1% Low
                     m_pxySleepMs = std::max(0.0, m_pxySleepMs + std::max(errMs * 0.85, -3.00));
-                } else if (errMs > 0.15 && !gpuHasRoom) {
-                    // Gentle upward ramp ONLY while GPU is genuinely saturated (>= 86% or probe unavailable)
+                } else if (warmupDone && errMs > deadband && !gpuHasRoom) {
+                    // Gentle upward ramp ONLY after warmup & while GPU is genuinely saturated (or probe unavailable)
                     const double maxUp = (curMode == QC_MODE_AGGRESSIVE) ? 0.85
-                                       : ((curMode == QC_MODE_AUTO) ? 0.65 : 0.45);
-                    m_pxySleepMs += std::min(errMs * 0.25, maxUp);
+                                       : ((curMode == QC_MODE_AUTO) ? 0.55 : 0.45);
+                    m_pxySleepMs += std::min(errMs * 0.22, maxUp);
                 }
-                const double estPeriodMs = (baseDtMs >= 3.0 && baseDtMs <= 80.0)
+                const double rawPeriodMs = (baseDtMs >= 3.0 && baseDtMs <= 80.0)
                     ? baseDtMs : (origProxyMs + m_pxyEmaCpuMs + m_pxySleepMs);
-                const double maxSleepMs = std::clamp(estPeriodMs * 0.82 - targetPxyMs, 0.0, 35.0);
+                const double estPeriodMs = (m_pxyEmaPeriodMs >= 3.0)
+                    ? std::min(rawPeriodMs, m_pxyEmaPeriodMs) : rawPeriodMs;
+                const double capFrac = (curMode == QC_MODE_AGGRESSIVE) ? 0.80
+                                     : ((curMode == QC_MODE_AUTO) ? 0.62 : 0.54);
+                const double capAbs  = (curMode == QC_MODE_AGGRESSIVE) ? 35.0 : 28.0;
+                const double maxSleepMs = std::clamp(estPeriodMs * capFrac - targetPxyMs, 0.0, capAbs);
                 m_pxySleepMs = std::clamp(m_pxySleepMs, 0.0, maxSleepMs);
             }
 
@@ -656,17 +704,22 @@ public:
             return;
         }
 
-        // FG=OFF path: reset Pxy state; if AL2 hook is NOT owning the input tick, run GPU-fence controller here
+        // FG=OFF path: reset Pxy state; if AL2 is NOT active, run GPU-fence controller here
         m_pxySleepMs = 0.0;
-        if (!hookInstalled.load(std::memory_order_acquire) || !gameAl2Enabled.load(std::memory_order_acquire)) {
-            if (gameQueue && vrrWaitMs < 0.5f) {
-                activePath.store(QC_PATH_FENCE, std::memory_order_release);
-                liveActive.store(true, std::memory_order_release);
-                onGameInputTick();
-            } else {
-                liveActive.store(false, std::memory_order_release);
-                liveSleepMs.store(0.0f, std::memory_order_relaxed);
-            }
+        m_pxyStableFrames = 0;
+        if (gameAl2Enabled.load(std::memory_order_acquire) || yieldedToNativeAl2.load(std::memory_order_acquire)) {
+            liveActive.store(false, std::memory_order_release);
+            liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
+            return;
+        }
+        if (gameQueue && vrrWaitMs < 0.5f) {
+            activePath.store(QC_PATH_FENCE, std::memory_order_release);
+            liveActive.store(true, std::memory_order_release);
+            onGameInputTick();
+        } else {
+            liveActive.store(false, std::memory_order_release);
+            liveSleepMs.store(0.0f, std::memory_order_relaxed);
         }
     }
 
@@ -679,8 +732,11 @@ public:
             activePath.store(QC_PATH_NONE, std::memory_order_release);
             return;
         }
-        // When AL2 hook is installed & enabled, hookUpdateAntiLagState runs onGameInputTick() pre-input
-        if (hookInstalled.load(std::memory_order_acquire) && gameAl2Enabled.load(std::memory_order_acquire)) {
+        // Zero-Conflict Rule: whenever Anti-Lag 2 is active, NEVER run QueueCut on Direct-SC either!
+        if (gameAl2Enabled.load(std::memory_order_acquire) || yieldedToNativeAl2.load(std::memory_order_acquire)) {
+            liveActive.store(false, std::memory_order_release);
+            liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
             return;
         }
         if (vrrWaitMs >= 0.5f) {
@@ -736,6 +792,10 @@ private:
     std::atomic<bool>     m_isDirectSc{false};
     std::atomic<bool>     m_yieldLogged{false};
     std::atomic<bool>     m_pxyLogged{false};
+    std::atomic<bool>     m_al2PrivDataActive{false};
+    std::atomic<bool>     m_hookAl2Enabled{false};
+    std::atomic<bool>     m_sawExplicitAl2V1{false};
+    std::atomic<uint64_t> m_lastAl2SeenTick{0};
     std::atomic<float>    m_lastMlfgGpuMs{0.0f};
     std::atomic<float>    m_lastOrigProxyMs{0.0f};
     std::atomic<float>    m_lastG0ExcessLagMs{0.0f};
@@ -753,10 +813,31 @@ private:
     double                m_gpuOffsetMs = 0.0;
     int                   m_autoTightenScore = 0;
     double                m_pxySleepMs = 0.0;
-    double                m_pxyAutoBaseMs = 2.60;
+    double                m_pxyAutoBaseMs = 2.20;
     double                m_pxyEmaCpuMs = 0.0;
     double                m_pxyEmaCpuJitMs = 0.35;
+    double                m_pxyEmaPeriodMs = 0.0;
     int                   m_pxyAutoTightenScore = 0;
+    int                   m_pxyStableFrames = 0;
+    int                   m_pxyUnderflowStreak = 0;
+    int                   m_pxyLastMult = 0;
+
+    void syncAl2StateAndContext() {
+        const bool al2On = m_al2PrivDataActive.load(std::memory_order_acquire) ||
+                           m_hookAl2Enabled.load(std::memory_order_acquire);
+        const bool prevAl2 = gameAl2Enabled.exchange(al2On, std::memory_order_acq_rel);
+        if (!al2On && prevAl2) {
+            m_yieldLogged.store(false, std::memory_order_relaxed);
+            if (m_log) {
+                m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Anti-Lag 2 no longer active -> QueueCut unlocked (mode=%s)\n",
+                      queueCutModeName(mode.load(std::memory_order_relaxed)));
+            }
+        }
+        setPipelineContext(
+            m_lastFgActive.load(std::memory_order_acquire),
+            m_lastAllowAsync.load(std::memory_order_acquire),
+            m_isDirectSc.load(std::memory_order_acquire));
+    }
 
     void resetTimingState() {
         m_submittedSeq.store(0, std::memory_order_relaxed);
@@ -779,12 +860,16 @@ private:
         m_pxySleepMs = 0.0;
         m_pxyEmaCpuMs = 0.0;
         m_pxyEmaCpuJitMs = 0.35;
+        m_pxyEmaPeriodMs = 0.0;
         m_pxyAutoTightenScore = 0;
+        m_pxyStableFrames = 0;
+        m_pxyUnderflowStreak = 0;
+        m_pxyLastMult = 0;
         const int curMode = mode.load(std::memory_order_relaxed);
         m_targetBacklogMs = (curMode == QC_MODE_AGGRESSIVE) ? 0.25
                           : (curMode == QC_MODE_CONSERVATIVE ? 1.40 : 1.20);
         m_pxyAutoBaseMs = (curMode == QC_MODE_AGGRESSIVE) ? 1.20
-                        : (curMode == QC_MODE_CONSERVATIVE ? 3.20 : 2.60);
+                        : (curMode == QC_MODE_CONSERVATIVE ? 2.10 : 2.20);
         liveSafetyMarginMs.store((float)m_targetBacklogMs, std::memory_order_relaxed);
         livePxyTargetMs.store((float)m_pxyAutoBaseMs, std::memory_order_relaxed);
         liveSleepMs.store(0.0f, std::memory_order_relaxed);
@@ -806,36 +891,6 @@ private:
         }
         m_hookedVt = nullptr;
         m_origUpdateFn = nullptr;
-    }
-
-    void applyAmdDelagBypassState(bool bypass) {
-        std::lock_guard<std::mutex> lk(m_hookMtx);
-        applyAmdDelagBypassStateLocked(bypass);
-    }
-
-    void applyAmdDelagBypassStateLocked(bool bypass) {
-        if (!m_ext || !m_origUpdateFn) return;
-        const bool currentlyBypassed = amdDelagBypassed.load(std::memory_order_acquire);
-        if (bypass == currentlyBypassed) return;
-
-        Al2ApiDataV1 v1{};
-        v1.uiSize = sizeof(Al2ApiDataV1);
-        v1.uiVersion = 1;
-        if (bypass) {
-            // Clear any stale g_bIsInterpolated=1 flag in amdxc64.dll before disabling Delag (eMode=2)
-            Al2ApiDataV2 clr{};
-            clr.uiSize = sizeof(Al2ApiDataV2);
-            clr.uiVersion = 2;
-            clr.flags = kFlagSignalFgType; // 0x04 -> g_bIsInterpolated = 0
-            m_origUpdateFn(m_ext, &clr);
-            v1.eMode = 2u; // Disable AMD amdxc64.dll internal Delag!
-            v1.maxFPS = 0u;
-        } else {
-            v1.eMode = gameAl2Enabled.load(std::memory_order_acquire) ? 1u : 2u;
-            v1.maxFPS = gameAl2MaxFps.load(std::memory_order_acquire);
-        }
-        m_origUpdateFn(m_ext, &v1);
-        amdDelagBypassed.store(bypass, std::memory_order_release);
     }
 
     void stopWatcherThread() {
@@ -1156,8 +1211,12 @@ private:
         //      never stack pre-input sleep on top of negative backlog — preserves 95-99% GPU% & 0.18ms jitter!)
         int64_t targetQpc = tEnter.QuadPart;
         const bool haveGpuExec = (hwN >= 4 && gpuPeriodMs >= 3.0);
+        const float fenceGpuPct   = m_lastGpuUtilPct.load(std::memory_order_relaxed);
+        const bool  fenceGpuTrust = m_lastGpuProbeTrust.load(std::memory_order_relaxed) && (fenceGpuPct > 1.0f);
+        const bool  fenceCpuBound = fenceGpuTrust && (curMode == QC_MODE_AUTO) && (fenceGpuPct < 82.0f);
+        const bool  fenceStarving = fenceGpuTrust && (curMode == QC_MODE_AUTO) && (fenceGpuPct < 78.0f);
 
-        if (vrrPacingActive) {
+        if (vrrPacingActive || fenceStarving) {
             m_gpuOffsetMs = std::max(0.0, m_gpuOffsetMs - 1.50);
         } else if (gpuIdleNow) {
             // GPU is already idle -> gentle backoff (avoids sawtooth on 1-frame fast scenes) and NEVER sleep!
@@ -1174,7 +1233,7 @@ private:
                 errMs = std::max(errMs, std::min((double)origProxyMs * 0.30, 2.0));
             }
 
-            if (errMs > 0.12) {
+            if (errMs > 0.12 && !fenceCpuBound) {
                 const double maxUp = (curMode == QC_MODE_AGGRESSIVE) ? 1.60 : 1.20;
                 m_gpuOffsetMs += std::min(errMs * 0.30, maxUp);
             } else if (errMs < -0.10) {
@@ -1236,31 +1295,24 @@ private:
         m_lastInputEndQpc.store(tExit.QuadPart, std::memory_order_release);
     }
 
+    // 100% Passive Observer Hook on IAmdExtAntiLagApi::UpdateAntiLagState (vtable[3]):
+    // NEVER sends eMode=2, NEVER swallows ticks, NEVER alters arguments — strictly observes whether
+    // the game has Anti-Lag 2 active so QueueCut stays completely out of the way (zero conflict)!
     static HRESULT STDMETHODCALLTYPE hookUpdateAntiLagState(void* pThis, void* pData) {
         NoExcuseQC* self = s_activeInstance.load(std::memory_order_acquire);
         if (!self || !self->m_origUpdateFn) {
             return S_OK;
         }
 
-        const int curMode = self->mode.load(std::memory_order_acquire);
-        const bool yielded = self->yieldedToNativeAl2.load(std::memory_order_acquire);
-
         // Case 1: Per-frame input-polling tick (pData == nullptr)
         if (pData == nullptr) {
-            if (!yielded && curMode != QC_MODE_OFF && self->gameAl2Enabled.load(std::memory_order_acquire)) {
-                if (!self->amdDelagBypassed.load(std::memory_order_acquire)) {
-                    self->applyAmdDelagBypassState(true);
-                }
-                self->activePath.store(QC_PATH_FENCE, std::memory_order_release);
-                self->liveActive.store(true, std::memory_order_release);
-                self->onGameInputTick();
-                return S_OK;
+            self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
+            if (!self->m_sawExplicitAl2V1.load(std::memory_order_acquire) &&
+                !self->m_hookAl2Enabled.load(std::memory_order_acquire))
+            {
+                self->m_hookAl2Enabled.store(true, std::memory_order_release);
+                self->syncAl2StateAndContext();
             }
-            if (self->amdDelagBypassed.load(std::memory_order_acquire)) {
-                self->applyAmdDelagBypassState(false);
-            }
-            self->liveActive.store(false, std::memory_order_release);
-            if (yielded) self->activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
             return self->m_origUpdateFn(pThis, nullptr);
         }
 
@@ -1271,28 +1323,17 @@ private:
         if (uiVer == 1u && uiSize >= sizeof(Al2ApiDataV1)) {
             const auto* v1 = reinterpret_cast<const Al2ApiDataV1*>(pData);
             const bool en = (v1->eMode == 1u);
-            self->gameAl2Enabled.store(en, std::memory_order_release);
+            self->m_sawExplicitAl2V1.store(true, std::memory_order_release);
             self->gameAl2MaxFps.store(v1->maxFPS, std::memory_order_release);
-
-            // Rule 1: ANY FFX-SC + FG=ON + AL2=ON (both Async=OFF and Async=ON) yields to Native AL2!
-            const bool wantYield = (curMode != QC_MODE_OFF) && en &&
-                                   self->m_lastFgActive.load(std::memory_order_acquire) &&
-                                   !self->m_isDirectSc.load(std::memory_order_acquire);
-            self->yieldedToNativeAl2.store(wantYield, std::memory_order_release);
-
-            if (!wantYield && curMode != QC_MODE_OFF && en && self->inputTickCount.load(std::memory_order_acquire) > 0) {
-                if (!self->amdDelagBypassed.load(std::memory_order_acquire)) {
-                    self->applyAmdDelagBypassState(true);
-                }
-                self->activePath.store(QC_PATH_FENCE, std::memory_order_release);
-                self->liveActive.store(true, std::memory_order_release);
-                return S_OK;
+            if (en) {
+                self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
+            } else {
+                // Explicit eMode=2 from the game means the user turned Anti-Lag 2 OFF in-game!
+                self->m_al2PrivDataActive.store(false, std::memory_order_release);
             }
-            if (!en || curMode == QC_MODE_OFF || wantYield) {
-                self->amdDelagBypassed.store(false, std::memory_order_release);
-                self->liveActive.store(false, std::memory_order_release);
-                if (wantYield) self->activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
-                else if (curMode == QC_MODE_OFF) self->activePath.store(QC_PATH_NONE, std::memory_order_release);
+            const bool prevHook = self->m_hookAl2Enabled.exchange(en, std::memory_order_acq_rel);
+            if (prevHook != en || self->gameAl2Enabled.load(std::memory_order_acquire) != en) {
+                self->syncAl2StateAndContext();
             }
             return self->m_origUpdateFn(pThis, pData);
         }
@@ -1305,22 +1346,15 @@ private:
                 self->m_lastRenderEndQpc.store(now.QuadPart, std::memory_order_release);
                 self->renderEndCount.fetch_add(1, std::memory_order_relaxed);
             }
-            // Anti-Lag 2 SDK v2 pre-input tick (signalGetUserInputIdx = 0x10)
             if ((v2->flags & kFlagInputIdx) != 0u) {
-                if (!yielded && curMode != QC_MODE_OFF && self->gameAl2Enabled.load(std::memory_order_acquire)) {
-                    self->v2InputTickCount.fetch_add(1, std::memory_order_relaxed);
-                    if (!self->amdDelagBypassed.load(std::memory_order_acquire)) {
-                        self->applyAmdDelagBypassState(true);
-                    }
-                    self->activePath.store(QC_PATH_FENCE, std::memory_order_release);
-                    self->liveActive.store(true, std::memory_order_release);
-                    self->onGameInputTick();
-                    return S_OK;
+                self->v2InputTickCount.fetch_add(1, std::memory_order_relaxed);
+                self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
+                if (!self->m_sawExplicitAl2V1.load(std::memory_order_acquire) &&
+                    !self->m_hookAl2Enabled.load(std::memory_order_acquire))
+                {
+                    self->m_hookAl2Enabled.store(true, std::memory_order_release);
+                    self->syncAl2StateAndContext();
                 }
-            }
-            if (!yielded && self->amdDelagBypassed.load(std::memory_order_acquire)) {
-                // AMD Delag is disabled while QueueCut owns the frame loop
-                return S_OK;
             }
             return self->m_origUpdateFn(pThis, pData);
         }

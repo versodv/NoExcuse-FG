@@ -196,6 +196,8 @@ struct UiHitMap {
     UiRect   depthRow;     // Depth-Aware Z-Occ toggle (cheap)
     UiRect   fgGuardRow;   // FG Guard / Head Protection toggle
     UiRect   antiGhostRow; // Anti-Ghost (Rotor/Hair 2X-6X) toggle
+    UiRect   qcRow;        // QueueCut row bounds (hover tooltip)
+    UiRect   qcPill[4];    // QueueCut segmented pills: 0=Off, 1=Auto, 2=Cons, 3=Aggr (empty when AL2 Active!)
     int      srRowCount = 0;
     SrRowHit srRows[NE_SR_MENU_MAX_ROWS];
     UiRect   themePrev;
@@ -243,13 +245,15 @@ struct ModernRenderParams {
     bool  depthAware = false;   // false=v1.5.6 default, true=Z-buffer depth occlusion (cheap)
     bool  fgGuard = false;      // false=v1.5.6 default, true=bidirectional head/whip protection
     bool  antiGhost = false;    // false=off (0.00ms), true=opt-in 2X-6X rotor/hair anti-ghosting
-    int   llMode = 0;           // 0=Off (default), 1=Auto, 2=Conservative, 3=Aggressive
+    int   llMode = 1;           // 0=Off, 1=Auto (default), 2=Conservative, 3=Aggressive
+    bool  al2Detected = false;  // true whenever native/proxy Anti-Lag 2 is active in-game (locks QueueCut Off!)
     bool  llActive = false;
     bool  llYieldedNative = false;
     int   llPath = 0;           // 0=Off, 1=NativeAL2, 2=Pxy, 3=Fence
     int   llAutoProfile = 2;    // 2=Conservative, 3=Aggressive-lean
     float llRenderLatMs = 0.0f;
     float llSleepMs = 0.0f;
+    bool  qcHover = false;      // hovering QueueCut row
     bool  llDropdownOpen = false;
     int   llDropdownHover = -1;
     int               srRowCount = 0;
@@ -449,25 +453,60 @@ public:
         m_monoMed.init    (L"Cascadia Mono",     L"Consolas", 13, FW_BOLD);
     }
 
-    static UiColor multiplierAccent(int selectedMode) {
-        switch (selectedMode) {
-            case 0:  return {0.76f, 0.42f, 0.99f}; // DFG: Electric Violet
-            case 2:  return {0.20f, 0.74f, 0.99f}; // 2X:  Sky Cyan
-            case 3:  return {0.18f, 0.89f, 0.58f}; // 3X:  Emerald
-            case 4:  return {0.98f, 0.68f, 0.18f}; // 4X:  Amber Gold
-            case 5:  return {0.98f, 0.36f, 0.24f}; // 5X:  Crimson Orange
-            default: return {0.98f, 0.24f, 0.62f}; // 6X:  Hot Magenta
-        }
-    }
+    struct ThemeAccent {
+        UiColor primary;       // Main bright theme accent (focus bars, toggles, borders, highlights)
+        UiColor primaryFill;   // Saturated pill fill behind white text (MFG pills, EFF/SET badge, primary pills)
+        UiColor secondary;     // Harmonious secondary theme accent (Mode / QueueCut / SR secondary pills)
+        UiColor secondaryFill; // Saturated secondary pill fill behind white text
+        UiColor tertiary;      // Harmonious tertiary accent (AL2 badge, secondary toggles, subtle highlights)
+    };
 
-    static UiColor multiplierFill(int selectedMode) {
-        switch (selectedMode) {
-            case 0:  return {0.48f, 0.21f, 0.78f};
-            case 2:  return {0.09f, 0.48f, 0.82f};
-            case 3:  return {0.07f, 0.58f, 0.37f};
-            case 4:  return {0.78f, 0.44f, 0.08f};
-            case 5:  return {0.78f, 0.21f, 0.14f};
-            default: return {0.76f, 0.14f, 0.44f};
+    static ThemeAccent themeAccent(int themeId) {
+        switch (themeId) {
+            case THEME_VICE:
+                return { UiColor::rgb(255, 68, 166),  UiColor::rgb(198, 34, 120),
+                         UiColor::rgb(42, 226, 255),  UiColor::rgb(20, 146, 184),
+                         UiColor::rgb(255, 174, 72) };
+            case THEME_CRIMSON:
+                return { UiColor::rgb(255, 71, 105),  UiColor::rgb(192, 30, 62),
+                         UiColor::rgb(255, 112, 134), UiColor::rgb(156, 28, 56),
+                         UiColor::rgb(255, 160, 82) };
+            case THEME_LIGHT:
+                return { UiColor::rgb(219, 39, 119),  UiColor::rgb(196, 26, 102),
+                         UiColor::rgb(2, 132, 199),   UiColor::rgb(14, 116, 178),
+                         UiColor::rgb(225, 29, 72) };
+            case THEME_TACTICAL:
+                return { UiColor::rgb(34, 211, 238),  UiColor::rgb(14, 128, 158),
+                         UiColor::rgb(56, 189, 248),  UiColor::rgb(16, 108, 168),
+                         UiColor::rgb(125, 211, 252) };
+            case THEME_MINIMAL:
+                return { UiColor::rgb(220, 228, 240), UiColor::rgb(74, 86, 106),
+                         UiColor::rgb(164, 176, 196), UiColor::rgb(58, 68, 86),
+                         UiColor::rgb(198, 210, 226) };
+            case THEME_COMPACT:
+                return { UiColor::rgb(96, 165, 250),  UiColor::rgb(36, 102, 224),
+                         UiColor::rgb(56, 189, 248),  UiColor::rgb(18, 120, 196),
+                         UiColor::rgb(129, 140, 248) };
+            case THEME_AURORA:
+                return { UiColor::rgb(167, 139, 250), UiColor::rgb(108, 56, 212),
+                         UiColor::rgb(96, 165, 250),  UiColor::rgb(56, 92, 206),
+                         UiColor::rgb(196, 181, 253) };
+            case THEME_EMERALD:
+                return { UiColor::rgb(52, 211, 153),  UiColor::rgb(14, 138, 96),
+                         UiColor::rgb(45, 212, 191),  UiColor::rgb(16, 130, 118),
+                         UiColor::rgb(110, 231, 183) };
+            case THEME_AMBER:
+                return { UiColor::rgb(251, 191, 36),  UiColor::rgb(186, 102, 12),
+                         UiColor::rgb(251, 146, 60),  UiColor::rgb(168, 72, 18),
+                         UiColor::rgb(252, 214, 96) };
+            case THEME_SAKURA:
+                return { UiColor::rgb(244, 114, 182), UiColor::rgb(186, 52, 122),
+                         UiColor::rgb(232, 121, 249), UiColor::rgb(148, 44, 166),
+                         UiColor::rgb(249, 168, 212) };
+            default: // THEME_FLUENT
+                return { UiColor::rgb(56, 189, 248),  UiColor::rgb(18, 124, 206),
+                         UiColor::rgb(96, 165, 250),  UiColor::rgb(34, 96, 212),
+                         UiColor::rgb(147, 197, 253) };
         }
     }
 
@@ -481,21 +520,14 @@ public:
         }
     }
 
-    static UiColor hudStatusColor(int st, UiColor txtDim) {
+    static UiColor hudStatusColor(int st, UiColor txtDim, const ThemeAccent& ta) {
         switch (st) {
-            case 1:  return UiColor::rgb(72, 232, 152);  // Mint green: verified healthy HUDLess
-            case 2:  return UiColor::rgb(250, 180, 52);  // Amber: Guard fell back to presentColor
-            case 4:  return UiColor::rgb(96, 206, 255);  // Sky: presentCallback GPU HUD-Fix
-            case 3:  return UiColor::rgb(176, 192, 214); // Neutral: actively checking
+            case 1:  return ta.primary;
+            case 2:  return ta.tertiary;
+            case 4:  return ta.secondary;
+            case 3:  return UiColor::lerp(txtDim, ta.primary, 0.35f);
             default: return txtDim;
         }
-    }
-
-    static UiColor scaleAccent(int scaleOpt) {
-        if (scaleOpt == 0) return {0.22f, 0.74f, 0.99f};
-        if (scaleOpt == 1) return {0.18f, 0.88f, 0.56f};
-        if (scaleOpt == 2) return {0.98f, 0.66f, 0.18f};
-        return {0.60f, 0.68f, 0.78f};
     }
 
     // Renders the requested modern theme into `m_rgba` (straight-alpha RGBA8, pw x ph) and populates `hitMap`.
@@ -509,13 +541,14 @@ public:
         ensureFonts();
         ensureUnpremulLut();
 
-        const UiColor acc  = multiplierAccent(p.selectedMode);
-        const UiColor accF = multiplierFill(p.selectedMode);
+        const ThemeAccent ta = themeAccent(p.themeId);
+        const UiColor acc  = ta.primary;
+        const UiColor accF = ta.primaryFill;
 
         if (p.compact) {
             hitMap = UiHitMap{};
             m_staticReady = false;
-            renderCompact(p, acc, accF, outW, outH);
+            renderCompact(p, ta, outW, outH);
             outDirtyY0 = 0;
             outDirtyY1 = outH;
             return;
@@ -535,7 +568,7 @@ public:
         const bool isHeroTop = true;
 
         const int pw = isVice ? 506 : 496;
-        int ph = isVice ? (p.canLiveScale ? 442 : 412) : (p.canLiveScale ? 430 : 400);
+        int ph = isVice ? (p.canLiveScale ? 474 : 444) : (p.canLiveScale ? 462 : 432);
         const int srCount = std::clamp(p.srRowCount, 0, NE_SR_MENU_MAX_ROWS);
         ph += srCount * 32;
         outW = (UINT)pw;
@@ -761,9 +794,9 @@ public:
         const int depthRowIdx     = p.canLiveScale ? 4 : 3;
         const int fgGuardRowIdx   = p.canLiveScale ? 5 : 4;
         const int antiGhostRowIdx = fgGuardRowIdx + 1;
-        const int srRowBase       = antiGhostRowIdx + 1;
-        const int themeRowIdx = srRowBase + srCount;
-        const int llRowIdx    = themeRowIdx + 1;
+        const int qcRowIdx        = antiGhostRowIdx + 1;
+        const int srRowBase       = qcRowIdx + 1;
+        const int themeRowIdx     = srRowBase + srCount;
 
         // Fast path: if only live telemetry stats (and/or the 1Hz REC timer pill) changed AND we have a cached
         // static backdrop, restore ONLY the dirty rows from `m_staticPremul` and redraw ONLY the live numbers (~0.08 ms CPU!).
@@ -860,9 +893,9 @@ public:
                 const int by0 = (int)y0 + 8;
                 const int by1 = by0 + 22;
                 hitMap.hdrBadge = {bx0, by0, bx1, by1};
-                UiColor dotCol = isVice ? viceCyan : (p.canLiveScale ? scaleAccent(p.liveScaleOpt) : acc);
+                UiColor dotCol = isVice ? viceCyan : ta.primary;
                 fillRoundedRect((float)bx0, (float)by0, (float)bx1, (float)by1, 11.0f, pillBg.mul(1.08f), pillBg.mul(0.88f), 0.95f);
-                strokeRoundedRect((float)bx0, (float)by0, (float)bx1, (float)by1, 11.0f, 1.1f, UiColor::lerp(pillRim, dotCol, 0.65f), isVice ? UiColor::lerp(pillRim, vicePink, 0.45f) : pillRim, 0.92f);
+                strokeRoundedRect((float)bx0, (float)by0, (float)bx1, (float)by1, 11.0f, 1.1f, UiColor::lerp(pillRim, dotCol, 0.65f), UiColor::lerp(pillRim, ta.secondary, 0.40f), 0.92f);
                 fillCircle((float)(bx0 + 10), (float)(by0 + 11), 3.2f, dotCol, 1.0f);
                 drawText(fSmall, bx0 + 18, by0 + 4, p.archBadge, txtMain, 0.96f);
             }
@@ -940,10 +973,8 @@ public:
                     const bool active = (p.selectedMode == kMfgVals[i]);
                     const bool dimmedManual = (mfgAutoActive && i > 0);
                     if (active) {
-                        UiColor fCol = multiplierFill(kMfgVals[i]);
-                        UiColor aCol = multiplierAccent(kMfgVals[i]);
-                        fillRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, fCol.mul(1.22f), fCol.mul(0.84f), 0.99f);
-                        strokeRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, 1.0f, UiColor::lerp(aCol, UiColor::rgb(255,255,255), 0.45f), aCol, 0.85f);
+                        fillRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, ta.primaryFill.mul(1.18f), ta.primaryFill.mul(0.84f), 0.99f);
+                        strokeRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, 1.0f, UiColor::lerp(ta.primary, UiColor::rgb(255,255,255), 0.42f), ta.primary, 0.85f);
                     }
                     int tw = fBody.measureWidth(kMfgLabels[i]);
                     UiColor lblCol = active ? UiColor::rgb(255, 255, 255) : (dimmedManual ? txtDim : txtMuted);
@@ -961,7 +992,7 @@ public:
                 drawText(fSmall, lblX, ry + 7, "VRR Cap", (p.selectedRow == 1) ? txtMain : txtMuted, 1.0f);
 
                 const bool vrrOn = (p.vrrMode != 2);
-                UiColor vrrCol = isVice ? ((p.vrrMode == 1) ? vicePink : viceCyan) : ((p.vrrMode == 1) ? acc : UiColor::rgb(100, 180, 255));
+                UiColor vrrCol = (p.vrrMode == 1) ? ta.primary : ta.secondary;
                 drawToggleSwitch(ctrlX + 2, ry + 7, vrrOn, vrrCol, trackBg, pillRim);
 
                 char vTxt[64];
@@ -986,7 +1017,7 @@ public:
                 hitMap.dfgRow = {ctrlX, ry, ctrlRight, ry + rowH};
                 drawText(fSmall, lblX, ry + 7, "Auto", (p.selectedRow == 2) ? txtMain : (mfgAutoActive ? txtMuted : txtDim), mfgAutoActive || (p.selectedRow == 2) ? 1.0f : 0.72f);
 
-                UiColor autoAcc = isVice ? viceGold : acc;
+                UiColor autoAcc = isVice ? ta.tertiary : ta.primary;
                 if (mfgAutoActive) {
                     drawToggleSwitch(ctrlX + 2, ry + 7, p.dfgAuto, autoAcc, trackBg, pillRim);
                 } else {
@@ -1049,8 +1080,8 @@ public:
                     hitMap.modePill[i] = {sx0, py0, sx1, py1};
                     const bool active = (p.liveScaleOpt == i);
                     if (active) {
-                        UiColor sCol = isVice ? viceCyan : scaleAccent(i);
-                        UiColor sFill = isVice ? UiColor::rgb(20, 146, 184) : sCol.mul(0.70f);
+                        UiColor sCol  = isVice ? ta.secondary : ta.primary;
+                        UiColor sFill = isVice ? ta.secondaryFill : ta.primaryFill;
                         fillRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, sFill.mul(1.18f), sFill.mul(0.84f), 0.99f);
                         strokeRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, 1.0f, UiColor::lerp(sCol, UiColor::rgb(255,255,255), 0.42f), sCol, 0.85f);
                     }
@@ -1059,7 +1090,7 @@ public:
                 }
 
                 if (p.modeTag && p.modeTag[0]) {
-                    UiColor tCol = isVice ? viceCyan : scaleAccent(p.liveScaleOpt);
+                    UiColor tCol = isVice ? ta.secondary : ta.primary;
                     drawText(fBody, ctrlX + segTrackW + 14, ry + 6, p.modeTag, tCol, 1.0f);
                 }
                 curY += rowH + rowGap;
@@ -1072,7 +1103,7 @@ public:
                 hitMap.depthRow = {ctrlX, ry, ctrlRight, ry + rowH};
                 drawText(fSmall, lblX, ry + 7, "Depth", (p.selectedRow == depthRowIdx) ? txtMain : txtMuted, 1.0f);
 
-                drawToggleSwitch(ctrlX + 2, ry + 7, p.depthAware, isVice ? viceCyan : UiColor::rgb(52, 224, 176), trackBg, pillRim);
+                drawToggleSwitch(ctrlX + 2, ry + 7, p.depthAware, isVice ? ta.secondary : ta.primary, trackBg, pillRim);
                 const char* zTxt = p.depthAware ? ((p.activeMult <= 2) ? "On    (3X-6X Only)" : "On    (Z-Buffer)") : "Off";
                 drawText(fBody, ctrlX + 42, ry + 6, zTxt, p.depthAware ? ((p.activeMult <= 2) ? txtMuted : txtMain) : txtMuted, 1.0f);
                 curY += rowH + rowGap;
@@ -1085,7 +1116,7 @@ public:
                 hitMap.fgGuardRow = {ctrlX, ry, ctrlRight, ry + rowH};
                 drawText(fSmall, lblX, ry + 7, "Halo Guard", (p.selectedRow == fgGuardRowIdx) ? txtMain : txtMuted, 1.0f);
 
-                drawToggleSwitch(ctrlX + 2, ry + 7, p.fgGuard, isVice ? UiColor::rgb(255, 114, 126) : UiColor::rgb(250, 176, 56), trackBg, pillRim);
+                drawToggleSwitch(ctrlX + 2, ry + 7, p.fgGuard, ta.primary, trackBg, pillRim);
                 const char* fTxt = p.fgGuard ? ((p.activeMult <= 2) ? "On    (3X-6X Only)" : "On    (Head + Whip)") : "Off";
                 drawText(fBody, ctrlX + 42, ry + 6, fTxt, p.fgGuard ? ((p.activeMult <= 2) ? txtMuted : txtMain) : txtMuted, 1.0f);
                 curY += rowH + rowGap;
@@ -1098,23 +1129,107 @@ public:
                 hitMap.antiGhostRow = {ctrlX, ry, ctrlRight, ry + rowH};
                 drawText(fSmall, lblX, ry + 7, "Anti-Ghost", (p.selectedRow == antiGhostRowIdx) ? txtMain : txtMuted, 1.0f);
 
-                drawToggleSwitch(ctrlX + 2, ry + 7, p.antiGhost, isVice ? viceGold : UiColor::rgb(168, 124, 255), trackBg, pillRim);
+                drawToggleSwitch(ctrlX + 2, ry + 7, p.antiGhost, isVice ? ta.tertiary : ta.secondary, trackBg, pillRim);
                 const char* agTxt = p.antiGhost ? "On    (2X-6X)" : "Off";
                 drawText(fBody, ctrlX + 42, ry + 6, agTxt, p.antiGhost ? txtMain : txtMuted, 1.0f);
                 curY += rowH + rowGap;
             }
 
-            // 7d. Generic data-driven NoExcuse-SR rows (SEGMENTS / STEPPER / TOGGLE)
+            // 7e. QueueCut (AL2-Absent Low-Latency) segmented row + live status / AL2 Active lock badge
+            {
+                const int ry = curY;
+                const bool al2Locked = p.al2Detected;
+                const int dispMode   = al2Locked ? 0 : std::clamp(p.llMode, 0, 3);
+                drawRowFocus(qcRowIdx, ry);
+                hitMap.qcRow = {ctrlX, ry, ctrlRight, ry + rowH};
+                drawText(fSmall, lblX, ry + 7, "QueueCut",
+                         (p.selectedRow == qcRowIdx) ? txtMain : (al2Locked ? txtDim : txtMuted),
+                         al2Locked && (p.selectedRow != qcRowIdx) ? 0.78f : 1.0f);
+
+                const int segTrackW = 264;
+                const int py0 = ry + 3, py1 = ry + rowH - 3;
+                fillRoundedRect((float)ctrlX, (float)py0, (float)(ctrlX + segTrackW), (float)py1, 7.0f, trackBg, trackBg, al2Locked ? 0.72f : 0.92f);
+                strokeRoundedRect((float)ctrlX, (float)py0, (float)(ctrlX + segTrackW), (float)py1, 7.0f, 1.0f, cardRim, cardRim, al2Locked ? 0.42f : 0.55f);
+
+                static const char* kQcLabels[4] = {"Off", "Auto", "Cons", "Aggr"};
+                const float sw = (float)(segTrackW - 4) / 4.0f;
+                for (int i = 0; i < 4; ++i) {
+                    int sx0 = ctrlX + 2 + (int)lroundf(i * sw) + 1;
+                    int sx1 = ctrlX + 2 + (int)lroundf((i + 1) * sw) - 1;
+                    // When AL2 is active, keep pill hitboxes empty so QueueCut cannot be manually clicked!
+                    hitMap.qcPill[i] = al2Locked ? UiRect{} : UiRect{sx0, py0, sx1, py1};
+                    const bool active = (dispMode == i);
+                    if (active) {
+                        if (al2Locked) {
+                            UiColor lockFill = UiColor::lerp(pillBg, cardRim, 0.30f);
+                            fillRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, lockFill, lockFill.mul(0.86f), 0.88f);
+                            strokeRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, 1.0f, pillRim, cardRim, 0.65f);
+                        } else if (i == 0) {
+                            UiColor offFill = UiColor::lerp(pillBg, cardRim, 0.38f);
+                            fillRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, offFill.mul(1.10f), offFill.mul(0.88f), 0.96f);
+                            strokeRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, 1.0f, pillRim, cardRim, 0.80f);
+                        } else {
+                            UiColor qCol  = (i == 2) ? ta.secondary : ta.primary;
+                            UiColor qFill = (i == 2) ? ta.secondaryFill : ta.primaryFill;
+                            fillRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, qFill.mul(1.18f), qFill.mul(0.84f), 0.99f);
+                            strokeRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, 1.0f, UiColor::lerp(qCol, UiColor::rgb(255,255,255), 0.42f), qCol, 0.85f);
+                        }
+                    }
+                    int tw = fBody.measureWidth(kQcLabels[i]);
+                    UiColor tCol = active ? (al2Locked ? txtMuted : UiColor::rgb(255, 255, 255))
+                                          : (al2Locked ? txtDim : txtMuted);
+                    float tAlpha = active ? 1.0f : (al2Locked ? 0.36f : 1.0f);
+                    drawText(fBody, (sx0 + sx1 - tw) / 2, py0 + 3, kQcLabels[i], tCol, tAlpha);
+                }
+
+                // Right-side status badge: prominent "AL2 Active" when Anti-Lag 2 is detected; live state otherwise
+                const char* qcBadgeTxt = "Off";
+                UiColor badgeCol = txtDim;
+                bool badgeLit = false;
+                if (al2Locked) {
+                    qcBadgeTxt = "AL2 Active";
+                    badgeCol = ta.tertiary;
+                    badgeLit = true;
+                } else if (dispMode != 0 && p.llActive) {
+                    qcBadgeTxt = (p.llPath == 3) ? "Fence" : "Active";
+                    badgeCol = ta.primary;
+                    badgeLit = true;
+                } else if (dispMode != 0) {
+                    qcBadgeTxt = "Standby";
+                    badgeCol = txtMuted;
+                }
+
+                const int stW  = fSmall.measureWidth(qcBadgeTxt) + (badgeLit ? 22 : 14);
+                const int stX1 = ctrlRight - 2;
+                const int stX0 = std::max(ctrlX + segTrackW + 6, stX1 - stW);
+                const int stY0 = py0 + 1;
+                const int stY1 = py1 - 1;
+                if (badgeLit) {
+                    UiColor bgT = UiColor::lerp(pillBg, badgeCol, isLight ? 0.20f : 0.28f);
+                    UiColor bgB = UiColor::lerp(pillBg, badgeCol, isLight ? 0.12f : 0.15f);
+                    fillRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 6.0f, bgT, bgB, 0.96f);
+                    strokeRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 6.0f, 1.0f, badgeCol, badgeCol.mul(0.75f), 0.90f);
+                    fillCircle((float)(stX0 + 8), (float)((stY0 + stY1) * 0.5f), 2.8f, badgeCol, 1.0f);
+                    drawText(fSmall, stX0 + 15, stY0 + 3, qcBadgeTxt, txtMain, 1.0f);
+                } else {
+                    fillRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 6.0f, trackBg, trackBg, 0.72f);
+                    strokeRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 6.0f, 1.0f, cardRim, cardRim, 0.50f);
+                    int bw = fSmall.measureWidth(qcBadgeTxt);
+                    drawText(fSmall, (stX0 + stX1 - bw) / 2, stY0 + 3, qcBadgeTxt, badgeCol, 0.85f);
+                }
+                curY += rowH + rowGap;
+            }
+
+            // 7f. Generic data-driven NoExcuse-SR rows (SEGMENTS / STEPPER / TOGGLE) — 100% theme-synced!
             auto resolveSrAccent = [&](uint8_t accentCode, int optIdx) -> UiColor {
                 switch (accentCode) {
-                    case NE_MENU_ACCENT_PINK: return isVice ? vicePink : UiColor::rgb(168, 108, 255);
-                    case NE_MENU_ACCENT_CYAN: return isVice ? viceCyan : UiColor::rgb(42, 226, 255);
-                    case NE_MENU_ACCENT_GOLD: return isVice ? viceGold : UiColor::rgb(250, 180, 56);
+                    case NE_MENU_ACCENT_PINK: return ta.primary;
+                    case NE_MENU_ACCENT_CYAN: return ta.secondary;
+                    case NE_MENU_ACCENT_GOLD: return ta.tertiary;
                     default:
-                        if (optIdx == 1) return isVice ? viceCyan : UiColor::rgb(42, 226, 255);
-                        if (optIdx == 2) return isVice ? viceGold : UiColor::rgb(250, 180, 56);
-                        if (optIdx >= 3) return UiColor::rgb(52, 224, 176);
-                        return isVice ? vicePink : UiColor::rgb(168, 108, 255);
+                        if (optIdx == 1) return ta.secondary;
+                        if (optIdx >= 2) return ta.tertiary;
+                        return ta.primary;
                 }
             };
 
@@ -1147,11 +1262,10 @@ public:
                             const bool active = (sr.activeOpt == i);
                             const bool hovered = (!active && p.srHoverRow == r && p.srHoverSub == i);
                             UiColor sCol = (oc == 2 && (sr.accent == NE_MENU_ACCENT_AUTO || sr.accent == NE_MENU_ACCENT_PINK || sr.accent == NE_MENU_ACCENT_CYAN))
-                                ? ((i == 1) ? (isVice ? viceCyan : UiColor::rgb(42, 226, 255))
-                                            : (isVice ? vicePink : UiColor::rgb(168, 108, 255)))
+                                ? ((i == 1) ? ta.secondary : ta.primary)
                                 : resolveSrAccent(sr.accent, i);
                             if (active) {
-                                UiColor sFill = (i == 1 && oc == 2) ? UiColor::rgb(20, 146, 184) : sCol.mul(0.70f);
+                                UiColor sFill = (i == 1 && oc == 2) ? ta.secondaryFill : ta.primaryFill;
                                 fillRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, sFill.mul(1.18f), sFill.mul(0.84f), 0.99f);
                                 strokeRoundedRect((float)sx0, (float)(py0 + 2), (float)sx1, (float)(py1 - 2), 5.5f, 1.0f, UiColor::lerp(sCol, UiColor::rgb(255,255,255), 0.42f), sCol, 0.85f);
                             } else if (hovered) {
@@ -1184,7 +1298,7 @@ public:
                     drawShBtn(decX0, decX1, "-", false, p.srHoverRow == r && p.srHoverSub == 0, shCol);
 
                     fillRoundedRect((float)valX0, (float)py0, (float)valX1, (float)py1, 6.0f, trackBg, trackBg, 0.92f);
-                    UiColor vRim = (sr.activeOpt > 0) ? shCol : ((sr.activeOpt == 0) ? (isVice ? viceCyan : UiColor::rgb(42, 226, 255)) : cardRim);
+                    UiColor vRim = (sr.activeOpt > 0) ? shCol : ((sr.activeOpt == 0) ? ta.secondary : cardRim);
                     strokeRoundedRect((float)valX0, (float)py0, (float)valX1, (float)py1, 6.0f, 1.0f, vRim, vRim, (sr.activeOpt >= 0) ? 0.85f : 0.55f);
                     int vw = fBody.measureWidth(sr.valueText);
                     drawText(fBody, (valX0 + valX1 - vw) / 2, py0 + 3, sr.valueText, (sr.activeOpt >= 0) ? txtMain : txtMuted, 1.0f);
@@ -1193,7 +1307,7 @@ public:
                     if (sr.resetLabel[0] != '\0') {
                         const int autoX0 = incX1 + 6, autoX1 = autoX0 + 48;
                         rh.reset = {autoX0, py0, autoX1, py1};
-                        drawShBtn(autoX0, autoX1, sr.resetLabel, sr.resetActive != 0, p.srHoverRow == r && p.srHoverSub == 2, isVice ? vicePink : acc);
+                        drawShBtn(autoX0, autoX1, sr.resetLabel, sr.resetActive != 0, p.srHoverRow == r && p.srHoverSub == 2, ta.primary);
                     }
                 } else if (sr.kind == NE_MENU_KIND_TOGGLE) {
                     rh.toggleRow = {ctrlX, ry, ctrlRight, ry + rowH};
@@ -1247,7 +1361,7 @@ public:
                 const int syncX1 = ctrlRight - 2;
                 const int syncX0 = syncX1 - syncW;
                 hitMap.themeSyncBtn = {syncX0, py0, syncX1, py1};
-                UiColor syncAcc = isVice ? viceCyan : (isCrim ? crimRed : (isLight ? lightMag : acc));
+                UiColor syncAcc = isVice ? ta.secondary : ta.primary;
                 UiColor syncBgTop = p.themeSync ? UiColor::lerp(pillBg, syncAcc, isLight ? 0.20f : 0.32f) : pillBg;
                 UiColor syncBgBot = p.themeSync ? UiColor::lerp(pillBg, syncAcc, isLight ? 0.12f : 0.18f) : pillBg.mul(0.92f);
                 UiColor syncRim   = p.themeSync ? syncAcc : pillRim;
@@ -1340,6 +1454,19 @@ public:
                 snprintf(hint1, sizeof(hint1), "%s Mode: 100%% %s  \x03  75%% %s  \x03  50%% Fast",
                     p.isRdna3 ? "RDNA3" : "RDNA2", p.isRdna3 ? "Native" : "Balanced", p.isRdna3 ? "Balanced" : "Fast");
                 hint1Col = isVice ? viceCyan : acc;
+            } else if (p.qcHover || p.selectedRow == qcRowIdx) {
+                if (p.al2Detected) {
+                    snprintf(hint1, sizeof(hint1), "QueueCut: Locked Off (AL2 Active \x03 Native Anti-Lag 2 manages latency)");
+                    hint1Col = ta.tertiary;
+                } else if (p.llMode == 0) {
+                    snprintf(hint1, sizeof(hint1), "QueueCut: Off \x03 Auto cuts render-queue lag when Anti-Lag 2 is absent");
+                    hint1Col = isVice ? ta.secondary : ta.primary;
+                } else {
+                    const char* modeLbl = (p.llMode == 2) ? "Conservative" : ((p.llMode == 3) ? "Aggressive" : "Auto");
+                    const char* stLbl   = p.llActive ? ((p.llPath == 3) ? "Active (Fence)" : "Active (Pxy)") : "Standby";
+                    snprintf(hint1, sizeof(hint1), "QueueCut (%s): %s \x03 AL2-free low latency (yields if AL2 activates)", modeLbl, stLbl);
+                    hint1Col = ta.primary;
+                }
             } else if (srCount > 0 && ((p.srHoverRow >= 0 && p.srHoverRow < srCount) || (p.selectedRow >= srRowBase && p.selectedRow < srRowBase + srCount))) {
                 const int activeSrIdx = (p.srHoverRow >= 0 && p.srHoverRow < srCount) ? p.srHoverRow : (p.selectedRow - srRowBase);
                 const NoExcuseMenuRowV1& srRow = p.srRows[activeSrIdx];
@@ -1350,7 +1477,7 @@ public:
                 hint1Col = resolveSrAccent(srRow.accent, srRow.activeOpt);
             } else if (p.selectedRow == themeRowIdx) {
                 snprintf(hint1, sizeof(hint1), "Theme (\x04\x05): %s (%d/%d)  \x03  Click Sync to toggle Launcher sync", overlayThemeTitle(p.themeId), p.themeId + 1, OVERLAY_THEME_COUNT);
-                hint1Col = isVice ? viceCyan : (isCrim ? crimAmb : (isLight ? lightMag : acc));
+                hint1Col = isVice ? ta.secondary : ta.primary;
             } else {
                 snprintf(hint1, sizeof(hint1), "Arrows: Nav \x03 Enter: Toggle \x03 %s: FPS HUD \x03 %s: Hide", p.fpsKeyLabel, p.menuKeyLabel);
             }
@@ -1395,7 +1522,7 @@ public:
         const bool multDegraded = (p.fgActive && p.activeMult >= 2 && p.baseFps > 5.0f && realMult < ((float)p.activeMult * 0.80f));
         const UiColor multCol = multDegraded ? UiColor::rgb(252, 108, 92) : acc;
         const char* hudTxt = hudStatusShort(p.hudStatus);
-        const UiColor hudCol = hudStatusColor(p.hudStatus, txtDim);
+        const UiColor hudCol = hudStatusColor(p.hudStatus, txtDim, ta);
 
         if (isHeroTop) {
             const int hx0 = (int)x0 + 12, hx1 = (int)x1 - 12, hy0 = m_teleY0;
@@ -1416,7 +1543,7 @@ public:
                 if (realMult > 0.05f) snprintf(multBadge, sizeof(multBadge), "%.2f\x02 / %d\x02", realMult, p.activeMult);
                 else                  snprintf(multBadge, sizeof(multBadge), "%d\x02", p.activeMult);
                 int mw = fBold.measureWidth(multBadge) + 18;
-                // Multiplier pill ALWAYS reflects dynamic multiplier color (Auto/2x/3x/4x/5x/6x), leaving Vice artwork free!
+                // Multiplier pill stays 100% synced to the active theme accent (warning red only if degraded)!
                 UiColor bTop = multDegraded ? UiColor::rgb(220, 54, 54) : accF.mul(1.18f);
                 UiColor bBot = multDegraded ? UiColor::rgb(164, 34, 34) : accF.mul(0.84f);
                 const int badgeR  = isVice ? (hx1 - 44) : (hx1 - 12); // leave clean space on right for Vice palm silhouette!
@@ -2236,12 +2363,16 @@ private:
         }
     }
 
-    void renderCompact(const ModernRenderParams& p, UiColor acc, UiColor accF, UINT& outW, UINT& outH) {
-        const bool isTact  = (p.themeId == THEME_TACTICAL);
-        const bool isMin   = (p.themeId == THEME_MINIMAL);
-        const bool isVice  = (p.themeId == THEME_VICE);
-        const bool isCrim  = (p.themeId == THEME_CRIMSON);
-        const bool isLight = (p.themeId == THEME_LIGHT);
+    void renderCompact(const ModernRenderParams& p, const ThemeAccent& ta, UINT& outW, UINT& outH) {
+        const bool isTact    = (p.themeId == THEME_TACTICAL);
+        const bool isMin     = (p.themeId == THEME_MINIMAL);
+        const bool isVice    = (p.themeId == THEME_VICE);
+        const bool isCrim    = (p.themeId == THEME_CRIMSON);
+        const bool isLight   = (p.themeId == THEME_LIGHT);
+        const bool isAurora  = (p.themeId == THEME_AURORA);
+        const bool isEmerald = (p.themeId == THEME_EMERALD);
+        const bool isAmber   = (p.themeId == THEME_AMBER);
+        const bool isSakura  = (p.themeId == THEME_SAKURA);
         const TrueTypeFont& fBody = isTact ? m_bahnBody : m_segoeBody;
         const TrueTypeFont& fBold = isTact ? m_bahnBold : m_segoeBold;
 
@@ -2252,7 +2383,7 @@ private:
 
         char badge[20] = {};
         char mainTxt[96] = {};
-        UiColor badgeFill = accF;
+        UiColor badgeFill = ta.primaryFill;
         if (p.showLogToast) {
             snprintf(badge, sizeof(badge), "LOG");
             if (p.logFeedResult == 2) {
@@ -2309,38 +2440,39 @@ private:
         outH = (UINT)ph;
         beginCanvas(pw, ph);
 
-        UiColor bgTop = isVice  ? UiColor::rgb(26, 12, 40)
-                      : isCrim  ? UiColor::rgb(28, 10, 16)
-                      : isLight ? UiColor::rgb(246, 248, 253)
-                      : isMin   ? UiColor::rgb(7, 8, 11)
-                      : isTact  ? UiColor::rgb(12, 15, 20)
-                                : UiColor::rgb(15, 19, 28);
-        UiColor bgBot = isVice  ? UiColor::rgb(42, 15, 48)
-                      : isCrim  ? UiColor::rgb(44, 14, 24)
-                      : isLight ? UiColor::rgb(232, 238, 249)
-                      : isMin   ? UiColor::rgb(10, 11, 15)
-                      : isTact  ? UiColor::rgb(18, 22, 31)
-                                : UiColor::rgb(21, 27, 40);
-        UiColor rim   = isVice  ? UiColor::rgb(255, 76, 168)
-                      : isCrim  ? UiColor::rgb(255, 71, 105)
-                      : isLight ? UiColor::rgb(219, 39, 119)
-                      : isMin   ? UiColor::rgb(42, 46, 58)
-                                : UiColor::lerp(UiColor::rgb(52, 66, 88), acc, 0.55f);
-        UiColor rimB  = isVice  ? UiColor::rgb(42, 226, 255)
-                      : isCrim  ? UiColor::rgb(255, 160, 82)
-                      : isLight ? UiColor::rgb(2, 132, 199)
-                                : rim.mul(0.70f);
+        UiColor bgTop = isVice    ? UiColor::rgb(26, 12, 40)
+                      : isCrim    ? UiColor::rgb(28, 10, 16)
+                      : isLight   ? UiColor::rgb(246, 248, 253)
+                      : isAurora  ? UiColor::rgb(11, 16, 30)
+                      : isEmerald ? UiColor::rgb(8, 18, 15)
+                      : isAmber   ? UiColor::rgb(22, 16, 11)
+                      : isSakura  ? UiColor::rgb(26, 15, 28)
+                      : isMin     ? UiColor::rgb(7, 8, 11)
+                      : isTact    ? UiColor::rgb(12, 15, 20)
+                                  : UiColor::rgb(15, 19, 28);
+        UiColor bgBot = isVice    ? UiColor::rgb(42, 15, 48)
+                      : isCrim    ? UiColor::rgb(44, 14, 24)
+                      : isLight   ? UiColor::rgb(232, 238, 249)
+                      : isAurora  ? UiColor::rgb(16, 24, 46)
+                      : isEmerald ? UiColor::rgb(13, 28, 23)
+                      : isAmber   ? UiColor::rgb(35, 26, 17)
+                      : isSakura  ? UiColor::rgb(40, 22, 42)
+                      : isMin     ? UiColor::rgb(10, 11, 15)
+                      : isTact    ? UiColor::rgb(18, 22, 31)
+                                  : UiColor::rgb(21, 27, 40);
+        UiColor rim   = isMin ? UiColor::rgb(46, 52, 66) : ta.primary;
+        UiColor rimB  = isMin ? UiColor::rgb(34, 38, 48) : (isCrim ? ta.tertiary : ta.secondary);
 
         drawDropShadow(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, 3.0f, isLight ? 0.22f : 0.44f);
         if (isTact) {
             fillChamferedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 7.0f, bgTop, bgBot, 0.92f);
-            strokeChamferedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 7.0f, 1.2f, rim, rim.mul(0.75f), 0.90f);
+            strokeChamferedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 7.0f, 1.2f, rim, rimB, 0.90f);
         } else {
             fillRoundedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, bgTop, bgBot, isMin ? 0.94f : (isLight ? 0.95f : 0.91f));
             strokeRoundedRect(3.0f, 3.0f, (float)pw - 3.0f, (float)ph - 3.0f, 11.0f, (isVice || isCrim) ? 1.35f : 1.2f, rim, rimB, 0.90f);
         }
 
-        // Colored status/multiplier pill badge on left (ALWAYS multiplier-colored so only the multiplier badge tracks mult!)
+        // Theme-synced status/multiplier pill badge on left
         fillRoundedRect(9.0f, 8.0f, (float)(9 + bw), 28.0f, 6.5f, badgeFill.mul(1.18f), badgeFill.mul(0.84f), 0.98f);
         if (isVice) {
             // Subtle Vice neon sunset hairline along top of the floating FPS pill

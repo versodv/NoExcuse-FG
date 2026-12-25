@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.5.9.8";
+static constexpr const char* kProductVersion = "1.6.0";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -671,7 +671,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.9.8 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.6.0 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -2301,10 +2301,11 @@ static void optiFgDrawTab(void*) {
     if (OPTI_API_HAS(api, TextDisabled)) {
         char stBuf[192];
         const char* archStr = isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting"));
-        const char* qcTag = (cfg.llMode == 0) ? "Off"
-            : ((snap.llPath == 1 || snap.llYieldedNative) ? "NativeAL2"
+        const char* qcTag = snap.al2Detected ? "Off (AL2 Active)"
+            : (snap.dlssgBridge ? "Host / FlipMeter"
+            : ((cfg.llMode == 0) ? "Off"
             : ((snap.llPath == 2 && snap.llActive) ? "Pxy"
-            : ((snap.llPath == 3 && snap.llActive) ? "Fence" : mfg::queueCutModeName(cfg.llMode))));
+            : ((snap.llPath == 3 && snap.llActive) ? "Fence" : mfg::queueCutModeName(cfg.llMode)))));
         snprintf(stBuf, sizeof(stBuf), "Live: %dx | %.1f->%.1f FPS | MLFG %.2fms | QC: %s | %s @ %dHz",
                  snap.activeMult, snap.baseFps, snap.outFps, snap.mlfgGpuMs, qcTag, archStr, snap.monHz);
         api->TextDisabled(stBuf);
@@ -2344,10 +2345,22 @@ static void optiFgDrawTab(void*) {
     }
     if (cfg.vrrMode == mfg::VRR_MANUAL) {
         int32_t mhz = cfg.vrrManualHz;
-        if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Manual VRR Hz##ne_fg_vrr_hz", &mhz, 60, 360, "%d Hz")) {
+        if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Manual VRR Hz##ne_fg_vrr_hz", &mhz, 30, 360, "%d Hz")) {
             cfg.vrrManualHz = mhz;
             if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "ManualVrrHz", mhz);
             changed = true;
+        }
+    }
+    {
+        int32_t baseCap = g_cfgTargetBaseFps;
+        if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Base FPS Cap (0=Off)##ne_fg_basecap", &baseCap, 0, 240, baseCap > 0 ? "%d Base FPS" : "Off")) {
+            g_cfgTargetBaseFps = std::clamp(baseCap, 0, 360);
+            g_pacerNextQpc.QuadPart = 0;
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "TargetBaseFps", g_cfgTargetBaseFps);
+            changed = true;
+        }
+        if (OPTI_API_HAS(api, ItemTooltip)) {
+            api->ItemTooltip("Pacer-synced frame limiter (0 = Off). Prefer NoExcuse-FG VRR Cap or Base FPS Cap over OptiScaler's Frame Rate Limit for lowest latency & smooth 1/N pacing.");
         }
     }
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Tear-Free Mailbox##ne_fg_tearfree", &tearFree)) {
@@ -2368,6 +2381,39 @@ static void optiFgDrawTab(void*) {
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Anti-Ghost (2x-6x)##ne_fg_antighost", &cfg.antiGhost)) {
         if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "AntiGhost", cfg.antiGhost);
         changed = true;
+    }
+
+    if (OPTI_API_HAS(api, Section)) api->Section("Low Latency (QueueCut)");
+    if (snap.al2Detected || snap.dlssgBridge) {
+        const char* qcItemsLocked[4] = { "Off", "Auto (Recommended)", "Conservative", "Aggressive" };
+        int32_t lockedIdx = 0;
+        if (OPTI_API_HAS(api, Disabled)) api->Disabled(true);
+        if (OPTI_API_HAS(api, Combo)) api->Combo("QueueCut##ne_fg_qc", &lockedIdx, qcItemsLocked, 4, nullptr);
+        if (OPTI_API_HAS(api, Disabled)) api->Disabled(false);
+        if (OPTI_API_HAS(api, SameLine)) api->SameLine();
+        const char* lockBadge = snap.al2Detected ? "AL2 Active" : "Host / FlipMeter";
+        if (OPTI_API_HAS(api, TextColored)) {
+            if (snap.al2Detected) api->TextColored(0.98f, 0.72f, 0.22f, 1.0f, lockBadge);
+            else                  api->TextColored(0.58f, 0.78f, 0.98f, 1.0f, lockBadge);
+        } else if (OPTI_API_HAS(api, TextDisabled)) {
+            api->TextDisabled(lockBadge);
+        }
+        if (OPTI_API_HAS(api, ItemTooltip)) {
+            api->ItemTooltip(snap.al2Detected
+                ? "QueueCut is locked Off while AMD Anti-Lag 2 is active in-game (zero conflict)."
+                : "QueueCut is managed by the host SwapChain in DLSSG / FlipMeter mode (no SwapChain hook).");
+        }
+    } else {
+        const char* qcItems[4] = { "Off", "Auto (Recommended)", "Conservative", "Aggressive" };
+        int32_t qcIdx = std::clamp(cfg.llMode, 0, 3);
+        if (OPTI_API_HAS(api, Combo) && api->Combo("QueueCut##ne_fg_qc", &qcIdx, qcItems, 4, nullptr)) {
+            cfg.llMode = qcIdx;
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "QueueCut", qcIdx);
+            changed = true;
+        }
+        if (OPTI_API_HAS(api, ItemTooltip)) {
+            api->ItemTooltip("Cuts render-queue input latency when Anti-Lag 2 is absent. Automatically yields & locks Off if Anti-Lag 2 activates.");
+        }
     }
 
     if (isRdna2) {
@@ -2445,6 +2491,8 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
         v = api->GetInt(plugin, "QueueCut", -999);
         if (v < 0 || v > 3) v = api->GetInt(plugin, "NoExcuseLL", -999);
         if (v >= 0 && v <= 3) { cfg.llMode = v; loadedAny = true; }
+        v = api->GetInt(plugin, "TargetBaseFps", -999);
+        if (v >= 0 && v <= 360) { g_cfgTargetBaseFps = v; g_pacerNextQpc.QuadPart = 0; }
     }
     if (OPTI_API_HAS(api, GetBool)) {
         bool b = api->GetBool(plugin, "DfgAuto", cfg.dfgAuto);
@@ -2891,7 +2939,22 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
 
     ffxReturnCode_t drc = ffxDispatch(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&ddesc));
     if (drc != 0) {
+        static uint32_t s_dlssgFailLogCount = 0;
+        if (s_dlssgFailLogCount < 8) {
+            ++s_dlssgFailLogCount;
+            logMsg("[RDNA-MLFG] DLSSG-BRIDGE: ffxDispatch failed rc=%u (disp=%ux%u fmt=%u->ffx=%u outFmt=%u uav=%d depth=%p mv=%p hudless=%p mult=%dx)\n",
+                   (unsigned)drc, dispW, dispH, (unsigned)dispFmt, dlssg_bridge::dxgiToFfxFormat(dispFmt),
+                   (unsigned)outDesc.Format, outHasUav ? 1 : 0, depth, mvecs, hudless, targetMult);
+        }
         return dlssg_bridge::NGX_FAIL_PLATFORM_ERROR;
+    }
+    if (fId == 1ULL) {
+        logMsg("[RDNA-MLFG] DLSSG-BRIDGE: First EvaluateFeature OK (disp=%ux%u fmt=%u->ffx=%u outFmt=%u uav=%d depthFmt=%u mvFmt=%u hudless=%d mult=%dx)\n",
+               dispW, dispH, (unsigned)dispFmt, dlssg_bridge::dxgiToFfxFormat(dispFmt),
+               (unsigned)outDesc.Format, outHasUav ? 1 : 0,
+               depth ? (unsigned)depth->GetDesc().Format : 0u,
+               mvecs ? (unsigned)mvecs->GetDesc().Format : 0u,
+               hudless ? 1 : 0, targetMult);
     }
 
     if (!outHasUav) {

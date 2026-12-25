@@ -665,6 +665,8 @@ struct OptiFgSnapshot {
     float baseFps = 0.0f;
     float outFps = 0.0f;
     float mlfgGpuMs = 0.0f;
+    bool  al2Detected = false;
+    bool  dlssgBridge = false;
     bool  llActive = false;
     bool  llYieldedNative = false;
     int   llPath = 0;
@@ -685,6 +687,8 @@ static void getOptiUiSnapshot(OptiFgSnapshot& out) {
     out.baseFps       = g_mfg.liveBaseFps.load(std::memory_order_relaxed);
     out.outFps        = g_mfg.liveOutFps.load(std::memory_order_relaxed);
     out.mlfgGpuMs     = g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed);
+    out.al2Detected   = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
+    out.dlssgBridge   = g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed);
     out.llActive      = g_mfg.qc.liveActive.load(std::memory_order_relaxed);
     out.llYieldedNative = g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed);
     out.llPath        = g_mfg.qc.activePath.load(std::memory_order_relaxed);

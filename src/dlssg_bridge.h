@@ -396,37 +396,56 @@ struct FfxDispatchPrepV2Desc {
     float         cameraForward[3];
 };
 
+// Exact FFX API v2 FfxApiSurfaceFormat enum mapping (verified against third_party/ffx_sdk/ffx_api_types.h).
+// NOTE: Wrong enum indices here cause AMD FSR 4.0.2 to fail SRV/UAV creation (black screen on 10-bit/BGRA/HDR/Depth/MV)!
 static uint32_t dxgiToFfxFormat(DXGI_FORMAT fmt) {
     switch (fmt) {
-        case DXGI_FORMAT_R32G32B32A32_TYPELESS: return 1u;
-        case DXGI_FORMAT_R32G32B32A32_UINT:     return 2u;
-        case DXGI_FORMAT_R32G32B32A32_FLOAT:    return 3u;
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:   return 1u;  // FFX_API_SURFACE_FORMAT_R32G32B32A32_TYPELESS
+        case DXGI_FORMAT_R32G32B32A32_UINT:       return 2u;  // FFX_API_SURFACE_FORMAT_R32G32B32A32_UINT
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:      return 3u;  // FFX_API_SURFACE_FORMAT_R32G32B32A32_FLOAT
         case DXGI_FORMAT_R16G16B16A16_FLOAT:
-        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return 4u;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:   return 4u;  // FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT
+        case DXGI_FORMAT_R32G32B32_FLOAT:         return 5u;  // FFX_API_SURFACE_FORMAT_R32G32B32_FLOAT
         case DXGI_FORMAT_R32G32_FLOAT:
-        case DXGI_FORMAT_R32G32_TYPELESS:       return 6u;
+        case DXGI_FORMAT_R32G32_TYPELESS:         return 6u;  // FFX_API_SURFACE_FORMAT_R32G32_FLOAT
+        case DXGI_FORMAT_R8_UINT:                 return 7u;  // FFX_API_SURFACE_FORMAT_R8_UINT
+        case DXGI_FORMAT_R32_UINT:                return 8u;  // FFX_API_SURFACE_FORMAT_R32_UINT
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:       return 9u;  // FFX_API_SURFACE_FORMAT_R8G8B8A8_TYPELESS
+        case DXGI_FORMAT_R8G8B8A8_UNORM:          return 10u; // FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM
+        case DXGI_FORMAT_R8G8B8A8_SNORM:          return 11u; // FFX_API_SURFACE_FORMAT_R8G8B8A8_SNORM
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:     return 12u; // FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:       return 13u; // FFX_API_SURFACE_FORMAT_B8G8R8A8_TYPELESS
+        case DXGI_FORMAT_B8G8R8A8_UNORM:          return 14u; // FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:     return 15u; // FFX_API_SURFACE_FORMAT_B8G8R8A8_SRGB
+        case DXGI_FORMAT_R11G11B10_FLOAT:         return 16u; // FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT
         case DXGI_FORMAT_R10G10B10A2_UNORM:
-        case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return 8u;
-        case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return 9u;
-        case DXGI_FORMAT_R8G8B8A8_UNORM:        return 10u;
-        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:   return 11u;
-        case DXGI_FORMAT_R11G11B10_FLOAT:       return 13u;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:    return 17u; // FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM
         case DXGI_FORMAT_R16G16_FLOAT:
-        case DXGI_FORMAT_R16G16_TYPELESS:       return 14u;
+        case DXGI_FORMAT_R16G16_TYPELESS:         return 18u; // FFX_API_SURFACE_FORMAT_R16G16_FLOAT
+        case DXGI_FORMAT_R16G16_UINT:             return 19u; // FFX_API_SURFACE_FORMAT_R16G16_UINT
+        case DXGI_FORMAT_R16G16_SINT:             return 20u; // FFX_API_SURFACE_FORMAT_R16G16_SINT
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R16_TYPELESS:            return 21u; // FFX_API_SURFACE_FORMAT_R16_FLOAT
+        case DXGI_FORMAT_R16_UINT:                return 22u; // FFX_API_SURFACE_FORMAT_R16_UINT
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_D16_UNORM:               return 23u; // FFX_API_SURFACE_FORMAT_R16_UNORM
+        case DXGI_FORMAT_R16_SNORM:               return 24u; // FFX_API_SURFACE_FORMAT_R16_SNORM
+        case DXGI_FORMAT_R8_UNORM:                return 25u; // FFX_API_SURFACE_FORMAT_R8_UNORM
+        case DXGI_FORMAT_R8G8_UNORM:              return 26u; // FFX_API_SURFACE_FORMAT_R8G8_UNORM
+        case DXGI_FORMAT_R8G8_UINT:               return 27u; // FFX_API_SURFACE_FORMAT_R8G8_UINT
         case DXGI_FORMAT_R32_FLOAT:
         case DXGI_FORMAT_D32_FLOAT:
         case DXGI_FORMAT_R32_TYPELESS:
         case DXGI_FORMAT_R32G8X24_TYPELESS:
         case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: return 19u;
-        case DXGI_FORMAT_R16_FLOAT:
-        case DXGI_FORMAT_R16_TYPELESS:          return 23u;
-        case DXGI_FORMAT_R16_UNORM:
-        case DXGI_FORMAT_D16_UNORM:             return 25u;
-        case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return 29u;
-        case DXGI_FORMAT_B8G8R8A8_UNORM:        return 30u;
-        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:   return 31u;
-        default:                                return 10u; // R8G8B8A8_UNORM fallback
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:   return 28u; // FFX_API_SURFACE_FORMAT_R32_FLOAT
+        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:      return 29u; // FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP
+        case DXGI_FORMAT_R32G32_UINT:             return 38u; // FFX_API_SURFACE_FORMAT_R32G32_UINT
+        case DXGI_FORMAT_R8_SNORM:                return 39u; // FFX_API_SURFACE_FORMAT_R8_SNORM
+        default:                                  return 10u; // FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM fallback
     }
 }
 

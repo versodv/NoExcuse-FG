@@ -1218,6 +1218,76 @@ int main() {
                       "FazB.B7.MismatchedSizeAndFormatGuard", msg);
         }
 
+        // ---- B7b: FfxApiSurfaceFormat conformance + real GPU HDR10 (R10G10B10A2_UNORM) & BGRA8 4x DLSSG test ----
+        {
+            const bool fmtMapOk =
+                (dxgiToFfxFormat(DXGI_FORMAT_R16G16B16A16_FLOAT) == 4u) &&
+                (dxgiToFfxFormat(DXGI_FORMAT_R8G8B8A8_UNORM)     == 10u) &&
+                (dxgiToFfxFormat(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)== 12u) &&
+                (dxgiToFfxFormat(DXGI_FORMAT_B8G8R8A8_UNORM)     == 14u) &&
+                (dxgiToFfxFormat(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)== 15u) &&
+                (dxgiToFfxFormat(DXGI_FORMAT_R11G11B10_FLOAT)    == 16u) &&
+                (dxgiToFfxFormat(DXGI_FORMAT_R10G10B10A2_UNORM)  == 17u) &&
+                (dxgiToFfxFormat(DXGI_FORMAT_R16G16_FLOAT)       == 18u) &&
+                (dxgiToFfxFormat(DXGI_FORMAT_R32_FLOAT)          == 28u) &&
+                (dxgiToFfxFormat(DXGI_FORMAT_D32_FLOAT)          == 28u);
+            checkCond(fmtMapOk, "FazB.B7b.FfxApiSurfaceFormatEnumConformance");
+
+            ID3D12Resource* texBb10   = gpu.createTex2D(DISP_W, DISP_H, DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ID3D12Resource* texOut10  = gpu.createTex2D(DISP_W, DISP_H, DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            ID3D12Resource* texBbBgra = gpu.createTex2D(DISP_W, DISP_H, DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ID3D12Resource* texOutBgra= gpu.createTex2D(DISP_W, DISP_H, DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            bool ok10 = (texBb10 && texOut10);
+            PixelStats st10{};
+            for (int f = 1; f <= 3 && ok10; ++f) {
+                fillMovingPatternRgba8(rgbaBuf, DISP_W, DISP_H, 80 + f, 120, 160, 200, 240, 220, 180, false);
+                ok10 &= gpu.uploadTexture(texBb10, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rgbaBuf.data(), DISP_W * 4);
+                fillDepthR32F(depthBuf, DISP_W, DISP_H, 80 + f);
+                ok10 &= gpu.uploadTexture(texDepthDisp, D3D12_RESOURCE_STATE_COPY_DEST, depthBuf.data(), DISP_W * 4);
+                fillMotionVectorsR16G16F(mvBuf, DISP_W, DISP_H, 80 + f, -8.0f / float(DISP_W), 0.0f);
+                ok10 &= gpu.uploadTexture(texMvDisp, D3D12_RESOURCE_STATE_COPY_DEST, mvBuf.data(), DISP_W * 4);
+                const UINT fid = frameSeq++;
+                for (UINT idx = 1; idx <= 3; ++idx) {
+                    setupCommonNgxEvalParams(&mockParam, texBb10, texOut10, texDepthDisp, texMvDisp, nullptr,
+                                             DISP_W, DISP_H, DISP_W, DISP_H, 3u, idx, fid, (f == 1) ? 1u : 0u);
+                    ngxSetUI(&mockParam, "DLSSG.ColorBuffersHDR", 1u);
+                    ok10 &= evalOnce(&mockParam, texOut10, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                     true, (f == 3 && idx == 2), &st10);
+                }
+            }
+
+            bool okBgra = (texBbBgra && texOutBgra);
+            PixelStats stBgra{};
+            for (int f = 1; f <= 3 && okBgra; ++f) {
+                fillMovingPatternRgba8(rgbaBuf, DISP_W, DISP_H, 90 + f, 180, 90, 60, 220, 180, 80, false);
+                okBgra &= gpu.uploadTexture(texBbBgra, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rgbaBuf.data(), DISP_W * 4);
+                const UINT fid = frameSeq++;
+                for (UINT idx = 1; idx <= 3; ++idx) {
+                    setupCommonNgxEvalParams(&mockParam, texBbBgra, texOutBgra, texDepthDisp, texMvDisp, nullptr,
+                                             DISP_W, DISP_H, DISP_W, DISP_H, 3u, idx, fid, (f == 1) ? 1u : 0u);
+                    okBgra &= evalOnce(&mockParam, texOutBgra, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                       true, (f == 3 && idx == 2), &stBgra);
+                }
+            }
+
+            if (texOutBgra) texOutBgra->Release();
+            if (texBbBgra)  texBbBgra->Release();
+            if (texOut10)   texOut10->Release();
+            if (texBb10)    texBb10->Release();
+
+            char msg[192];
+            snprintf(msg, sizeof(msg), "hdr10_nz=%llu/%llu bgra8_nz=%llu/%llu devRem=0x%08lX",
+                     (unsigned long long)st10.nonZeroPixels, (unsigned long long)st10.totalPixels,
+                     (unsigned long long)stBgra.nonZeroPixels, (unsigned long long)stBgra.totalPixels,
+                     gpu.dev->GetDeviceRemovedReason());
+            checkCond(ok10 && okBgra &&
+                      st10.nonZeroPixels > (st10.totalPixels / 2) &&
+                      stBgra.nonZeroPixels > (stBgra.totalPixels / 2) &&
+                      SUCCEEDED(gpu.dev->GetDeviceRemovedReason()),
+                      "FazB.B7b.Hdr10AndBgra8Dlssg4x", msg);
+        }
+
         // ---- B8: ReleaseFeature -> Shutdown1 -> 4-arg Init/Shutdown -> FreeLibrary (DLL_PROCESS_DETACH) ----
         NVSDK_NGX_Result rRel = ngx.ReleaseFeature(handle);
         NVSDK_NGX_Result rShut1 = ngx.Shutdown1(gpu.dev);

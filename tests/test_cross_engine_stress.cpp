@@ -2746,10 +2746,10 @@ static int case_noexcuse_qc_al2_interception_and_modes() {
 
     mfg::NoExcuseQC qc;
     qc.init(nullptr, mfg::QC_MODE_AUTO);
+    // Attach passive observer hook with AL2 initially active (PrivateData enabled=1)
     const bool attached = qc.attachExt(api, true);
-    const bool lazyUnarmedBeforeTick = !qc.amdDelagBypassed.load() && (mockApi.disableCalls.load() == 0);
+    const bool noBypassInit = !qc.amdDelagBypassed.load() && (mockApi.disableCalls.load() == 0);
 
-    // Simulate 30 frames across Auto (10, nullptr ticks) -> Conservative (10, v2 0x10 ticks) -> Aggressive (10, nullptr ticks)
     mfg::Al2ApiDataV2 eofPkt{};
     eofPkt.uiSize = sizeof(mfg::Al2ApiDataV2);
     eofPkt.uiVersion = 2u;
@@ -2760,82 +2760,142 @@ static int case_noexcuse_qc_al2_interception_and_modes() {
     inV2Pkt.uiVersion = 2u;
     inV2Pkt.flags = mfg::NoExcuseQC::kFlagInputIdx;
 
-    for (int f = 0; f < 30; ++f) {
-        if (f == 10) qc.setMode(mfg::QC_MODE_CONSERVATIVE);
-        if (f == 20) qc.setMode(mfg::QC_MODE_AGGRESSIVE);
+    // 1. Zero-Conflict Guarantee while AL2=ON across ALL paths (Direct-SC, FFX-SC Sync, FFX-SC Async, FG=OFF)
+    //    and ALL QueueCut modes (Auto, Conservative, Aggressive):
+    //    - NEVER sends eMode=2 (disableCalls == 0, amdDelagBypassed == false)
+    //    - NEVER swallows nullptr or v2 ticks (100% pass-through to native Anti-Lag 2)
+    //    - ALWAYS stays yielded (liveActive == false, activePath == QC_PATH_NATIVE_AL2)
+    bool allPathsYielded = true;
+    for (int f = 0; f < 12; ++f) {
+        if (f == 0)      qc.setPipelineContext(true, false, true);  // Direct-SC FG=ON
+        else if (f == 3) qc.setPipelineContext(true, false, false); // FFX-SC Sync FG=ON
+        else if (f == 6) qc.setPipelineContext(true, true, false);  // FFX-SC Async FG=ON
+        else if (f == 9) qc.setPipelineContext(false, false, false);// FG=OFF
 
-        if (f >= 10 && f < 20) invokeAl2Vtable(api, &inV2Pkt); // v2(0x10) input tick
-        else invokeAl2Vtable(api, nullptr);                   // v1(nullptr) input tick
-        Sleep(2);                                             // Simulated CPU simulation/record time
-        invokeAl2Vtable(api, &eofPkt);                        // Game MarkEndOfFrameRendering
-        qc.onRealFrameSubmitted(env.cq, 94.0f, true, 0.0f, true, 6, false, 2.5f, 0, 0.0f, 0.0f, true);
-        Sleep(4);                                             // Simulated GPU pacing interval
+        if (f == 4) qc.setMode(mfg::QC_MODE_CONSERVATIVE);
+        if (f == 8) qc.setMode(mfg::QC_MODE_AGGRESSIVE);
+
+        if (f % 3 == 1) invokeAl2Vtable(api, &inV2Pkt);
+        else            invokeAl2Vtable(api, nullptr);
+        invokeAl2Vtable(api, &eofPkt);
+        qc.onRealFrameSubmitted(env.cq, 95.0f, true, 0.0f, (f < 9), 6, (f >= 6 && f < 9), 2.5f, 0, 10.0f, 0.0f, (f < 3));
+        if (f < 3) qc.onPostDirectPresent(0.0f);
+        else       qc.onPostProxyPresent(env.cq, (f < 9), 10.0, 5.0, 16.6, 0.0f);
+
+        if (!qc.gameAl2Enabled.load() || !qc.yieldedToNativeAl2.load() ||
+            qc.amdDelagBypassed.load() || qc.liveActive.load() ||
+            qc.activePath.load() != mfg::QC_PATH_NATIVE_AL2 ||
+            qc.liveSleepMs.load() != 0.0f) {
+            allPathsYielded = false;
+        }
     }
-    Sleep(15); // let event-driven GPU fence watcher record final completion
+    const bool zeroBypassCalls = (mockApi.disableCalls.load() == 0) && !qc.amdDelagBypassed.load();
+    const bool allTicksPassedThrough = (mockApi.nullTicks.load() == 8) && (mockApi.v2Calls.load() == 16);
+    const bool zeroFenceWhileAl2 = (qc.submitCount.load() == 0);
 
-    const bool bypassedAfterTicks = qc.amdDelagBypassed.load();
-    const bool disabledAmdAfterTicks = (mockApi.disableCalls.load() >= 1);
-    const int amdNullWhileActive = mockApi.nullTicks.load();
-    const uint64_t qcTicks = qc.inputTickCount.load();
-    const uint64_t qcV2Ticks = qc.v2InputTickCount.load();
-    const uint64_t qcRends = qc.renderEndCount.load();
-    const uint64_t qcSubs  = qc.submitCount.load();
-    const float qcLatMs    = qc.liveRenderLatencyMs.load();
+    // 2. Game turns Anti-Lag 2 OFF at runtime (v1 eMode=2) -> QueueCut cleanly unlocks!
+    mfg::Al2ApiDataV1 v1Off{};
+    v1Off.uiSize = sizeof(v1Off);
+    v1Off.uiVersion = 1u;
+    v1Off.eMode = 2u;
+    invokeAl2Vtable(api, &v1Off);
+    qc.setMode(mfg::QC_MODE_AUTO);
 
-    // Verify FFX-SC yield for BOTH Async=OFF and Async=ON: must immediately restore eMode=1 and forward nullptr ticks to Native AL2!
-    const int enBeforeYield = mockApi.enableCalls.load();
+    // 2a. FFX-SC FG=ON + AL2=OFF -> QC_PATH_PXY
     qc.setPipelineContext(true, false, false);
-    const bool yieldedSync = qc.yieldedToNativeAl2.load() &&
-                             (qc.activePath.load() == mfg::QC_PATH_NATIVE_AL2) &&
-                             !qc.amdDelagBypassed.load() && !qc.liveActive.load() &&
-                             (mockApi.enableCalls.load() > enBeforeYield);
-    invokeAl2Vtable(api, nullptr);
-    const int amdNullWhileYieldedSync = mockApi.nullTicks.load();
-    // Switching mode while yielded in FFX-SC must NOT re-arm eMode=2 bypass
-    qc.setMode(mfg::QC_MODE_CONSERVATIVE);
-    const bool stayedYieldedOnModeSwitch = qc.yieldedToNativeAl2.load() && !qc.amdDelagBypassed.load();
-    // FFX-SC Async=ON (e.g. Cyberpunk 2077) MUST ALSO stay yielded to Native AL2!
-    qc.setPipelineContext(true, true, false);
-    invokeAl2Vtable(api, nullptr);
-    const bool yieldedAsyncOn = qc.yieldedToNativeAl2.load() &&
-                                (qc.activePath.load() == mfg::QC_PATH_NATIVE_AL2) &&
-                                !qc.amdDelagBypassed.load() && !qc.liveActive.load() &&
-                                (mockApi.nullTicks.load() == amdNullWhileYieldedSync + 1);
-    // Transitioning back to Direct-SC clears yield and re-arms GPU-fence path cleanly on next tick
+    const bool unlockedPxy = !qc.gameAl2Enabled.load() && !qc.yieldedToNativeAl2.load() &&
+                             (qc.activePath.load() == mfg::QC_PATH_PXY);
+
+    // 2b. Direct-SC FG=ON + AL2=OFF -> QC_PATH_FENCE works cleanly!
     qc.setPipelineContext(true, false, true);
-    invokeAl2Vtable(api, nullptr);
-    const bool rearmedOnDirect = !qc.yieldedToNativeAl2.load() &&
-                                 (qc.activePath.load() == mfg::QC_PATH_FENCE) &&
-                                 qc.amdDelagBypassed.load() && qc.liveActive.load();
+    for (int f = 0; f < 10; ++f) {
+        qc.onRealFrameSubmitted(env.cq, 95.0f, true, 0.0f, true, 4, false, 2.0f, 0, 0.0f, 0.0f, true);
+        qc.onPostDirectPresent(0.0f);
+        Sleep(2);
+    }
+    Sleep(15);
+    const bool unlockedFence = !qc.gameAl2Enabled.load() && !qc.yieldedToNativeAl2.load() &&
+                               (qc.activePath.load() == mfg::QC_PATH_FENCE) &&
+                               qc.liveActive.load() && (qc.submitCount.load() == 10) && (qc.inputTickCount.load() == 10);
 
-    // Switch to OFF -> must restore AMD Delag (eMode=1) and pass through nullptr ticks
-    const int enBeforeOff = mockApi.enableCalls.load();
-    qc.setMode(mfg::QC_MODE_OFF);
-    const bool restoredAmdOnOff = (mockApi.enableCalls.load() > enBeforeOff) && !qc.amdDelagBypassed.load();
-    const int nullBeforeOff = mockApi.nullTicks.load();
-    invokeAl2Vtable(api, nullptr);
-    invokeAl2Vtable(api, nullptr);
-    const int amdNullWhenOff = mockApi.nullTicks.load() - nullBeforeOff;
+    // 3. Game turns Anti-Lag 2 back ON (v1 eMode=1) -> immediately locks Off & yields again!
+    mfg::Al2ApiDataV1 v1On{};
+    v1On.uiSize = sizeof(v1On);
+    v1On.uiVersion = 1u;
+    v1On.eMode = 1u;
+    invokeAl2Vtable(api, &v1On);
+    const bool relockedOnAl2 = qc.gameAl2Enabled.load() && qc.yieldedToNativeAl2.load() &&
+                               !qc.liveActive.load() && (qc.activePath.load() == mfg::QC_PATH_NATIVE_AL2);
 
-    // Shutdown must restore original vtable[3] cleanly
+    // 4. External non-native proxy AL2 detection (e.g., FakeNVAPI PrivateData without usable vtable)
     qc.shutdown();
     void* afterVt3 = (*(void***)&mockApi)[3];
     const bool vtRestored = (afterVt3 == origVt3);
+
+    mfg::NoExcuseQC qc2;
+    qc2.init(nullptr, mfg::QC_MODE_AUTO);
+    qc2.setPipelineContext(true, false, false);
+    qc2.notifyExternalAl2State(true);
+    const bool extAl2Locked = qc2.gameAl2Enabled.load() && qc2.yieldedToNativeAl2.load() &&
+                              (qc2.activePath.load() == mfg::QC_PATH_NATIVE_AL2);
+    qc2.notifyExternalAl2State(false);
+    const bool extAl2Unlocked = !qc2.gameAl2Enabled.load() && !qc2.yieldedToNativeAl2.load() &&
+                                (qc2.activePath.load() == mfg::QC_PATH_PXY);
+
+    // 5. Passive observer auto-detects nullptr tick when attached via DirectFallback (assumeGameAl2Enabled=false)
+    qc2.attachExt(api, false);
+    const bool directFallStartsOff = !qc2.gameAl2Enabled.load();
+    invokeAl2Vtable(api, nullptr);
+    const bool passiveTickDetected = qc2.gameAl2Enabled.load() && qc2.yieldedToNativeAl2.load() &&
+                                     (qc2.activePath.load() == mfg::QC_PATH_NATIVE_AL2);
+    qc2.shutdown();
+    const bool vtRestored2 = ((*(void***)&mockApi)[3] == origVt3);
+
+    // 6. HUD QueueCut lock verification:
+    //    - When al2Detected=true, all 4 qcPill hitboxes MUST be empty (unclickable!)
+    //    - When al2Detected=false, all 4 qcPill hitboxes MUST be valid non-empty rects
+    mfg::ModernOverlayCanvas canvas;
+    mfg::ModernRenderParams mp{};
+    mp.themeId = mfg::THEME_VICE;
+    mp.compact = false;
+    mp.fgActive = true;
+    mp.canLiveScale = true;
+    mp.isRdna3 = true;
+    mp.llMode = mfg::QC_MODE_AUTO;
+    mp.al2Detected = true;
+    UINT outW = 0, outH = 0, dy0 = 0, dy1 = 0;
+    mfg::UiHitMap hmLocked{};
+    canvas.render(mp, outW, outH, hmLocked, false, dy0, dy1);
+    const bool hudLockedUnclickable = (hmLocked.qcRow.x1 > hmLocked.qcRow.x0) &&
+        (hmLocked.qcPill[0].x1 == 0) && (hmLocked.qcPill[1].x1 == 0) &&
+        (hmLocked.qcPill[2].x1 == 0) && (hmLocked.qcPill[3].x1 == 0);
+    mp.al2Detected = false;
+    mfg::UiHitMap hmOpen{};
+    canvas.render(mp, outW, outH, hmOpen, false, dy0, dy1);
+    const bool hudUnlockedClickable =
+        (hmOpen.qcPill[0].x1 > hmOpen.qcPill[0].x0) && (hmOpen.qcPill[1].x1 > hmOpen.qcPill[1].x0) &&
+        (hmOpen.qcPill[2].x1 > hmOpen.qcPill[2].x0) && (hmOpen.qcPill[3].x1 > hmOpen.qcPill[3].x0) &&
+        (outH <= mfg::OVERLAY_MAX_H);
+
     HRESULT devRem = env.dev->GetDeviceRemovedReason();
     env.cleanup();
 
-    printf("[CASE29 noexcuse_qc_al2_interception_and_modes] attached=%d lazy=%d bypass=%d amdDis=%d amdNullActive=%d qcTicks=%llu v2Ticks=%llu qcRends=%llu qcSubs=%llu lat=%.2fms yieldSync=%d/%d/%d yieldAsync=%d rearmDirect=%d offRestore=%d amdNullOff=%d vtRestored=%d devRem=0x%08lX\n",
-           attached ? 1 : 0, lazyUnarmedBeforeTick ? 1 : 0, bypassedAfterTicks ? 1 : 0, disabledAmdAfterTicks ? 1 : 0, amdNullWhileActive,
-           (unsigned long long)qcTicks, (unsigned long long)qcV2Ticks, (unsigned long long)qcRends, (unsigned long long)qcSubs,
-           qcLatMs, yieldedSync ? 1 : 0, amdNullWhileYieldedSync, stayedYieldedOnModeSwitch ? 1 : 0,
-           yieldedAsyncOn ? 1 : 0, rearmedOnDirect ? 1 : 0,
-           restoredAmdOnOff ? 1 : 0, amdNullWhenOff, vtRestored ? 1 : 0, (unsigned long)devRem);
+    printf("[CASE29 noexcuse_qc_al2_interception_and_modes] attached=%d noBypass=%d allYield=%d zeroDis=%d passThru=%d zeroFence=%d unlockPxy=%d unlockFence=%d relock=%d extLock=%d/%d passiveTick=%d/%d hudLock=%d/%d vtRest=%d/%d devRem=0x%08lX\n",
+           attached ? 1 : 0, noBypassInit ? 1 : 0, allPathsYielded ? 1 : 0, zeroBypassCalls ? 1 : 0,
+           allTicksPassedThrough ? 1 : 0, zeroFenceWhileAl2 ? 1 : 0,
+           unlockedPxy ? 1 : 0, unlockedFence ? 1 : 0, relockedOnAl2 ? 1 : 0,
+           extAl2Locked ? 1 : 0, extAl2Unlocked ? 1 : 0,
+           directFallStartsOff ? 1 : 0, passiveTickDetected ? 1 : 0,
+           hudLockedUnclickable ? 1 : 0, hudUnlockedClickable ? 1 : 0,
+           vtRestored ? 1 : 0, vtRestored2 ? 1 : 0, (unsigned long)devRem);
 
-    const bool ok = attached && lazyUnarmedBeforeTick && bypassedAfterTicks && disabledAmdAfterTicks &&
-                    (amdNullWhileActive == 0) && (qcTicks == 30) && (qcV2Ticks == 10) && (qcRends == 30) && (qcSubs == 30) &&
-                    (qcLatMs > 0.5f) && yieldedSync && (amdNullWhileYieldedSync == 1) && stayedYieldedOnModeSwitch &&
-                    yieldedAsyncOn && rearmedOnDirect && restoredAmdOnOff && (amdNullWhenOff == 2) &&
-                    vtRestored && SUCCEEDED(devRem);
+    const bool ok = attached && noBypassInit && allPathsYielded && zeroBypassCalls &&
+                    allTicksPassedThrough && zeroFenceWhileAl2 &&
+                    unlockedPxy && unlockedFence && relockedOnAl2 &&
+                    extAl2Locked && extAl2Unlocked &&
+                    directFallStartsOff && passiveTickDetected &&
+                    hudLockedUnclickable && hudUnlockedClickable &&
+                    vtRestored && vtRestored2 && SUCCEEDED(devRem);
     return ok ? 0 : 29;
 }
 
@@ -2848,12 +2908,19 @@ static int case_noexcuse_qc_al2_interception_and_modes() {
 //   - Proves zero double-sleep sawtooth after inFlight>1 clamp (steady-state wakeup jitter < 1.2ms)
 // =========================================================================
 static int case_noexcuse_qc_phase_locked_low_jitter() {
+    using PfnTimePeriod = UINT (WINAPI*)(UINT);
+    HMODULE hWinmm = LoadLibraryA("winmm.dll");
+    auto fnBeginPeriod = hWinmm ? (PfnTimePeriod)GetProcAddress(hWinmm, "timeBeginPeriod") : nullptr;
+    auto fnEndPeriod   = hWinmm ? (PfnTimePeriod)GetProcAddress(hWinmm, "timeEndPeriod")   : nullptr;
+    if (fnBeginPeriod) fnBeginPeriod(1);
+
     GpuEnv env;
-    if (!env.init(1280, 720)) return 99;
+    if (!env.init(1280, 720)) { if (fnEndPeriod) fnEndPeriod(1); return 99; }
 
     ID3D12Fence* simGpuFence = nullptr;
     if (FAILED(env.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&simGpuFence))) || !simGpuFence) {
         env.cleanup();
+        if (fnEndPeriod) fnEndPeriod(1);
         return 98;
     }
 
@@ -2912,11 +2979,10 @@ static int case_noexcuse_qc_phase_locked_low_jitter() {
     }, &simCtx, 0, nullptr);
 
     HANDLE hCpuTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002u, TIMER_ALL_ACCESS);
-    MockAntiLagApi mockApi;
-    IMockAntiLagApi* api = &mockApi;
     mfg::NoExcuseQC qc;
     qc.init(nullptr, mfg::QC_MODE_AUTO);
-    qc.attachExt(api, true);
+    // Direct-SC game WITHOUT Anti-Lag 2 (AL2=OFF) -> QueueCut GPU-Fence controller owns pacing via onPostDirectPresent!
+    qc.setPipelineContext(true, false, true);
 
     std::vector<double> wakeDts;
     std::vector<double> sleeps;
@@ -2924,7 +2990,7 @@ static int case_noexcuse_qc_phase_locked_low_jitter() {
     const int kFrames = 44;
 
     for (int f = 1; f <= kFrames; ++f) {
-        invokeAl2Vtable(api, nullptr);
+        qc.onPostDirectPresent(0.0f);
         LARGE_INTEGER tw{};
         QueryPerformanceCounter(&tw);
         if (prevWake > 0 && f > 22) {
@@ -2998,6 +3064,7 @@ static int case_noexcuse_qc_phase_locked_low_jitter() {
                     (finalBacklogMs >= -0.5f && finalBacklogMs <= 2.5f) &&
                     (starves <= 2ULL) &&
                     SUCCEEDED(devRem);
+    if (fnEndPeriod) fnEndPeriod(1);
     return ok ? 0 : 30;
 }
 
@@ -3364,12 +3431,14 @@ static int case_noexcuse_qc_ffx_sc_al2_off_pxy_shift() {
     qc.init(nullptr, mfg::QC_MODE_AUTO);
     double simSleep = 0.0;
     double lastPxy  = 15.0;
-    for (int f = 0; f < 35; ++f) {
+    bool warmupHeldZero = true;
+    for (int f = 0; f < 45; ++f) {
         const double cpuMs = 5.0 + ((f & 1) ? 0.4 : -0.4);
         const double pxyMs = std::max(0.1, 20.0 - cpuMs - simSleep);
         lastPxy = pxyMs;
         qc.onPostProxyPresent(nullptr, true, pxyMs, cpuMs, 20.0, 0.0f);
         simSleep = (double)qc.liveSleepMs.load(std::memory_order_relaxed);
+        if (f < 5 && simSleep > 0.05) warmupHeldZero = false;
     }
     const bool pathIsPxy      = (qc.activePath.load() == mfg::QC_PATH_PXY) && qc.liveActive.load();
     const bool convergedSleep = (simSleep >= 8.0 && simSleep <= 14.5) && (lastPxy >= 1.2 && lastPxy <= 5.5);
@@ -3382,6 +3451,11 @@ static int case_noexcuse_qc_ffx_sc_al2_off_pxy_shift() {
     // Hard VRR gate: vrrWaitMs >= 0.5ms MUST immediately disable Pxy sleep!
     qc.onPostProxyPresent(nullptr, true, 12.0, 5.0, 20.0, 2.0f);
     const bool vrrGateOk = (qc.liveSleepMs.load() == 0.0f) && !qc.liveActive.load();
+    // Runtime AL2 detection MUST immediately lock Pxy off and yield to Native AL2!
+    qc.notifyExternalAl2State(true);
+    qc.onPostProxyPresent(nullptr, true, 12.0, 5.0, 20.0, 0.0f);
+    const bool al2LiveYieldOk = (qc.liveSleepMs.load() == 0.0f) && !qc.liveActive.load() &&
+                                (qc.activePath.load() == mfg::QC_PATH_NATIVE_AL2);
 
     // Part 2: Live DX12 FFX-SC 4X WITHOUT Anti-Lag 2 (AL2=OFF, QueueCut=Auto)
     writeIni("[Settings]\nConfigVersion=158\nFrameGenMode=4\nFrameGenMultiplier=4\nAutoVrrCap=2\nQueueCut=Auto\nHudFix=1\nDepthAwareMfg=1\n");
@@ -3460,12 +3534,12 @@ static int case_noexcuse_qc_ffx_sc_al2_off_pxy_shift() {
     const bool hasPxyLive   = (log.find("qc=Auto[path=Pxy act=1 yld=0") != std::string::npos);
     const bool noAl2Yield   = (log.find("Yielding to Native Anti-Lag 2") == std::string::npos);
 
-    printf("[CASE33 noexcuse_qc_ffx_sc_al2_off_pxy_shift] pathPxy=%d conv=%d(slp=%.2fms pxy=%.2fms shifts=%llu) backoff=%d(%.2f->%.2f) vrrGate=%d livePxy=%d/%d noYield=%d fgCb=%d devRem=0x%08lX\n",
-           pathIsPxy ? 1 : 0, convergedSleep ? 1 : 0, simSleep, lastPxy, (unsigned long long)shifts,
-           fastBackoffOk ? 1 : 0, sleepBeforeUnderflow, sleepAfterUnderflow, vrrGateOk ? 1 : 0,
+    printf("[CASE33 noexcuse_qc_ffx_sc_al2_off_pxy_shift] pathPxy=%d warmup=%d conv=%d(slp=%.2fms pxy=%.2fms shifts=%llu) backoff=%d(%.2f->%.2f) vrrGate=%d al2Yield=%d livePxy=%d/%d noYield=%d fgCb=%d devRem=0x%08lX\n",
+           pathIsPxy ? 1 : 0, warmupHeldZero ? 1 : 0, convergedSleep ? 1 : 0, simSleep, lastPxy, (unsigned long long)shifts,
+           fastBackoffOk ? 1 : 0, sleepBeforeUnderflow, sleepAfterUnderflow, vrrGateOk ? 1 : 0, al2LiveYieldOk ? 1 : 0,
            hasPxyActive ? 1 : 0, hasPxyLive ? 1 : 0, noAl2Yield ? 1 : 0, g_fgCbCount.load(), (unsigned long)devRem);
 
-    const bool ok = pathIsPxy && convergedSleep && (shifts >= 20ULL) && fastBackoffOk && vrrGateOk &&
+    const bool ok = pathIsPxy && warmupHeldZero && convergedSleep && (shifts >= 20ULL) && fastBackoffOk && vrrGateOk && al2LiveYieldOk &&
                     !presentFailed && SUCCEEDED(devRem) && (g_fgCbCount.load() > 0) &&
                     hasPxyActive && hasPxyLive && noAl2Yield;
     return ok ? 0 : 33;

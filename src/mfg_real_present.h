@@ -1072,8 +1072,17 @@ static HRESULT handleRealPresent(
             if (al2Ext && al2Src != Al2Source::RealScPrivData) {
                 markAmdAntiLag2InterpolatedG0(al2Ext, al2Src);
             }
-        } else if (sc != g_mfg.al2NegCachedSc) {
-            resolveAmdAntiLag2Ext(sc, nullptr, false);
+        } else if (sc != g_mfg.al2NegCachedSc || !g_mfg.qc.hookInstalled.load(std::memory_order_relaxed)) {
+            resolveAmdAntiLag2Ext(sc, nullptr, !g_mfg.qc.hookInstalled.load(std::memory_order_relaxed));
+        }
+    } else if (!fgActive && !ent.isGenerated) {
+        // Early/menu AL2 detection (rate-limited by al2NegCachedSc 1000ms cache when absent, 500ms when present)
+        // so [Home] HUD & QueueCut immediately know whether Anti-Lag 2 is active even before FG starts!
+        static uint64_t sLastIdleAl2ProbeTick = 0;
+        const uint64_t tIdle = GetTickCount64();
+        if (tIdle - sLastIdleAl2ProbeTick >= 500ULL) {
+            sLastIdleAl2ProbeTick = tIdle;
+            resolveAmdAntiLag2Ext(sc, nullptr, !g_mfg.qc.hookInstalled.load(std::memory_order_relaxed));
         }
     }
 

@@ -541,7 +541,8 @@ static void submitSubFrameBlitAsync(
             g_mfg.qc.liveRenderLatencyMs.load(std::memory_order_relaxed),
             g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed),
             g_mfg.qc.activePath.load(std::memory_order_relaxed),
-            g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed));
+            g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
+            g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed));
     }
 
     submitPresentCmdAsync(slot);
@@ -657,7 +658,8 @@ static void submitSaveRealAndBlitFirstGAsync(
             g_mfg.qc.liveRenderLatencyMs.load(std::memory_order_relaxed),
             g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed),
             g_mfg.qc.activePath.load(std::memory_order_relaxed),
-            g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed));
+            g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
+            g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed));
     } else {
         D3D12_RESOURCE_BARRIER bOut[2] = {};
         bOut[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
