@@ -212,9 +212,11 @@ void main(uint3 tid : SV_DispatchThreadID) {
     uint depthSel   = canScale ? 4u : 3u;
     uint fgGuardSel = depthSel + 1u;
     uint agSel      = depthSel + 2u;
-    uint srRowBase  = depthSel + 3u;
+    uint qcSel      = depthSel + 3u;
+    uint srRowBase  = depthSel + 4u;
     uint themeRowSel= srRowBase + srCount;
     bool onOptRow   = (selectedRow == depthSel || selectedRow == fgGuardSel || selectedRow == agSel);
+    bool onQcRow    = (selectedRow == qcSel);
     bool onSrRow    = (srCount > 0u && selectedRow >= srRowBase && selectedRow < themeRowSel);
     bool onThemeRow = (selectedRow == themeRowSel);
 
@@ -222,12 +224,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
     bool isHeader  = (compactMode == 0u && y >= 2u && y < 30u);
     bool isDivider = (compactMode == 0u && (y == 30u || y == (168u + yShift) || y == (272u + yShift)));
 
-    float3 accent = (selectedMode == 0u) ? float3(0.76f, 0.40f, 0.98f)
-                  : ((selectedMode == 2u) ? float3(0.20f, 0.72f, 0.98f)
-                  : ((selectedMode == 3u) ? float3(0.18f, 0.90f, 0.58f)
-                  : ((selectedMode == 4u) ? float3(0.98f, 0.68f, 0.18f)
-                  : ((selectedMode == 5u) ? float3(0.98f, 0.36f, 0.24f)
-                                          : float3(0.98f, 0.22f, 0.62f)))));
+    // Classic theme uses its own unified cyan-blue palette across all multipliers & controls
+    float3 accent     = float3(0.20f, 0.74f, 0.98f);
+    float3 accentFill = float3(0.09f, 0.48f, 0.82f);
     float3 cardCol = isHeader ? float3(0.06f, 0.14f, 0.22f) : float3(0.04f, 0.06f, 0.09f);
     float  cardAlpha = isHeader ? 0.92f : 0.86f;
 
@@ -242,11 +241,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     if (compactMode == 0u && !isBorder) {
         if (headerPillX1 > headerPillX0 && y >= 5u && y < 27u && x >= headerPillX0 && x < headerPillX1) {
             bool pb = (x == headerPillX0 || x + 1u == headerPillX1 || y == 5u || y == 26u);
-            float3 badgeBdr = canScale
-                ? ((scaleOpt == 0u) ? float3(0.22f, 0.68f, 0.98f)
-                 : ((scaleOpt == 1u) ? float3(0.18f, 0.86f, 0.54f)
-                 : ((scaleOpt == 2u) ? float3(0.98f, 0.64f, 0.18f) : float3(0.45f, 0.62f, 0.82f))))
-                : float3(0.24f, 0.38f, 0.52f);
+            float3 badgeBdr = canScale ? accent : float3(0.24f, 0.38f, 0.52f);
             cardCol = pb ? badgeBdr : float3(0.08f, 0.17f, 0.27f);
             cardAlpha = 0.95f;
         }
@@ -258,7 +253,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         else if (canScale && selectedRow == 3u){ hlY0 = 114u; hlY1 = 138u; hasHl = true; }
         else if (onOptRow)                     { hlY0 = optRowY0; hlY1 = optRowY0 + 24u; hasHl = true; }
         else if (onThemeRow)                   { hlY0 = themeRowY0; hlY1 = themeRowY0 + 24u; hasHl = true; }
-        else if (onSrRow)                      { hlY0 = 277u + yShift; hlY1 = 291u + yShift; hasHl = true; }
+        else if (onQcRow || onSrRow)           { hlY0 = 277u + yShift; hlY1 = 291u + yShift; hasHl = true; }
 
         if (hasHl && y >= hlY0 && y < hlY1 && x >= 4u && x + 4u < panelW) {
             if (x < 8u) {
@@ -295,13 +290,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         uint pillX1 = pillX0 + pillW;
         if (x >= pillX0 && x < pillX1) {
             bool pb = (x == pillX0 || x + 1u == pillX1 || y == 35u || y == 56u);
-            float3 ac = (selectedMode == 0u) ? float3(0.48f, 0.20f, 0.72f)
-                      : ((selectedMode == 2u) ? float3(0.10f, 0.52f, 0.82f)
-                      : ((selectedMode == 3u) ? float3(0.08f, 0.62f, 0.38f)
-                      : ((selectedMode == 4u) ? float3(0.80f, 0.44f, 0.08f)
-                      : ((selectedMode == 5u) ? float3(0.80f, 0.20f, 0.12f)
-                                              : float3(0.76f, 0.12f, 0.44f)))));
-            cardCol = pb ? float3(0.95f, 0.98f, 1.0f) : ac;
+            cardCol = pb ? float3(0.95f, 0.98f, 1.0f) : accentFill;
             cardAlpha = 0.96f;
         }
     }
@@ -315,10 +304,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (rIdx < 3u) {
             bool pb = (x == rx0 || x + 1u == rx1 || y == 115u || y == 136u);
             if (rIdx == scaleOpt) {
-                float3 ac = (rIdx == 0u) ? float3(0.10f, 0.52f, 0.84f)
-                          : ((rIdx == 1u) ? float3(0.08f, 0.62f, 0.38f)
-                                          : float3(0.82f, 0.46f, 0.08f));
-                cardCol = pb ? float3(0.96f, 0.99f, 1.0f) : ac;
+                cardCol = pb ? float3(0.96f, 0.99f, 1.0f) : accentFill;
                 cardAlpha = 0.97f;
             } else {
                 cardCol = pb ? float3(0.36f, 0.52f, 0.68f) : float3(0.08f, 0.14f, 0.21f);
@@ -340,10 +326,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                       || (oIdx == 1u && selectedRow == fgGuardSel)
                       || (oIdx == 2u && selectedRow == agSel);
             if (isOn) {
-                float3 ac = (oIdx == 0u) ? float3(0.08f, 0.56f, 0.72f)
-                          : ((oIdx == 1u) ? float3(0.10f, 0.62f, 0.40f)
-                                          : float3(0.76f, 0.42f, 0.10f));
-                cardCol = pb ? (isFoc ? float3(1.0f, 1.0f, 1.0f) : accent) : ac;
+                cardCol = pb ? (isFoc ? float3(1.0f, 1.0f, 1.0f) : accent) : accentFill;
                 cardAlpha = 0.96f;
             } else {
                 cardCol = pb ? (isFoc ? float3(0.95f, 0.98f, 1.0f) : float3(0.32f, 0.46f, 0.62f))

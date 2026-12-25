@@ -1,9 +1,155 @@
-# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Current Core: v1.5.7.1 – v1.5.8; Includes v1.0.0 – v1.5.6 Baselines)
+# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Current Core: v1.5.7.1 – v1.6.0; Includes v1.0.0 – v1.5.6 Baselines)
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG `v1.5.7.1` through `v1.5.8`. Because `v1.5.7.2–v1.5.8` do not modify the core MLFG compute pipeline or shader packs, standalone MLFG GPU timings are identical to `v1.5.7.1` (0.00 ms delta). Each table below explicitly states the version it was measured with.
+> **Applies to:** NoExcuse-FG `v1.5.7.1` through `v1.6.0`. Core MLFG shader packs remain identical to `v1.5.7.1` (`0.00 ms` compute delta); newer sections below add verified `NoExcuse-QC (QueueCut)` render-queue latency reduction, live `NeuralScale` (`100% → 75% → 50%`) FPS transitions, and expanded `33/33` synthetic DX12 verification. Each table explicitly states the build/settings it was measured with.
 
-This report aggregates verified real-game and synthetic measurements across AMD RDNA 3 (RX 7800 XT) and AMD RDNA 2 (RX 6800), alongside combined NoExcuse-SR + NoExcuse-FG measurements and historical baselines.
+This report aggregates verified real-game and synthetic measurements across AMD RDNA 3 (RX 7800 XT) and AMD RDNA 2 (RX 6800), alongside combined NoExcuse-SR + NoExcuse-FG measurements and historical baselines. For independent community field reports across additional GPUs and platforms (RDNA 4 `RX 9060 XT`, RDNA 2 `RX 6900 XT`, RDNA 3 `RX 7900 XTX` on Linux/Proton), see [docs/COMMUNITY_TESTS.md](COMMUNITY_TESTS.md).
+
+---
+
+## 0A. `NoExcuse-QC (QueueCut)` & Live `NeuralScale` Static-Scene Benchmarks (*Pragmata*, `RX 7800 XT`, `1440p @ 240 Hz`)
+
+*Measured with: NoExcuse-FG `v1.6.0` (`QueueCut` tuned build, `F7` manual benchmark reports + CSV). **System:** AMD Radeon RX 7800 XT (`RDNA 3 NATIVE [FP16]`, Adrenalin `26.12.1`) · Ryzen 7 7800X3D · 32 GB RAM · Windows 11 (26300). **Render:** `1712×960 → 2560×1440` (`Quality 1.50× / 67%`), `VRR Cap=OFF`, `Async=OFF`, `HUDLess=YES`, `Anti-Lag 2=OFF` (no native AL2 in game), `Depth=ON`, `Guard=OFF`, `AntiGhost=OFF`.*
+
+> [!NOTE]
+> `Input-Shift (slp)` and `Present-Queue (pxy)` measure software render-queue wait reduction directly inside the DX12 Present loop (not hardware click-to-photon instrumentation; see Section 7 for the hardware latency template).
+
+### A. `2X–6X` Full Matrix — `QueueCut` Modes (`Off` vs `Conservative` vs `Auto` vs `Aggressive`, `NeuralScale=100%`)
+
+| Mode | QueueCut | Base Avg / 1% Low | Out Avg / 1% Low | Out P99 | Jitter | MLFG GPU | GPU% | CPU→Present (`CPU ms`) | Input-Shift (`slp`) | Present-Queue (`pxy`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **MLFG 2X** | Off | `94.4 / 87.6` | `189.9 / 163.7` | `6.11 ms` | `0.19 ms` | `1.48 ms` | `98%` | `10.5 ms` | `0.00 ms` | `2.98 ms` |
+| **MLFG 2X** | Conservative | `95.0 / 90.1` | `190.0 / 162.7` | `6.15 ms` | `0.17 ms` | `1.46 ms` | `98%` | `9.1 ms` | **`1.39 ms`** | `2.73 ms` |
+| **MLFG 2X** | Auto | `96.3 / 90.4` | `192.7 / 162.9` | `6.14 ms` | `0.19 ms` | `1.44 ms` | `98%` | **`6.7 ms`** | **`3.65 ms`** | **`2.48 ms`** |
+| **MLFG 2X** | Aggressive | `93.7 / 78.5` | `187.4 / 157.7` | `6.34 ms` | `0.24 ms` | `1.46 ms` | `97%` | **`4.4 ms`** | **`6.25 ms`** | **`1.79 ms`** |
+| **MLFG 3X** | Off | `89.2 / 82.9` | `267.4 / 216.4` | `4.62 ms` | `0.21 ms` | `1.66 ms` | `97%` | `11.2 ms` | `0.00 ms` | `3.38 ms` |
+| **MLFG 3X** | Conservative | `89.4 / 82.4` | `266.7 / 195.7` | `5.11 ms` | `0.25 ms` | `1.63 ms` | `97%` | `8.9 ms` | **`2.24 ms`** | `3.24 ms` |
+| **MLFG 3X** | Auto | `90.1 / 60.4` | `269.1 / 187.4` | `5.34 ms` | `0.25 ms` | `1.61 ms` | `97%` | **`6.6 ms`** | **`4.43 ms`** | **`2.94 ms`** |
+| **MLFG 3X** | Aggressive | `89.1 / 78.9` | `266.5 / 216.1` | `4.63 ms` | `0.22 ms` | `1.61 ms` | `97%` | **`4.4 ms`** | **`6.77 ms`** | **`1.77 ms`** |
+| **MLFG 4X** | Off | `87.2 / 81.8` | `349.1 / 264.5` | `3.78 ms` | `0.15 ms` | `1.77 ms` | `97%` | `11.4 ms` | `0.00 ms` | `3.69 ms` |
+| **MLFG 4X** | Conservative | `87.0 / 81.4` | `347.3 / 264.1` | `3.79 ms` | `0.17 ms` | `1.75 ms` | `97%` | `8.4 ms` | **`3.09 ms`** | `3.15 ms` |
+| **MLFG 4X** | Auto | `87.3 / 76.8` | `347.8 / 255.2` | `3.92 ms` | `0.20 ms` | `1.74 ms` | `97%` | **`6.8 ms`** | **`4.59 ms`** | **`3.09 ms`** |
+| **MLFG 4X** | Aggressive | `86.2 / 76.8` | `343.2 / 264.4` | `3.78 ms` | `0.19 ms` | `1.77 ms` | `96%` | **`4.6 ms`** | **`6.94 ms`** | **`1.91 ms`** |
+| **MLFG 5X** | Off | `84.8 / 79.4` | `424.8 / 314.2` | `3.18 ms` | `0.14 ms` | `1.79 ms` | `96%` | `11.8 ms` | `0.00 ms` | `4.13 ms` |
+| **MLFG 5X** | Conservative | `84.4 / 60.0` | `419.7 / 290.8` | `3.44 ms` | `0.18 ms` | `1.79 ms` | `96%` | `8.5 ms` | **`3.33 ms`** | `3.82 ms` |
+| **MLFG 5X** | Auto | `85.3 / 78.4` | `424.9 / 308.9` | `3.24 ms` | `0.16 ms` | `1.77 ms` | `97%` | **`6.9 ms`** | **`4.79 ms`** | **`3.04 ms`** |
+| **MLFG 5X** | Aggressive | `84.5 / 74.4` | `421.2 / 316.3` | `3.16 ms` | `0.16 ms` | `1.75 ms` | `96%` | **`4.5 ms`** | **`7.30 ms`** | **`1.82 ms`** |
+| **MLFG 6X** | Off *(10.8 s)* | `82.2 / 72.1` | `492.2 / 371.6` | `2.69 ms` | `0.13 ms` | `1.92 ms` | `96%` | `12.1 ms` | `0.00 ms` | `5.44 ms` |
+| **MLFG 6X** | Conservative | `82.0 / 63.6` | `489.1 / 351.7` | `2.84 ms` | `0.17 ms` | `1.90 ms` | `96%` | `8.9 ms` | **`3.30 ms`** | `4.31 ms` |
+| **MLFG 6X** | Auto *(clean run)* | `87.1 / 70.4` | `519.6 / 348.4` | `2.87 ms` | `0.15 ms` | `1.87 ms` | `96%` | **`6.9 ms`** | **`4.60 ms`** | **`3.51 ms`** |
+| **MLFG 6X** | Auto *(same-scene)* | `82.0 / 54.4` | `488.7 / 307.8` | `3.25 ms` | `0.19 ms` | `1.85 ms` | `96%` | **`7.3 ms`** | **`4.88 ms`** | **`3.43 ms`** |
+| **MLFG 6X** | Aggressive | `81.3 / 51.7` | `486.2 / 312.1` | `3.20 ms` | `0.19 ms` | `1.84 ms` | `95%` | **`4.7 ms`** | **`7.57 ms`** | **`1.94 ms`** |
+
+- **Key Takeaway:** Across `2×–6×`, `QueueCut` forms a clean three-tier staircase while maintaining **`95–98%` GPU utilization** and **~98–100% of baseline FPS**:
+  - **`Conservative`:** `1.39–3.33 ms` input-shift with maximum `1% Low` retention (`6×` Out `1% Low: 351.7 FPS`).
+  - **`Auto` (Default):** `3.65–4.88 ms` input-shift with balanced `1% Low` (`6×` up to `70.4` Base / `348.4` Out `1% Low`, `0.15 ms` jitter).
+  - **`Aggressive`:** `6.25–7.57 ms` input-shift, clamping `Present-Queue (pxy)` to **`1.77–1.94 ms`** across every multiplier (`CPU→Present` cut from `10.5–12.1 ms` down to **`4.4–4.7 ms`**).
+
+### B. Live `NeuralScale` (`100% → 75% → 50%`) FPS & Latency Transitions (`3X–6X`, Single-Session Hot-Swaps)
+
+#### 1. `QueueCut=Off` (`2X–6X` Scaling Baseline)
+
+| Mode | `100%` Out FPS (Base) / `MLFG` | `75%` Out FPS (Base) / `MLFG` | `50%` Out FPS (Base) / `MLFG` | `MLFG GPU` Savings (`100% → 50%`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **MLFG 2X** | `189.9` (`94.4`) / `1.48 ms` | `196.6` (`98.1`) / `1.09 ms` | `201.9` (`100.6`) / `0.85 ms` | **`-42.6%`** (`-0.63 ms`) |
+| **MLFG 3X** | `267.4` (`89.2`) / `1.66 ms` | `278.7` (`92.9`) / `1.29 ms` | `283.2` (`94.3`) / `1.03 ms` | **`-38.0%`** (`-0.63 ms`) |
+| **MLFG 4X** | `349.1` (`87.2`) / `1.77 ms` | `359.0` (`89.7`) / `1.37 ms` | `365.5` (`91.2`) / `1.11 ms` | **`-37.3%`** (`-0.66 ms`) |
+| **MLFG 5X** | `424.8` (`84.8`) / `1.79 ms` | `433.7` (`86.9`) / `1.41 ms` | `439.6` (`88.1`) / `1.18 ms` | **`-34.1%`** (`-0.61 ms`) |
+| **MLFG 6X** | `492.2` (`82.2`) / `1.92 ms` | `506.8` (`84.9`) / `1.52 ms` | `491.6` (`82.2`) / `1.28 ms` | **`-33.3%`** (`-0.64 ms`) |
+
+#### 2. Live `100% → 75% → 50%` Hot-Swap Transitions (`QueueCut=Auto` & `Aggressive`)
+
+| Mode & Scale | QueueCut | Base Avg / 1% Low | Out Avg / 1% Low | Out P99 | Jitter | MLFG GPU | GPU% | Input-Shift (`slp`) | Present-Queue (`pxy`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **3X `100%`** | Auto | `89.8 / 82.2` | `269.5 / 213.7` | `4.68 ms` | `0.21 ms` | `1.62 ms` | `97%` | `4.72 ms` | `2.81 ms` |
+| **3X `75%`** | Auto | `92.2 / 80.5` | `276.3 / 216.3` | `4.62 ms` | `0.25 ms` | `1.24 ms` | `97%` | `2.82 ms` | `2.84 ms` |
+| **3X `50%`** | Auto | `94.4 / 86.3` | `283.1 / 216.2` | `4.63 ms` | `0.23 ms` | `1.02 ms` | `96%` | `1.21 ms` | `2.51 ms` |
+| **4X `100%`** | Auto | `87.3 / 81.1` | `349.0 / 272.3` | `3.67 ms` | `0.18 ms` | `1.77 ms` | `97%` | `5.03 ms` | `2.95 ms` |
+| **4X `75%`** | Auto | `89.9 / 77.7` | `359.1 / 270.0` | `3.70 ms` | `0.17 ms` | `1.38 ms` | `97%` | `2.78 ms` | `2.56 ms` |
+| **4X `50%`** | Auto | `91.2 / 81.6` | `364.4 / 273.9` | `3.65 ms` | `0.18 ms` | `1.08 ms` | `96%` | `2.00 ms` | `2.87 ms` |
+| **5X `100%`** | Auto | `84.7 / 71.1` | `422.0 / 320.0` | `3.13 ms` | `0.18 ms` | `1.77 ms` | `97%` | `5.14 ms` | `3.19 ms` |
+| **5X `75%`** | Auto | `87.5 / 73.6` | `436.6 / 307.3` | `3.25 ms` | `0.17 ms` | `1.37 ms` | `96%` | `4.41 ms` | `2.78 ms` |
+| **5X `50%`** | Auto | `88.9 / 79.9` | `442.9 / 298.3` | `3.35 ms` | `0.18 ms` | `1.11 ms` | `96%` | `0.94 ms`* | `2.69 ms` |
+| **6X `100%`** | Auto | `81.9 / 54.6` | `488.9 / 287.9` | `3.47 ms` | `0.21 ms` | `1.86 ms` | `95%` | `5.09 ms` | `3.54 ms` |
+| **6X `75%`** | Auto | `84.4 / 55.7` | `504.5 / 324.3` | `3.08 ms` | `0.17 ms` | `1.48 ms` | `95%` | `4.99 ms` | `3.20 ms` |
+| **6X `50%`** | Auto | `84.9 / 55.9` | `507.7 / 356.5` | `2.81 ms` | `0.19 ms` | `1.19 ms` | `95%` | `3.66 ms` | `3.70 ms` |
+| **5X `100%`** | Aggressive | `84.6 / 72.7` | `422.9 / 305.9` | `3.27 ms` | `0.16 ms` | `1.75 ms` | `96%` | **`7.32 ms`** | **`1.80 ms`** |
+| **5X `75%`** | Aggressive | `85.9 / 63.7` | `428.7 / 268.3` | `3.73 ms` | `0.21 ms` | `1.39 ms` | `95%` | **`7.05 ms`** | **`1.87 ms`** |
+| **5X `50%`** | Aggressive | `88.0 / 59.6` | `438.1 / 264.3` | `3.78 ms` | `0.20 ms` | `1.14 ms` | `96%` | **`6.63 ms`** | **`1.84 ms`** |
+| **6X `100%`** | Aggressive | `82.1 / 70.1` | `491.9 / 342.2` | `2.92 ms` | `0.14 ms` | `1.83 ms` | `95%` | **`7.63 ms`** | **`1.84 ms`** |
+| **6X `75%`** | Aggressive | `83.6 / 49.1` | `497.6 / 318.0` | `3.14 ms` | `0.20 ms` | `1.46 ms` | `95%` | **`7.17 ms`** | **`1.95 ms`** |
+| **6X `50%`** | Aggressive | `84.8 / 52.7` | `504.6 / 305.0` | `3.28 ms` | `0.20 ms` | `1.17 ms` | `94%` | **`7.05 ms`** | **`1.92 ms`** |
+
+*\*Short `~3 s` hot-swap window immediately following a live scale transition includes `Auto` warmup/re-settling.*
+
+---
+
+## 0B. *Cyberpunk 2077* — Auto FSR 3.1 → MLFG 4.0.2 (`HUDLess=YES`) + Native Anti-Lag 2 Zero-Conflict (`RX 7800 XT`, `1440p @ 240 Hz`)
+
+*Measured with: NoExcuse-FG `v1.6.0` (`UpgradeFsr31=1`, in-game **FSR 3.1 FG** auto-upgraded to FSR 4.0.2 MLFG + `2×–6×` MFG with real `HUDLess=YES`). **System:** AMD Radeon RX 7800 XT (`Adrenalin 26.12.1`) · Ryzen 7 7800X3D · 32 GB RAM · Windows 11 (26300). **Render:** `1506×847 → 2560×1440` (`FSR 4 Balanced 59%`), `RT=ON`, `Tex=High`, `Shadows=High`, `VolFog=Ultra`, `Async=ON`, `HUDLess=YES`, `Anti-Lag 2=ACTIVE(0x0C)`, `VRR Cap=OFF`.*
+
+> [!NOTE]
+> **Zero-Conflict Verification:** Across every single Cyberpunk 2077 run below, `NoExcuse-QC (QueueCut)` automatically detected Native AMD Anti-Lag 2 and stayed strictly locked off (`Path=NativeAL2 | Active=0% | Input-Shift(slp)=0.00ms`).
+
+### A. Full `2X–6X` × `NeuralScale` (`100%` / `75%` / `50%`) Static-Scene Matrix (`Depth=ON`, `Guard=OFF`)
+
+| Mode & Scale | Base Avg / 1% Low | Out Avg / 1% Low | Out P99 | Jitter | MLFG GPU | GPU% | VRAM MB | QueueCut State |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **2X `100%`** | `66.6 / 59.1` | `133.2 / 123.3` | `8.11 ms` | `0.27 ms` | `2.01 ms` | `92%` | `8937` | `NativeAL2 (0%)` |
+| **2X `75%`** | `68.0 / 61.6` | `136.3 / 120.0` | `8.33 ms` | `0.25 ms` | `1.60 ms` | `93%` | `8872` | `NativeAL2 (0%)` |
+| **2X `50%`** | `68.9 / 62.8` | `137.9 / 109.5` | `9.13 ms` | `0.31 ms` | **`1.30 ms`** | `93%` | `8872` | `NativeAL2 (0%)` |
+| **3X `100%`** | `64.8 / 59.0` | `193.9 / 162.1` | `6.17 ms` | `0.25 ms` | `2.08 ms` | `93%` | `8936` | `NativeAL2 (0%)` |
+| **3X `75%`** | `64.0 / 57.6` | `192.4 / 170.7` | `5.86 ms` | `0.23 ms` | `1.70 ms` | `93%` | `8872` | `NativeAL2 (0%)` |
+| **3X `50%`** | `67.3 / 60.4` | `201.4 / 173.6` | `5.76 ms` | `0.21 ms` | **`1.44 ms`** | `94%` | `8872` | `NativeAL2 (0%)` |
+| **4X `100%`** | `63.2 / 56.3` | `251.3 / 193.2` | `5.18 ms` | `0.25 ms` | `2.10 ms` | `93%` | `8936` | `NativeAL2 (0%)` |
+| **4X `75%`** | `61.4 / 53.7` | `245.6 / 174.0` | `5.75 ms` | `0.29 ms` | `1.68 ms` | `91%` | `8872` | `NativeAL2 (0%)` |
+| **4X `50%`** | `65.8 / 58.4` | `263.0 / 217.0` | `4.61 ms` | **`0.18 ms`** | **`1.46 ms`** | `93%` | `8872` | `NativeAL2 (0%)` |
+| **5X `100%`** | `60.5 / 51.5` | `300.3 / 164.7` | `6.07 ms` | `0.31 ms` | `2.16 ms` | `91%` | `8872` | `NativeAL2 (0%)` |
+| **5X `75%`** | `59.9 / 53.0` | `300.9 / 246.1` | `4.06 ms` | `0.21 ms` | `1.69 ms` | `91%` | `8872` | `NativeAL2 (0%)` |
+| **5X `50%`** | `63.5 / 55.8` | `316.8 / 234.4` | `4.27 ms` | `0.23 ms` | **`1.50 ms`** | `92%` | `8872` | `NativeAL2 (0%)` |
+| **6X `100%`** | `58.0 / 38.7` | `346.7 / 242.3` | `4.13 ms` | `0.25 ms` | `2.15 ms` | `90%` | `8872` | `NativeAL2 (0%)` |
+| **6X `75%`** | `59.2 / 51.3` | `355.0 / 221.3` | `4.52 ms` | `0.27 ms` | `1.85 ms` | `90%` | `8872` | `NativeAL2 (0%)` |
+| **6X `50%`** | `61.0 / 43.8` | **`363.6 / 235.8`** | `4.24 ms` | `0.27 ms` | **`1.46 ms`** | `91%` | `8872` | `NativeAL2 (0%)` |
+
+*Sustained `22.6 s` `MLFG 4X` (`Scale=50%`, `Depth=ON`, `Guard=OFF`): **`63.4 Base → 253.6 Out FPS`** (`207.3` Out 1% Low, `0.25 ms` jitter, **`1.39 ms`** MLFG GPU, `91%` GPU, `QueueCut=NativeAL2 (0%)`).*
+
+### B. `2X–6X` Static-Scene with Both Artifact Guards Enabled (`Depth=ON`, `Guard=ON`, `NeuralScale=100%`)
+
+| Mode (`Depth=ON, Guard=ON`) | Base Avg / 1% Low | Out Avg / 1% Low | Out P99 | Jitter | MLFG GPU | GPU% | VRAM MB | QueueCut State |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **MLFG 2X** | `64.4 / 58.5` | `129.1 / 120.3` | `8.31 ms` | `0.19 ms` | `2.07 ms` | `94%` | `8793` | `NativeAL2 (0%)` |
+| **MLFG 3X** | `61.0 / 56.1` | `183.4 / 163.3` | `6.12 ms` | `0.24 ms` | `2.21 ms` | `93%` | `8792` | `NativeAL2 (0%)` |
+| **MLFG 4X** | `60.1 / 50.9` | `239.5 / 202.0` | `4.95 ms` | `0.23 ms` | `2.24 ms` | `92%` | `8792` | `NativeAL2 (0%)` |
+| **MLFG 5X** | `60.9 / 54.8` | `304.8 / 246.6` | `4.06 ms` | **`0.17 ms`** | `2.36 ms` | `93%` | `8768` | `NativeAL2 (0%)` |
+| **MLFG 6X** | `60.4 / 54.8` | **`362.3 / 255.3`** | `3.92 ms` | `0.22 ms` | `2.36 ms` | `92%` | `8768` | `NativeAL2 (0%)` |
+
+*Comparing `Guard=OFF` vs `Guard=ON` at `100%` (`HUDLess=YES`, `Depth=ON`): Halo Guard adds only **`+0.06–0.21 ms`** (`2.01→2.07 ms` at `2×`, `2.15→2.36 ms` at `6×`) with zero HUD ghosting.*
+
+---
+
+## 0C. *Crimson Desert* — `2X–6X` × `NeuralScale` (`100%` / `75%` / `50%`) + Native Anti-Lag 2 (`RX 7800 XT`, `1440p @ 240 Hz`)
+
+*Measured with: NoExcuse-FG `v1.6.0` (`F7` manual benchmark). **System:** AMD Radeon RX 7800 XT (`Adrenalin 26.12.1`) · Ryzen 7 7800X3D · 32 GB RAM · Windows 11 (26300). **Render:** `1704×960 → 2560×1440` (`Quality 1.50× / 67%`), `Async=OFF`, `HUDLess=YES`, `Anti-Lag 2=ACTIVE(0x0C)`, `Depth=ON`, `Guard=OFF`, `AntiGhost=OFF`, `VRR Cap=OFF`.*
+
+| Mode & Scale | Base Avg / 1% Low | Out Avg / 1% Low / 0.1% | Out P99 | Jitter | MLFG GPU | GPU% | VRAM MB | QueueCut State |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **2X `100%`** | `59.1 / 55.4` | `118.4 / 108.7 / 88.8` | `9.20 ms` | `0.27 ms` | `1.76 ms` | `100%` | `7007` | `NativeAL2 (0%)` |
+| **2X `75%`** | `60.4 / 55.8` | `120.8 / 112.8 / 90.8` | `8.86 ms` | `0.24 ms` | `1.32 ms` | `100%` | `7007` | `NativeAL2 (0%)` |
+| **2X `50%`** | `61.5 / 56.8` | `123.3 / 114.5 / 109.4` | `8.73 ms` | `0.20 ms` | **`1.01 ms`** | `100%` | `7011` | `NativeAL2 (0%)` |
+| **3X `100%`** | `57.7 / 53.3` | `173.3 / 154.6 / 141.1` | `6.47 ms` | `0.16 ms` | `1.89 ms` | `100%` | `7007` | `NativeAL2 (0%)` |
+| **3X `75%`** | `58.9 / 54.9` | `176.2 / 157.4 / 111.3` | `6.35 ms` | `0.17 ms` | `1.43 ms` | `100%` | `7007` | `NativeAL2 (0%)` |
+| **3X `50%`** | `59.8 / 54.9` | `179.8 / 161.5 / 146.8` | `6.19 ms` | `0.15 ms` | **`1.19 ms`** | `100%` | `7012` | `NativeAL2 (0%)` |
+| **4X `100%`** | `56.8 / 52.3` | `227.3 / 205.8 / 176.3` | `4.86 ms` | **`0.10 ms`** | `1.98 ms` | `99%` | `7007` | `NativeAL2 (0%)` |
+| **4X `75%`** | `58.3 / 53.9` | `232.9 / 210.6 / 165.9` | `4.75 ms` | **`0.10 ms`** | `1.49 ms` | `99%` | `7008` | `NativeAL2 (0%)` |
+| **4X `50%`** | `59.3 / 55.2` | **`237.6 / 219.1 / 184.1`** | `4.56 ms` | **`0.10 ms`** | **`1.27 ms`** | `99%` | `7011` | `NativeAL2 (0%)` |
+| **5X `100%`** | `56.2 / 52.6` | `281.2 / 252.8 / 232.6` | `3.96 ms` | **`0.09 ms`** | `2.07 ms` | `99%` | `7007` | `NativeAL2 (0%)` |
+| **5X `75%`** | `57.5 / 52.8` | `287.1 / 248.4 / 196.4` | `4.03 ms` | **`0.10 ms`** | `1.55 ms` | `99%` | `7008` | `NativeAL2 (0%)` |
+| **5X `50%`** | `58.3 / 54.5` | **`291.6 / 266.3 / 248.5`** | `3.76 ms` | **`0.08 ms`** | **`1.33 ms`** | `99%` | `7011` | `NativeAL2 (0%)` |
+| **6X `100%`** | `55.2 / 51.3` | `331.4 / 295.6 / 205.9` | `3.38 ms` | **`0.10 ms`** | `2.14 ms` | `99%` | `7007` | `NativeAL2 (0%)` |
+| **6X `75%`** | `56.6 / 53.3` | `339.3 / 291.1 / 187.5` | `3.44 ms` | `0.11 ms` | `1.68 ms` | `99%` | `7006` | `NativeAL2 (0%)` |
+| **6X `50%`** | `57.4 / 53.3` | **`344.7 / 292.4 / 188.2`** | `3.42 ms` | `0.12 ms` | **`1.43 ms`** | `99%` | `7011` | `NativeAL2 (0%)` |
+
+*Sustained `99–100%` GPU utilization across all 15 configurations (`0.08–0.12 ms` jitter at `4×–6×`), with `QueueCut` cleanly yielding to Native Anti-Lag 2 (`Active=0%`, `slp=0.00 ms`).*
 
 ---
 
@@ -165,13 +311,13 @@ Measured on physical **AMD Radeon RX 6800** in *Cyberpunk 2077* (`2560×1440 @ 2
 
 ---
 
-## 4. Synthetic DX12, OptiScaler/DLSSG & Zero-Touch Verification Suite (`v1.5.7.1` – `v1.5.8`)
-*Measured with: NoExcuse-FG `v1.5.7.1` (17-case baseline), `v1.5.7.6` (`CASE 18`), `v1.5.7.9–v1.5.8` (`CASE 19` + 4th suite `test_optiscaler_dlssg.exe`).*
+## 4. Synthetic DX12, OptiScaler/DLSSG & Zero-Touch Verification Suite (`v1.5.7.1` – `v1.6.0`)
+*Measured with: NoExcuse-FG `v1.5.7.1` (17-case baseline), `v1.5.7.6` (`CASE 18`), `v1.5.7.9–v1.5.8` (`CASE 19` + 4th suite `test_optiscaler_dlssg.exe`), `v1.5.9.6–v1.6.0` (`CASE 20–33`: static-zero HUDLess guard, `pass190_nohud_post`, `NoExcuse-QC` AL2 yield/Pxy/Fence regressions).*
 
 | Test Suite | Target Path | Result |
 | :--- | :--- | :--- |
-| `test_mfg_swapchain.exe` (`6×` + `ResizeBuffers` & RDNA 2 `FAST` HotSwap) | RDNA 3 & RDNA 2 (`RX 7800 XT`, **`v1.5.8`**) | **`ALL_TESTS_PASSED`** (`devRem=0x00000000`, `rc=0` on both RDNA 3 `6×` and RDNA 2 `FAST`) |
-| `test_cross_engine_stress.exe` (`19` isolated edge-case suites, **`v1.5.7.9–v1.5.8`**) | RDNA 3 & RDNA 2 | **`19/19 PASS`** (`0` crashes, `0` D3D12 errors; covers HDR10/scRGB, DRS, odd/ultrawide/>4K, `1080p @ 50%` fallback, broken HUDLess `6×`, GoT `6×`, standalone direct SwapChain `CASE16`, Depth-Aware `CASE17`, Hogwarts 8×2 `HUD-FIX` `CASE18`, Direct-SC `reset=1` double-Real `CASE19`) |
+| `test_mfg_swapchain.exe` (`6×` + `ResizeBuffers` & RDNA 2 `FAST` HotSwap) | RDNA 3 & RDNA 2 (`RX 7800 XT`, **`v1.6.0`**) | **`ALL_TESTS_PASSED`** (`devRem=0x00000000`, `rc=0` on both RDNA 3 `6×` and RDNA 2 `FAST`) |
+| `test_cross_engine_stress.exe` (`33` isolated edge-case suites, **`v1.6.0`**) | RDNA 3 & RDNA 2 | **`33/33 PASS`** (`0` crashes, `0` D3D12 errors; covers HDR10/scRGB, DRS, odd/ultrawide/>4K, `1080p @ 50%` fallback, broken/static-zero HUDLess `4×`/`6×`, GoT `6×`, standalone direct SwapChain `CASE16`, Depth-Aware `CASE17`, Hogwarts 8×2 `HUD-FIX` `CASE18`, Direct-SC `reset=1` double-Real `CASE19`, `pass190_nohud_post` & `NoExcuse-QC` `CASE29–33`) |
 | `test_optiscaler_dlssg.exe` (`36` checks, **`v1.5.8`**) | OptiScaler Plugin v3 + 14-export NVNGX DLSSG (`RX 7800 XT`) | **`36/36 PASS`** (`OPTISCALER_DLSSG_ALL_PASSED`, `devRem=0x00000000`; verifies `OptiPluginInit`, `NoExcuseFG_HasMenu` `1→0`, `2×`/`4×`/`6×` GPU readback, reset anti-leak, `640×360` render-res MV, `960×540`/`RGBA16F` copy guards, clean detach) |
 | Live OptiScaler Validation (*Crimson Desert*, **`v1.5.8`**) | `OptiScaler v10.0.0-pre1` (`FGInput/FGOutput=fsrfg`, `Provider=NoExcuse-FG`) | **`PASS`** (`5×: 46.3 Base → 231.6 Out FPS`, `subDt=4.28 ms`, `mlfgGpu=2.00 ms`, `17,000+` presents, live `3×`/`5×`/`6×` switches) |
 | Zero-Touch SteamStub & Adrenalin Integrity (`version.dll` & `dxgi.dll`) | Monolithic FFX (`amd_fidelityfx_dx12.dll`) | **`PASS`** (`k32GpaHook=1`, `k32Gpa=5`, `0` bytes altered in host DLL, `0` FG leaks, unload/reload rebind verified, `3/3` installer + `3/3` INI `Vice Sunset` migration cases) |

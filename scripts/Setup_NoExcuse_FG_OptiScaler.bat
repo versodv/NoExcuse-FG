@@ -55,7 +55,7 @@ if not exist "%~dp0OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" (
     ) else (
         > "%~dp0OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" (
             echo [Settings]
-            echo ConfigVersion=158
+            echo ConfigVersion=159
             echo FrameGenMode=AUTO
             echo FrameGenMultiplier=2
             echo AutoVrrCap=1
@@ -82,6 +82,7 @@ if not exist "%~dp0OptiScaler\custom\NoExcuse-FG\ffx_fg\rdna3_mlfg.ini" (
             echo DepthAwareMfg=0
             echo FgGuardMfg=0
             echo AntiGhostMfg=0
+            echo QueueCut=Auto
         )
         echo   - Created default rdna3_mlfg.ini ^(Auto-HUDLess Guard enabled^) [OK]
     )

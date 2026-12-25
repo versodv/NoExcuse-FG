@@ -390,7 +390,7 @@ private:
 };
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 672;
+static constexpr UINT OVERLAY_MAX_H = 800;
 static_assert(ModernOverlayCanvas::MAX_W == (int)OVERLAY_MAX_W && ModernOverlayCanvas::MAX_H == (int)OVERLAY_MAX_H,
               "ModernOverlayCanvas MAX_W/MAX_H must match OVERLAY_MAX_W/OVERLAY_MAX_H");
 static constexpr UINT OVERLAY_POS_X = 24;
@@ -417,6 +417,7 @@ struct OverlaySettings {
     bool depthAware   = false;         // false=v1.5.6 default, true=opt-in Z-buffer Depth-Aware (cheap)
     bool fgGuard      = false;         // false=v1.5.6 default, true=opt-in Head/Whip FG Protection
     bool antiGhost    = false;         // false=off (0.00ms), true=opt-in 2X-6X rotor/hair anti-ghosting
+    int  llMode       = 1;             // NoExcuse-QC (QueueCut): 0=Off, 1=Auto (default, AL2-absent only), 2=Conservative, 3=Aggressive
 };
 
 struct OverlayCB {
@@ -661,7 +662,7 @@ public:
         HWND gameHwnd, OverlaySettings& cfg, int detectedMonHz,
         bool* outToggleBench = nullptr, bool telemetryEnabled = true, bool* outCollectLog = nullptr,
         int backendArchGen = 0, int activeRdna2Int8 = -1, int activeNeuralScalePct = 0,
-        bool disableF9F10QuickSwitch = false)
+        bool disableF9F10QuickSwitch = false, bool al2Detected = false)
     {
         if (outToggleBench) *outToggleBench = false;
         if (outCollectLog)  *outCollectLog = false;
@@ -735,6 +736,8 @@ public:
             if (m_menuOpen) {
                 commitTyping(changed);
                 m_menuOpen = false;
+                m_qcDropdownOpen = false;
+                m_qcDropdownHover = -1;
                 OverlayInputBlocker::instance().setBlocking(false, m_menuVk);
             } else {
                 m_menuOpen = true;
@@ -782,19 +785,23 @@ public:
 
         if (m_menuOpen && !menuJustOpened) {
             probeSrMenu();
-            const int srCount       = getSrMenuRowCount();
+            const int srCount         = getSrMenuRowCount();
             const int depthRowIdx     = canLiveScale ? 4 : 3;
             const int fgGuardRowIdx   = canLiveScale ? 5 : 4;
             const int antiGhostRowIdx = fgGuardRowIdx + 1;
-            const int srRowBase       = antiGhostRowIdx + 1;
-            const int themeRowIdx   = srRowBase + srCount;
-            const int numRowsNav    = themeRowIdx + 1;
+            const int qcRowIdx        = antiGhostRowIdx + 1;
+            const int srRowBase       = qcRowIdx + 1;
+            const int themeRowIdx     = srRowBase + srCount;
+            const int numRowsNav      = themeRowIdx + 1;
 
-            // Live mouse hover tracking for generic SR rows, multiplier EFF/SET badge, and header backend badge
+            // Live mouse hover tracking for generic SR rows, QueueCut row, multiplier EFF/SET badge, and header backend badge
             m_srHoverRow = -1;
             m_srHoverSub = -1;
             m_multHover = false;
             m_hdrBadgeHover = false;
+            m_qcHover = false;
+            m_qcDropdownOpen = false;
+            m_qcDropdownHover = -1;
             if (gameHwnd && m_hasModernHitMap) {
                 POINT hpt{};
                 if (GetCursorPos(&hpt) && ScreenToClient(gameHwnd, &hpt)) {
@@ -817,18 +824,23 @@ public:
                             if (rh.toggleRow.hit(hlx, hly))  { m_srHoverRow = r; m_srHoverSub = 0; }
                         }
                     }
+                    m_qcHover       = m_hitMap.qcRow.hit(hlx, hly);
                     m_multHover     = m_hitMap.multBadge.hit(hlx, hly);
                     m_hdrBadgeHover = m_hitMap.hdrBadge.hit(hlx, hly);
                 }
             }
             if (m_selectedRow >= numRowsNav) m_selectedRow = 0;
-            if (rising(VK_UP, m_prevUp)) {
-                commitTyping(changed);
-                m_selectedRow = (m_selectedRow + numRowsNav - 1) % numRowsNav;
-            }
-            if (rising(VK_DOWN, m_prevDown)) {
-                commitTyping(changed);
-                m_selectedRow = (m_selectedRow + 1) % numRowsNav;
+            const bool trigUp   = rising(VK_UP,   m_prevUp);
+            const bool trigDown = rising(VK_DOWN, m_prevDown);
+            {
+                if (trigUp) {
+                    commitTyping(changed);
+                    m_selectedRow = (m_selectedRow + numRowsNav - 1) % numRowsNav;
+                }
+                if (trigDown) {
+                    commitTyping(changed);
+                    m_selectedRow = (m_selectedRow + 1) % numRowsNav;
+                }
             }
 
             bool trigLeft   = rising(VK_LEFT,    m_prevLeft);
@@ -918,6 +930,19 @@ public:
                             m_selectedRow = antiGhostRowIdx;
                             cfg.antiGhost = !cfg.antiGhost;
                             changed = true; handled = true;
+                        }
+                        if (!handled && m_hitMap.qcRow.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = qcRowIdx;
+                            if (!al2Detected) {
+                                for (int i = 0; i < 4; ++i) {
+                                    if (m_hitMap.qcPill[i].hit(lx, ly)) {
+                                        if (cfg.llMode != i) { cfg.llMode = i; changed = true; }
+                                        break;
+                                    }
+                                }
+                            }
+                            handled = true;
                         }
                         if (!handled) {
                             const int hitSrCount = std::clamp(m_hitMap.srRowCount, 0, NE_SR_MENU_MAX_ROWS);
@@ -1232,6 +1257,20 @@ public:
                 } else if (pressedDigit == 1) {
                     if (!cfg.antiGhost) { cfg.antiGhost = true; changed = true; }
                 }
+            } else if (m_selectedRow == qcRowIdx) {
+                // Dedicated live QueueCut selector (STRICTLY locked Off & unmodifiable while Anti-Lag 2 is active!)
+                if (!al2Detected) {
+                    const int curQc = std::clamp(cfg.llMode, 0, 3);
+                    if (trigLeft) {
+                        cfg.llMode = (curQc + 3) % 4;
+                        changed = true;
+                    } else if (trigRight || trigEnter) {
+                        cfg.llMode = (curQc + 1) % 4;
+                        changed = true;
+                    } else if (pressedDigit >= 0 && pressedDigit <= 3) {
+                        if (cfg.llMode != pressedDigit) { cfg.llMode = pressedDigit; changed = true; }
+                    }
+                }
             } else if (srCount > 0 && m_selectedRow >= srRowBase && m_selectedRow < srRowBase + srCount) {
                 const int rIdx = m_selectedRow - srRowBase;
                 bool wantToast = false;
@@ -1295,7 +1334,14 @@ public:
         int activeNeuralScalePct = 0,
         int knownTransferFunc = -1,
         int hudStatus = 0,
-        D3D12_RESOURCE_STATES bbEntryState = D3D12_RESOURCE_STATE_PRESENT)
+        D3D12_RESOURCE_STATES bbEntryState = D3D12_RESOURCE_STATE_PRESENT,
+        bool llActive = false,
+        int llAutoProfile = 2,
+        float llRenderLatMs = 0.0f,
+        bool llYieldedNative = false,
+        int llPath = 0,
+        float llSleepMs = 0.0f,
+        bool al2Detected = false)
     {
         auto restoreBbIfEarlyExit = [&]() {
             if (cl && backBuffer && bbEntryState != D3D12_RESOURCE_STATE_PRESENT) {
@@ -1334,12 +1380,13 @@ public:
         const bool compact = !m_menuOpen;
         const int  themeIdx = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
         probeSrMenu();
-        const int  srCount       = getSrMenuRowCount();
+        const int  srCount         = getSrMenuRowCount();
         const int  depthRowIdx     = canLiveScale ? 4 : 3;
         const int  fgGuardRowIdx   = canLiveScale ? 5 : 4;
         const int  antiGhostRowIdx = fgGuardRowIdx + 1;
-        const int  srRowBase       = antiGhostRowIdx + 1;
-        const int  themeRowIdx   = srRowBase + srCount;
+        const int  qcRowIdx        = antiGhostRowIdx + 1;
+        const int  srRowBase       = qcRowIdx + 1;
+        const int  themeRowIdx     = srRowBase + srCount;
         UINT pw = compact
             ? ((showLogToast || showBenchToast || showPackMissingToast || showLiveProfToast) ? 448u
               : (benchRec ? 416u
@@ -1418,6 +1465,17 @@ public:
             mp.depthAware = cfg.depthAware;
             mp.fgGuard = cfg.fgGuard;
             mp.antiGhost = cfg.antiGhost;
+            mp.llMode = cfg.llMode;
+            mp.al2Detected = al2Detected;
+            mp.llActive = llActive;
+            mp.llYieldedNative = llYieldedNative;
+            mp.llPath = llPath;
+            mp.llAutoProfile = llAutoProfile;
+            mp.llRenderLatMs = llRenderLatMs;
+            mp.llSleepMs = llSleepMs;
+            mp.qcHover = m_menuOpen && m_qcHover;
+            mp.llDropdownOpen = m_menuOpen && m_qcDropdownOpen;
+            mp.llDropdownHover = (m_menuOpen && m_qcDropdownOpen) ? m_qcDropdownHover : -1;
             mp.srRowCount = 0;
             for (int r = 0; r < srCount && r < NE_SR_MENU_MAX_ROWS; ++r) {
                 const int hoverSub = (m_menuOpen && m_srHoverRow == r) ? m_srHoverSub : -1;
@@ -1684,6 +1742,15 @@ public:
             } else if (m_selectedRow == antiGhostRowIdx) {
                 snprintf(line, sizeof(line), "[L/R/ENTER] ANTI-GHOST: [%s]  (2X-6X ROTOR + HAIR)", cfg.antiGhost ? "ON" : "OFF");
                 writeRow(cb, 10u + rOff, line);
+            } else if (m_selectedRow == qcRowIdx) {
+                if (al2Detected) {
+                    writeRow(cb, 10u + rOff, "QUEUECUT: [OFF]  (AL2 ACTIVE - LOCKED)");
+                } else {
+                    const char* qcLbl = (cfg.llMode == 0) ? "OFF"
+                        : ((cfg.llMode == 2) ? "CONS" : ((cfg.llMode == 3) ? "AGGR" : "AUTO"));
+                    snprintf(line, sizeof(line), "[L/R/0-3] QUEUECUT: [%s]  (0:OFF 1:AUTO 2:CONS 3:AGGR)", qcLbl);
+                    writeRow(cb, 10u + rOff, line);
+                }
             } else if (srCount > 0 && m_selectedRow >= srRowBase && m_selectedRow < srRowBase + srCount) {
                 NoExcuseMenuRowV1 srRow{};
                 if (getSrMenuRow(m_selectedRow - srRowBase, -1, srRow)) {
@@ -1893,6 +1960,9 @@ private:
     int                m_srHoverSub = -1;
     bool               m_multHover = false;
     bool               m_hdrBadgeHover = false;
+    bool               m_qcHover = false;
+    bool               m_qcDropdownOpen = false;
+    int                m_qcDropdownHover = -1;
     PFN_SrMenuGetCount m_pSrMenuGetCount = nullptr;
     PFN_SrMenuGetRow   m_pSrMenuGetRow = nullptr;
     PFN_SrMenuAction   m_pSrMenuAction = nullptr;
@@ -2094,7 +2164,13 @@ private:
             ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)) | ((uint64_t)(p.antiGhost ? 32768 : 0)) |
             ((uint64_t)(p.multHover ? 1 : 0) << 19) |
             ((uint64_t)(p.hdrBadgeHover ? 1 : 0) << 20) | ((uint64_t)(p.isRdna4 ? 1 : 0) << 21) |
-            ((uint64_t)(p.themeSync ? 1 : 0) << 22));
+            ((uint64_t)(p.themeSync ? 1 : 0) << 22) | ((uint64_t)(p.llActive ? 1 : 0) << 23) |
+            ((uint64_t)(p.llDropdownOpen ? 1 : 0) << 24) | ((uint64_t)(p.llYieldedNative ? 1 : 0) << 25) |
+            ((uint64_t)(p.al2Detected ? 1 : 0) << 26) | ((uint64_t)(p.qcHover ? 1 : 0) << 27));
+        mix((uint64_t)p.llMode);
+        mix((uint64_t)p.llPath);
+        mix((uint64_t)p.llAutoProfile);
+        mix((uint64_t)(p.llDropdownHover + 2));
         mix((uint64_t)p.srRowCount);
         mix((uint64_t)p.srHoverRow);
         mix((uint64_t)p.srHoverSub);
