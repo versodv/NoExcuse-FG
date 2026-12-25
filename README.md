@@ -46,19 +46,19 @@
 ## Supported Games & Requirements
 
 - **DirectX 12 + Native FSR 3.1+ Frame Generation (FidelityFX API):** Standalone mode requires a **DX12** game with native AMD FSR 3.1+ Frame Generation (`amd_fidelityfx_framegeneration_dx12.dll`, `amd_fidelityfx_dx12.dll`, or `amd_fidelityfx_loader_dx12.dll`).
-- **Enable Frame Generation In-Game:** The in-game `[Home]` menu and `PageUp` HUD only activate after **FSR Frame Generation** is turned on in the game's graphics settings.
+- **Enable Frame Generation In-Game (Prefer FSR 3.1 FG when both FSR 3.1 & FSR 4 are listed):** The in-game `[Home]` menu and `PageUp` HUD only activate after **FSR Frame Generation** is turned on in the game's graphics settings. In games that offer both **FSR 3.1 FG** and **FSR 4 FG** (e.g., *Cyberpunk 2077*), select **FSR 3.1 Frame Generation** — NoExcuse-FG automatically upgrades it to full **FSR 4.0.2 MLFG + `2×–6×` MFG** (`UpgradeFsr31=1`) while preserving the game's native `HUDLess` pipeline for razor-sharp UI with zero HUD ghosting!
 - **DLSS-Only / Legacy FSR 3.0 Games:** Games without native FSR 3.1+ FG (or games that default to DX11) require **DX12** (e.g., `-dx12`) and **OptiScaler** to bridge DLSS/FSR inputs to NoExcuse-FG.
 
 ## Quick Install (3 Steps — No Technical Setup)
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
 
-1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.9.3-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
+1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.9.7-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
 2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
    - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer automatically locates your official AMD FSR 4.0.2 DLL (or guides you to download the official AMD FidelityFX SDK) and prepares your local shader cache once.
    - **Game setup:** Pick your game from the detected list (Steam, Epic, GOG, Xbox, or any folder). Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
    - **Adrenalin FSR 4 Upscaler Preserved:** Single-DLL FSR 3.1 games use Zero-Touch mode so AMD Adrenalin's native FSR 4 Upscaler upgrade keeps working alongside NoExcuse Frame Generation.
-3. **Play:** Launch your game, turn on **FSR Frame Generation** in the game's graphics settings, and press **`Home`** to control everything live!
+3. **Play:** Launch your game, turn on **FSR 3.1 Frame Generation** in the game's graphics settings (even in games that also list FSR 4 FG such as *Cyberpunk 2077* — NoExcuse-FG automatically upgrades FSR 3.1 FG to **FSR 4.0.2 MLFG + `2×–6×` MFG** with full native `HUDLess` UI protection), and press **`Home`** to control everything live!
 
 ---
 
@@ -161,7 +161,7 @@ Only games and GPUs backed by real test logs are listed as **Tested**:
 
 | Game | Tested GPUs | Working Modes | Verified Highlights (`1440p` @ 240 Hz) |
 | :--- | :--- | :---: | :--- |
-| **Cyberpunk 2077** | RX 7800 XT, RX 6800, RX 6700 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, RT ON, `0` crashes across `81,427` presents, `283–330 FPS @ 6×` (`1.44–2.30 ms`, `0.15–0.19 ms` jitter) on RX 7800 XT; `398 FPS @ 6×` (`FAST 50%`) on RX 6800 |
+| **Cyberpunk 2077** | RX 7800 XT, RX 6800, RX 6700 XT | `Auto / 2×–6×` | Select **FSR 3.1 FG** in-game (`v1.5.9.7+` auto-upgrades to FSR 4.0.2 MLFG + real `HUDLess=YES`, zero HUD ghosting); Anti-Lag 2 ON, RT ON, `0` crashes across `81,427` presents, `283–330 FPS @ 6×` (`1.44–2.30 ms`, `0.15–0.19 ms` jitter) on RX 7800 XT; `398 FPS @ 6×` (`FAST 50%`) on RX 6800 |
 | **The Witcher 3: Wild Hunt** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `VRR=OFF`, `0` stalls across `34,629` presents, `446 FPS @ 6×` (`0.24 ms` jitter) |
 | **Pragmata** | RX 7800 XT | `Auto / 2×–6×` | HDR10 PQ, `0` crashes across `74,949` presents, **`532–576 FPS @ 6×`** (`0.82–1.64 ms`, `0.08–0.10 ms` jitter) |
 | **Ghost of Tsushima** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `HUDLess=YES`, `5×/6×` pacing verified |
