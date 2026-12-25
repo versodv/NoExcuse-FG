@@ -27,6 +27,7 @@
 #include "zero_touch_proxy.h"
 #include "mfg_overlay.h"
 #include "mfg_telemetry.h"
+#include "noexcuse_qc.h"
 
 struct FfxCreateSCForHwnd {
     ffxCreateContextDescHeader       header;
@@ -2688,6 +2689,788 @@ static int case_static_exact_zero_hudless_autodetach_4x() {
     return (presentFailed || FAILED(devRem) || !detached || !hudlessNo) ? 36 : 0;
 }
 
+// =========================================================================
+// CASE 29: NoExcuse-QC (QueueCut) Anti-Lag 2 Interception, Delag Bypass & Mode Switching
+// Verifies on real DX12 hardware (gameQueue + ID3D12Fence):
+//   - Vtable[3] hook on IAmdExtAntiLagApi cleanly disables AMD Delag (eMode=2)
+//   - Game per-frame UpdateAntiLagState(nullptr) & MarkEndOfFrameRendering (0x20)
+//     are handled by NoExcuse-QC (0 passthrough ticks to AMD while active)
+//   - Auto (default), Conservative, Aggressive live transitions + Off passthrough
+//   - Slew-limited pacing, VRR coordination, GPU fence latency tracking & clean vtable restore
+// =========================================================================
+struct IMockAntiLagApi : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE UpdateAntiLagState(void* pData) = 0;
+};
+
+struct MockAntiLagApi : IMockAntiLagApi {
+    HRESULT STDMETHODCALLTYPE UpdateAntiLagState(void* pData) override {
+        if (pData == nullptr) {
+            nullTicks.fetch_add(1, std::memory_order_relaxed);
+            return S_OK;
+        }
+        const uint32_t sz = *(const uint32_t*)pData;
+        const uint32_t ver = *((const uint32_t*)pData + 1);
+        if (ver == 1u && sz >= sizeof(mfg::Al2ApiDataV1)) {
+            const auto* v1 = reinterpret_cast<const mfg::Al2ApiDataV1*>(pData);
+            if (v1->eMode == 2u) disableCalls.fetch_add(1, std::memory_order_relaxed);
+            else if (v1->eMode == 1u) enableCalls.fetch_add(1, std::memory_order_relaxed);
+        } else if (ver == 2u && sz >= sizeof(mfg::Al2ApiDataV2)) {
+            v2Calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    std::atomic<int> nullTicks{0};
+    std::atomic<int> disableCalls{0};
+    std::atomic<int> enableCalls{0};
+    std::atomic<int> v2Calls{0};
+};
+
+static HRESULT invokeAl2Vtable(IMockAntiLagApi* volatile api, void* pData) {
+    // True indirect COM vtable[3] dispatch (matches in-game IAmdExtAntiLagApi::UpdateAntiLagState)
+    IMockAntiLagApi* p = api;
+    using PfnUpdate = HRESULT (STDMETHODCALLTYPE*)(void*, void*);
+    void** vt = *(void***)p;
+    return reinterpret_cast<PfnUpdate>(vt[3])(p, pData);
+}
+
+static int case_noexcuse_qc_al2_interception_and_modes() {
+    GpuEnv env;
+    if (!env.init(1280, 720)) return 99;
+
+    MockAntiLagApi mockApi;
+    IMockAntiLagApi* api = &mockApi;
+    void* origVt3 = (*(void***)api)[3];
+
+    mfg::NoExcuseQC qc;
+    qc.init(nullptr, mfg::QC_MODE_AUTO);
+    const bool attached = qc.attachExt(api, true);
+    const bool lazyUnarmedBeforeTick = !qc.amdDelagBypassed.load() && (mockApi.disableCalls.load() == 0);
+
+    // Simulate 30 frames across Auto (10, nullptr ticks) -> Conservative (10, v2 0x10 ticks) -> Aggressive (10, nullptr ticks)
+    mfg::Al2ApiDataV2 eofPkt{};
+    eofPkt.uiSize = sizeof(mfg::Al2ApiDataV2);
+    eofPkt.uiVersion = 2u;
+    eofPkt.flags = mfg::NoExcuseQC::kFlagEndOfFrame;
+
+    mfg::Al2ApiDataV2 inV2Pkt{};
+    inV2Pkt.uiSize = sizeof(mfg::Al2ApiDataV2);
+    inV2Pkt.uiVersion = 2u;
+    inV2Pkt.flags = mfg::NoExcuseQC::kFlagInputIdx;
+
+    for (int f = 0; f < 30; ++f) {
+        if (f == 10) qc.setMode(mfg::QC_MODE_CONSERVATIVE);
+        if (f == 20) qc.setMode(mfg::QC_MODE_AGGRESSIVE);
+
+        if (f >= 10 && f < 20) invokeAl2Vtable(api, &inV2Pkt); // v2(0x10) input tick
+        else invokeAl2Vtable(api, nullptr);                   // v1(nullptr) input tick
+        Sleep(2);                                             // Simulated CPU simulation/record time
+        invokeAl2Vtable(api, &eofPkt);                        // Game MarkEndOfFrameRendering
+        qc.onRealFrameSubmitted(env.cq, 94.0f, true, 0.0f, true, 6, false, 2.5f, 0, 0.0f, 0.0f, true);
+        Sleep(4);                                             // Simulated GPU pacing interval
+    }
+    Sleep(15); // let event-driven GPU fence watcher record final completion
+
+    const bool bypassedAfterTicks = qc.amdDelagBypassed.load();
+    const bool disabledAmdAfterTicks = (mockApi.disableCalls.load() >= 1);
+    const int amdNullWhileActive = mockApi.nullTicks.load();
+    const uint64_t qcTicks = qc.inputTickCount.load();
+    const uint64_t qcV2Ticks = qc.v2InputTickCount.load();
+    const uint64_t qcRends = qc.renderEndCount.load();
+    const uint64_t qcSubs  = qc.submitCount.load();
+    const float qcLatMs    = qc.liveRenderLatencyMs.load();
+
+    // Verify FFX-SC yield for BOTH Async=OFF and Async=ON: must immediately restore eMode=1 and forward nullptr ticks to Native AL2!
+    const int enBeforeYield = mockApi.enableCalls.load();
+    qc.setPipelineContext(true, false, false);
+    const bool yieldedSync = qc.yieldedToNativeAl2.load() &&
+                             (qc.activePath.load() == mfg::QC_PATH_NATIVE_AL2) &&
+                             !qc.amdDelagBypassed.load() && !qc.liveActive.load() &&
+                             (mockApi.enableCalls.load() > enBeforeYield);
+    invokeAl2Vtable(api, nullptr);
+    const int amdNullWhileYieldedSync = mockApi.nullTicks.load();
+    // Switching mode while yielded in FFX-SC must NOT re-arm eMode=2 bypass
+    qc.setMode(mfg::QC_MODE_CONSERVATIVE);
+    const bool stayedYieldedOnModeSwitch = qc.yieldedToNativeAl2.load() && !qc.amdDelagBypassed.load();
+    // FFX-SC Async=ON (e.g. Cyberpunk 2077) MUST ALSO stay yielded to Native AL2!
+    qc.setPipelineContext(true, true, false);
+    invokeAl2Vtable(api, nullptr);
+    const bool yieldedAsyncOn = qc.yieldedToNativeAl2.load() &&
+                                (qc.activePath.load() == mfg::QC_PATH_NATIVE_AL2) &&
+                                !qc.amdDelagBypassed.load() && !qc.liveActive.load() &&
+                                (mockApi.nullTicks.load() == amdNullWhileYieldedSync + 1);
+    // Transitioning back to Direct-SC clears yield and re-arms GPU-fence path cleanly on next tick
+    qc.setPipelineContext(true, false, true);
+    invokeAl2Vtable(api, nullptr);
+    const bool rearmedOnDirect = !qc.yieldedToNativeAl2.load() &&
+                                 (qc.activePath.load() == mfg::QC_PATH_FENCE) &&
+                                 qc.amdDelagBypassed.load() && qc.liveActive.load();
+
+    // Switch to OFF -> must restore AMD Delag (eMode=1) and pass through nullptr ticks
+    const int enBeforeOff = mockApi.enableCalls.load();
+    qc.setMode(mfg::QC_MODE_OFF);
+    const bool restoredAmdOnOff = (mockApi.enableCalls.load() > enBeforeOff) && !qc.amdDelagBypassed.load();
+    const int nullBeforeOff = mockApi.nullTicks.load();
+    invokeAl2Vtable(api, nullptr);
+    invokeAl2Vtable(api, nullptr);
+    const int amdNullWhenOff = mockApi.nullTicks.load() - nullBeforeOff;
+
+    // Shutdown must restore original vtable[3] cleanly
+    qc.shutdown();
+    void* afterVt3 = (*(void***)&mockApi)[3];
+    const bool vtRestored = (afterVt3 == origVt3);
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    env.cleanup();
+
+    printf("[CASE29 noexcuse_qc_al2_interception_and_modes] attached=%d lazy=%d bypass=%d amdDis=%d amdNullActive=%d qcTicks=%llu v2Ticks=%llu qcRends=%llu qcSubs=%llu lat=%.2fms yieldSync=%d/%d/%d yieldAsync=%d rearmDirect=%d offRestore=%d amdNullOff=%d vtRestored=%d devRem=0x%08lX\n",
+           attached ? 1 : 0, lazyUnarmedBeforeTick ? 1 : 0, bypassedAfterTicks ? 1 : 0, disabledAmdAfterTicks ? 1 : 0, amdNullWhileActive,
+           (unsigned long long)qcTicks, (unsigned long long)qcV2Ticks, (unsigned long long)qcRends, (unsigned long long)qcSubs,
+           qcLatMs, yieldedSync ? 1 : 0, amdNullWhileYieldedSync, stayedYieldedOnModeSwitch ? 1 : 0,
+           yieldedAsyncOn ? 1 : 0, rearmedOnDirect ? 1 : 0,
+           restoredAmdOnOff ? 1 : 0, amdNullWhenOff, vtRestored ? 1 : 0, (unsigned long)devRem);
+
+    const bool ok = attached && lazyUnarmedBeforeTick && bypassedAfterTicks && disabledAmdAfterTicks &&
+                    (amdNullWhileActive == 0) && (qcTicks == 30) && (qcV2Ticks == 10) && (qcRends == 30) && (qcSubs == 30) &&
+                    (qcLatMs > 0.5f) && yieldedSync && (amdNullWhileYieldedSync == 1) && stayedYieldedOnModeSwitch &&
+                    yieldedAsyncOn && rearmedOnDirect && restoredAmdOnOff && (amdNullWhenOff == 2) &&
+                    vtRestored && SUCCEEDED(devRem);
+    return ok ? 0 : 29;
+}
+
+// =========================================================================
+// CASE 30: NoExcuse-QC Phase-Locked Low-Jitter GPU-Bound Regression (Crimson Desert 4X profile)
+// Simulates a fast CPU (4.0-5.5ms variable work) driving a 22.0ms GPU-bound DX12 queue (45.5 base FPS)
+// with real ID3D12CommandQueue::Wait + ID3D12Fence completion scheduling:
+//   - Proves sleep exceeds BOTH legacy 50% cap AND legacy 12ms hard cap (avgSleep > 14ms for 22ms GPU / 4.75ms CPU)
+//   - Proves phase-locked controller converges queue wait cleanly without limit-cycle oscillation
+//   - Proves zero double-sleep sawtooth after inFlight>1 clamp (steady-state wakeup jitter < 1.2ms)
+// =========================================================================
+static int case_noexcuse_qc_phase_locked_low_jitter() {
+    GpuEnv env;
+    if (!env.init(1280, 720)) return 99;
+
+    ID3D12Fence* simGpuFence = nullptr;
+    if (FAILED(env.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&simGpuFence))) || !simGpuFence) {
+        env.cleanup();
+        return 98;
+    }
+
+    LARGE_INTEGER qpcFreq{};
+    QueryPerformanceFrequency(&qpcFreq);
+    const double qpcMs = (double)qpcFreq.QuadPart / 1000.0;
+
+    struct SimGpuCtx {
+        ID3D12Fence* fence = nullptr;
+        double qpcMs = 1.0;
+        std::atomic<uint64_t> queuedSeq{0};
+        std::atomic<bool> stop{false};
+        int64_t submitQpc[64]{};
+    } simCtx;
+    simCtx.fence = simGpuFence;
+    simCtx.qpcMs = qpcMs;
+
+    HANDLE simThr = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+        auto* ctx = reinterpret_cast<SimGpuCtx*>(p);
+        uint64_t done = 0;
+        int64_t gpuBusyUntil = 0;
+        HANDLE hT = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002u, TIMER_ALL_ACCESS);
+        while (!ctx->stop.load(std::memory_order_acquire)) {
+            const uint64_t q = ctx->queuedSeq.load(std::memory_order_acquire);
+            if (done < q) {
+                ++done;
+                const int64_t tSub = ctx->submitQpc[done & 63];
+                const int64_t tStart = std::max(gpuBusyUntil, tSub);
+                // Deterministic +/-0.8ms GPU frame-time jitter (matches Crimson Desert GPU variance)
+                const double gpuFrameMs = 22.0 + (((done % 4) == 0) ? 0.8 : (((done % 4) == 2) ? -0.8 : 0.0));
+                const int64_t tEnd = tStart + (int64_t)(gpuFrameMs * ctx->qpcMs);
+                for (;;) {
+                    LARGE_INTEGER now{};
+                    QueryPerformanceCounter(&now);
+                    if (now.QuadPart >= tEnd || ctx->stop.load(std::memory_order_acquire)) break;
+                    const int64_t rem = tEnd - now.QuadPart;
+                    if (hT && rem > (int64_t)(0.4 * ctx->qpcMs)) {
+                        LARGE_INTEGER due{};
+                        due.QuadPart = -(int64_t)((double)(rem - (int64_t)(0.3 * ctx->qpcMs)) * (10000.0 / ctx->qpcMs));
+                        if (due.QuadPart < -1000LL) {
+                            SetWaitableTimer(hT, &due, 0, nullptr, nullptr, FALSE);
+                            WaitForSingleObject(hT, 35);
+                        }
+                    } else {
+                        YieldProcessor();
+                    }
+                }
+                gpuBusyUntil = tEnd;
+                ctx->fence->Signal(done);
+            } else {
+                YieldProcessor();
+            }
+        }
+        if (hT) CloseHandle(hT);
+        return 0;
+    }, &simCtx, 0, nullptr);
+
+    HANDLE hCpuTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002u, TIMER_ALL_ACCESS);
+    MockAntiLagApi mockApi;
+    IMockAntiLagApi* api = &mockApi;
+    mfg::NoExcuseQC qc;
+    qc.init(nullptr, mfg::QC_MODE_AUTO);
+    qc.attachExt(api, true);
+
+    std::vector<double> wakeDts;
+    std::vector<double> sleeps;
+    int64_t prevWake = 0;
+    const int kFrames = 44;
+
+    for (int f = 1; f <= kFrames; ++f) {
+        invokeAl2Vtable(api, nullptr);
+        LARGE_INTEGER tw{};
+        QueryPerformanceCounter(&tw);
+        if (prevWake > 0 && f > 22) {
+            wakeDts.push_back((double)(tw.QuadPart - prevWake) / qpcMs);
+            sleeps.push_back((double)qc.liveSleepMs.load(std::memory_order_relaxed));
+        }
+        prevWake = tw.QuadPart;
+
+        // Variable CPU render/record duration (4.0ms vs 5.5ms alternating using hi-res timer -> tests phase-lock absorption!)
+        const double cpuWorkMs = (f & 1) ? 4.0 : 5.5;
+        const int64_t cpuDoneTarget = tw.QuadPart + (int64_t)(cpuWorkMs * qpcMs);
+        if (hCpuTimer) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -(int64_t)((cpuWorkMs - 0.35) * 10000.0);
+            if (due.QuadPart < -1000LL) {
+                SetWaitableTimer(hCpuTimer, &due, 0, nullptr, nullptr, FALSE);
+                WaitForSingleObject(hCpuTimer, 20);
+            }
+        }
+        for (;;) {
+            LARGE_INTEGER n{};
+            QueryPerformanceCounter(&n);
+            if (n.QuadPart >= cpuDoneTarget) break;
+            YieldProcessor();
+        }
+
+        LARGE_INTEGER tSub{};
+        QueryPerformanceCounter(&tSub);
+        simCtx.submitQpc[f & 63] = tSub.QuadPart;
+        simCtx.queuedSeq.store((uint64_t)f, std::memory_order_release);
+        env.cq->Wait(simGpuFence, (UINT64)f);
+        qc.onRealFrameSubmitted(env.cq, 98.0f, true, 0.0f, true, 4, false, 2.1f, tSub.QuadPart, 0.20f, 0.0f, true);
+    }
+
+    Sleep(40);
+    const float finalBacklogMs = qc.liveBacklogMs.load(std::memory_order_relaxed);
+    const float finalFrameMs   = qc.liveFrameMs.load(std::memory_order_relaxed);
+    const uint64_t starves     = qc.starveCount.load(std::memory_order_relaxed);
+
+    simCtx.stop.store(true, std::memory_order_release);
+    if (simThr) {
+        WaitForSingleObject(simThr, 2000);
+        CloseHandle(simThr);
+    }
+    if (hCpuTimer) CloseHandle(hCpuTimer);
+    simGpuFence->Release();
+    qc.shutdown();
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    env.cleanup();
+
+    double avgSleep = 0.0, avgDt = 0.0, avgJitter = 0.0, maxJitter = 0.0;
+    for (double s : sleeps) avgSleep += s;
+    if (!sleeps.empty()) avgSleep /= (double)sleeps.size();
+    for (double d : wakeDts) avgDt += d;
+    if (!wakeDts.empty()) avgDt /= (double)wakeDts.size();
+    for (size_t i = 1; i < wakeDts.size(); ++i) {
+        const double j = std::fabs(wakeDts[i] - wakeDts[i - 1]);
+        avgJitter += j;
+        if (j > maxJitter) maxJitter = j;
+    }
+    if (wakeDts.size() > 1) avgJitter /= (double)(wakeDts.size() - 1);
+
+    printf("[CASE30 noexcuse_qc_phase_locked_low_jitter] avgDt=%.2fms frame=%.2fms avgSleep=%.2fms avgJit=%.2fms maxJit=%.2fms backlog=%.2fms starves=%llu devRem=0x%08lX\n",
+           avgDt, finalFrameMs, avgSleep, avgJitter, maxJitter, finalBacklogMs,
+           (unsigned long long)starves, (unsigned long)devRem);
+
+    const bool ok = (wakeDts.size() >= 18) &&
+                    (avgDt >= 20.5 && avgDt <= 23.5) &&
+                    (avgSleep > 14.0) &&
+                    (avgJitter < 1.20) &&
+                    (finalBacklogMs >= -0.5f && finalBacklogMs <= 2.5f) &&
+                    (starves <= 2ULL) &&
+                    SUCCEEDED(devRem);
+    return ok ? 0 : 30;
+}
+
+// =========================================================================
+// CASE 31: Live FFX-SC (0x00030006, 6X, Async=OFF, Waitable 0x840) + Real
+//          amdxc64.dll IAmdExtAntiLagApi + NoExcuse-QC (QueueCut=Auto)
+// Mirrors Crimson Desert pipeline end-to-end on real hardware:
+//   - Proves QueueCut hooks real amdxc64.dll IAmdExtAntiLagApi via SwapChain PrivateData
+//   - Proves FFX-SC Async=OFF + FG=ON automatically yields to Native Anti-Lag 2 (eMode=1 +
+//     0x0C+0x04 keepalive, act=0 yld=1) instead of sending eMode=2 with 0ms sleep
+//   - Proves low output jitter (< 0.65ms) and zero G0/R phase inversion
+// =========================================================================
+static int case_noexcuse_qc_ffx_sc_6x_low_jitter() {
+    writeIni("[Settings]\nConfigVersion=158\nFrameGenMode=6\nFrameGenMultiplier=6\nAutoVrrCap=2\nQueueCut=Auto\nHudFix=1\nDepthAwareMfg=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    static const GUID kIID_Factory = { 0x014937ec, 0x9288, 0x446f, { 0xa9, 0xac, 0xd7, 0x5a, 0x8e, 0x3a, 0x98, 0x4f } };
+    static const GUID kIID_Al2     = { 0x44085fbe, 0xe839, 0x40c5, { 0xbf, 0x38, 0x0e, 0xbc, 0x5a, 0xb4, 0xd0, 0xa6 } };
+    static const GUID kGuidAl2Pd   = { 0x5083ae5b, 0x8070, 0x4fca, { 0x8e, 0xe5, 0x35, 0x82, 0xdd, 0x36, 0x7d, 0x13 } };
+    struct Al2PdLocal { void* pCtx; uint8_t enabled; uint8_t pad[7]; };
+    struct Al2CtxLocal { void* pExt; uint32_t enabled; };
+    using PfnAl2Update = HRESULT (STDMETHODCALLTYPE*)(void*, void*);
+    using PfnFacCreate = HRESULT (STDMETHODCALLTYPE*)(void*, IUnknown*, REFIID, void**);
+    auto callAl2 = [](void* pExt, void* pData) -> HRESULT {
+        void** vt = pExt ? *(void***)pExt : nullptr;
+        return (vt && vt[3]) ? ((PfnAl2Update)vt[3])(pExt, pData) : E_POINTER;
+    };
+
+    HMODULE hAmd = GetModuleHandleA("amdxc64.dll");
+    using PfnCreateExt = HRESULT (WINAPI *)(IUnknown*, REFIID, void**);
+    auto fnExt = hAmd ? (PfnCreateExt)GetProcAddress(hAmd, "AmdExtD3DCreateInterface") : nullptr;
+    void* al2 = nullptr;
+    if (fnExt) {
+        if (FAILED(fnExt(env.dev, kIID_Al2, &al2)) || !al2) {
+            IUnknown* af = nullptr;
+            if (SUCCEEDED(fnExt(env.dev, kIID_Factory, (void**)&af)) && af) {
+                void** fvt = *(void***)af;
+                if (fvt && fvt[3]) ((PfnFacCreate)fvt[3])(af, env.dev, kIID_Al2, &al2);
+                af->Release();
+            }
+        }
+    }
+    if (!al2) {
+        printf("[CASE31 noexcuse_qc_ffx_sc_6x_low_jitter] SKIP (amdxc64 IAmdExtAntiLagApi unavailable)\n");
+        env.cleanup();
+        return 0;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { ((IUnknown*)al2)->Release(); env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    Al2CtxLocal al2Ctx = { al2, 1u };
+    Al2PdLocal pd = { &al2Ctx, 1u, {} };
+    ffxSC->SetPrivateData(kGuidAl2Pd, sizeof(pd), &pd);
+    mfg::Al2ApiDataV1 v1{};
+    v1.uiSize = sizeof(v1); v1.uiVersion = 1; v1.eMode = 1;
+    callAl2(al2, &v1);
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0; fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); ((IUnknown*)al2)->Release(); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex   = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex  = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* loadA  = env.mkTex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* loadB  = env.mkTex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    {
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[0].Transition = { loadA, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[1].Transition = { loadB, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
+        env.cl->ResourceBarrier(2, b);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl }; env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    }
+
+    bool presentFailed = false;
+    for (int f = 1; f <= 160; ++f) {
+        callAl2(al2, nullptr);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        // Realistic ~10-12ms GPU work with mild per-frame variance
+        const int copies = 180 + ((f % 7 == 0) ? 35 : 0);
+        for (int c = 0; c < copies; ++c) env.cl->CopyResource(loadB, loadA);
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = 16.666f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0472f; prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        g_api.dispatch(&g_fgCtx, &prep.header);
+
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        env.waitQueue(env.cq);
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    dTex->Release(); mvTex->Release(); loadA->Release(); loadB->Release();
+    ((IUnknown*)al2)->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasQcHook  = (log.find("NoExcuse-QC (QueueCut): Hooked IAmdExtAntiLagApi") != std::string::npos);
+    const bool hasQcYield = (log.find("Yielding to Native Anti-Lag 2") != std::string::npos) &&
+                            (log.find("qc=Auto[path=NativeAL2 act=0 yld=1") != std::string::npos);
+    const bool hasAl2Keep = (log.find("Anti-Lag 2 G1..G4 keepalive 0x0C+0x04 ACTIVE") != std::string::npos);
+    const bool hasLive6x  = (log.find("MFG LIVE 6x") != std::string::npos);
+    const bool hasInv     = (log.find("Detected inverted G0/R phase") != std::string::npos);
+    // Parse JITTER from session benchmark summary written on SwapChain destroy
+    double benchJitter = -1.0;
+    size_t mPos = log.find("MLFG 6X");
+    if (mPos != std::string::npos) {
+        size_t eol = log.find('\n', mPos);
+        std::string row = log.substr(mPos, (eol == std::string::npos) ? std::string::npos : (eol - mPos));
+        // Columns separated by '|': col 5 is JITTER (e.g. "0.21ms")
+        int col = 0;
+        size_t p = 0;
+        while (p < row.size()) {
+            size_t bar = row.find('|', p);
+            if (col == 5) {
+                std::string cell = row.substr(p, (bar == std::string::npos) ? std::string::npos : (bar - p));
+                benchJitter = atof(cell.c_str());
+                break;
+            }
+            if (bar == std::string::npos) break;
+            p = bar + 1;
+            col++;
+        }
+    }
+    printf("[CASE31 noexcuse_qc_ffx_sc_6x_low_jitter] fgCb=%d qcHook=%d qcYield=%d al2Keep=%d live6x=%d inv=%d jitter=%.2fms devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasQcHook ? 1 : 0, hasQcYield ? 1 : 0, hasAl2Keep ? 1 : 0, hasLive6x ? 1 : 0, hasInv ? 1 : 0, benchJitter, (unsigned long)devRem);
+    const bool jitterOk = (benchJitter >= 0.0 && benchJitter < 0.65);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasQcHook || !hasQcYield || !hasAl2Keep || !hasLive6x || hasInv || !jitterOk) ? 31 : 0;
+}
+
+// =========================================================================
+// CASE 32: Live FFX-SC (0x00030006, 6X, Async=ON, Waitable) + Real amdxc64.dll
+//          IAmdExtAntiLagApi + NoExcuse-QC (QueueCut=Auto) — Cyberpunk 2077 profile
+// Proves Rule 1 on Async=ON titles too:
+//   - FFX-SC + FG=ON + AL2=ON + Async=ON MUST yield to Native Anti-Lag 2
+//     (path=NativeAL2, act=0 yld=1, 0x0C+0x04 keepalive ACTIVE, zero eMode=2 bypass)
+//   - Low output jitter (< 0.65ms), zero inverted-phase detections, devRem=S_OK
+// =========================================================================
+static int case_noexcuse_qc_ffx_sc_async_on_al2_yield() {
+    writeIni("[Settings]\nConfigVersion=158\nFrameGenMode=6\nFrameGenMultiplier=6\nAutoVrrCap=2\nQueueCut=Auto\nHudFix=1\nDepthAwareMfg=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    static const GUID kIID_Factory = { 0x014937ec, 0x9288, 0x446f, { 0xa9, 0xac, 0xd7, 0x5a, 0x8e, 0x3a, 0x98, 0x4f } };
+    static const GUID kIID_Al2     = { 0x44085fbe, 0xe839, 0x40c5, { 0xbf, 0x38, 0x0e, 0xbc, 0x5a, 0xb4, 0xd0, 0xa6 } };
+    static const GUID kGuidAl2Pd   = { 0x5083ae5b, 0x8070, 0x4fca, { 0x8e, 0xe5, 0x35, 0x82, 0xdd, 0x36, 0x7d, 0x13 } };
+    struct Al2PdLocal { void* pCtx; uint8_t enabled; uint8_t pad[7]; };
+    struct Al2CtxLocal { void* pExt; uint32_t enabled; };
+    using PfnAl2Update = HRESULT (STDMETHODCALLTYPE*)(void*, void*);
+    using PfnFacCreate = HRESULT (STDMETHODCALLTYPE*)(void*, IUnknown*, REFIID, void**);
+    auto callAl2 = [](void* pExt, void* pData) -> HRESULT {
+        void** vt = pExt ? *(void***)pExt : nullptr;
+        return (vt && vt[3]) ? ((PfnAl2Update)vt[3])(pExt, pData) : E_POINTER;
+    };
+
+    HMODULE hAmd = GetModuleHandleA("amdxc64.dll");
+    using PfnCreateExt = HRESULT (WINAPI *)(IUnknown*, REFIID, void**);
+    auto fnExt = hAmd ? (PfnCreateExt)GetProcAddress(hAmd, "AmdExtD3DCreateInterface") : nullptr;
+    void* al2 = nullptr;
+    if (fnExt) {
+        if (FAILED(fnExt(env.dev, kIID_Al2, &al2)) || !al2) {
+            IUnknown* af = nullptr;
+            if (SUCCEEDED(fnExt(env.dev, kIID_Factory, (void**)&af)) && af) {
+                void** fvt = *(void***)af;
+                if (fvt && fvt[3]) ((PfnFacCreate)fvt[3])(af, env.dev, kIID_Al2, &al2);
+                af->Release();
+            }
+        }
+    }
+    if (!al2) {
+        printf("[CASE32 noexcuse_qc_ffx_sc_async_on_al2_yield] SKIP (amdxc64 IAmdExtAntiLagApi unavailable)\n");
+        env.cleanup();
+        return 0;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { ((IUnknown*)al2)->Release(); env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    Al2CtxLocal al2Ctx = { al2, 1u };
+    Al2PdLocal pd = { &al2Ctx, 1u, {} };
+    ffxSC->SetPrivateData(kGuidAl2Pd, sizeof(pd), &pd);
+    mfg::Al2ApiDataV1 v1{};
+    v1.uiSize = sizeof(v1); v1.uiVersion = 1; v1.eMode = 1;
+    callAl2(al2, &v1);
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0x00000002u; // ENABLE_ASYNC_WORKLOAD_SUPPORT
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); ((IUnknown*)al2)->Release(); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex   = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex  = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* loadA  = env.mkTex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* loadB  = env.mkTex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    {
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[0].Transition = { loadA, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[1].Transition = { loadB, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
+        env.cl->ResourceBarrier(2, b);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl }; env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    }
+
+    bool presentFailed = false;
+    for (int f = 1; f <= 160; ++f) {
+        callAl2(al2, nullptr);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        const int copies = 160 + ((f % 7 == 0) ? 30 : 0);
+        for (int c = 0; c < copies; ++c) env.cl->CopyResource(loadB, loadA);
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = true; // Async=ON (Cyberpunk 2077 / Witcher 3 profile!)
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = 16.666f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0472f; prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        g_api.dispatch(&g_fgCtx, &prep.header);
+
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        env.waitQueue(env.cq);
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    dTex->Release(); mvTex->Release(); loadA->Release(); loadB->Release();
+    ((IUnknown*)al2)->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasQcHook  = (log.find("NoExcuse-QC (QueueCut): Hooked IAmdExtAntiLagApi") != std::string::npos);
+    const bool hasQcYield = (log.find("Yielding to Native Anti-Lag 2") != std::string::npos) &&
+                            (log.find("qc=Auto[path=NativeAL2 act=0 yld=1") != std::string::npos);
+    const bool hasAl2Keep = (log.find("Anti-Lag 2 G1..G4 keepalive 0x0C+0x04 ACTIVE") != std::string::npos);
+    const bool hasLive6x  = (log.find("MFG LIVE 6x") != std::string::npos);
+    const bool hasInv     = (log.find("Detected inverted G0/R phase") != std::string::npos);
+    double benchJitter = -1.0;
+    size_t mPos = log.find("MLFG 6X");
+    if (mPos != std::string::npos) {
+        size_t eol = log.find('\n', mPos);
+        std::string row = log.substr(mPos, (eol == std::string::npos) ? std::string::npos : (eol - mPos));
+        int col = 0;
+        size_t p = 0;
+        while (p < row.size()) {
+            size_t bar = row.find('|', p);
+            if (col == 5) {
+                std::string cell = row.substr(p, (bar == std::string::npos) ? std::string::npos : (bar - p));
+                benchJitter = atof(cell.c_str());
+                break;
+            }
+            if (bar == std::string::npos) break;
+            p = bar + 1;
+            col++;
+        }
+    }
+    printf("[CASE32 noexcuse_qc_ffx_sc_async_on_al2_yield] fgCb=%d qcHook=%d qcYield=%d al2Keep=%d live6x=%d inv=%d jitter=%.2fms devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasQcHook ? 1 : 0, hasQcYield ? 1 : 0, hasAl2Keep ? 1 : 0, hasLive6x ? 1 : 0, hasInv ? 1 : 0, benchJitter, (unsigned long)devRem);
+    const bool jitterOk = (benchJitter >= 0.0 && benchJitter < 0.65);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() <= 0 || !hasQcHook || !hasQcYield || !hasAl2Keep || !hasLive6x || hasInv || !jitterOk) ? 32 : 0;
+}
+
+// =========================================================================
+// CASE 33: AL2=OFF FFX-SC Post-Present Asymmetric pxy - margin Shift (Pragmata profile)
+// Verifies BOTH:
+//   1. Closed-loop NoExcuseQC::onPostProxyPresent convergence (15ms pxy -> ~2-3ms pxy + ~12ms shift),
+//      instant asymmetric underflow backoff on sudden heavy frame, and hard VRR gate (vrrWait>=0.5ms -> 0ms).
+//   2. Live DX12 FFX-SC 4X WITHOUT Anti-Lag 2 PrivateData (AL2=OFF, QueueCut=Auto):
+//      proves Post-Present Pxy-Shift ACTIVE, path=Pxy in MFG LIVE log, zero stalls, devRem=S_OK.
+// =========================================================================
+static int case_noexcuse_qc_ffx_sc_al2_off_pxy_shift() {
+    // Part 1: Closed-loop asymmetric Pxy-Shift controller verification (no AL2 hook!)
+    mfg::NoExcuseQC qc;
+    qc.init(nullptr, mfg::QC_MODE_AUTO);
+    double simSleep = 0.0;
+    double lastPxy  = 15.0;
+    for (int f = 0; f < 35; ++f) {
+        const double cpuMs = 5.0 + ((f & 1) ? 0.4 : -0.4);
+        const double pxyMs = std::max(0.1, 20.0 - cpuMs - simSleep);
+        lastPxy = pxyMs;
+        qc.onPostProxyPresent(nullptr, true, pxyMs, cpuMs, 20.0, 0.0f);
+        simSleep = (double)qc.liveSleepMs.load(std::memory_order_relaxed);
+    }
+    const bool pathIsPxy      = (qc.activePath.load() == mfg::QC_PATH_PXY) && qc.liveActive.load();
+    const bool convergedSleep = (simSleep >= 8.0 && simSleep <= 14.5) && (lastPxy >= 1.2 && lastPxy <= 5.5);
+    const uint64_t shifts     = qc.pxyShiftCount.load();
+    // Sudden heavy scene underflow (pxy drops to 0.2ms) -> immediate fast backoff >= 1.2ms!
+    const double sleepBeforeUnderflow = simSleep;
+    qc.onPostProxyPresent(nullptr, true, 0.2, 6.0, 20.0, 0.0f);
+    const double sleepAfterUnderflow = (double)qc.liveSleepMs.load(std::memory_order_relaxed);
+    const bool fastBackoffOk = (sleepAfterUnderflow <= sleepBeforeUnderflow - 1.0);
+    // Hard VRR gate: vrrWaitMs >= 0.5ms MUST immediately disable Pxy sleep!
+    qc.onPostProxyPresent(nullptr, true, 12.0, 5.0, 20.0, 2.0f);
+    const bool vrrGateOk = (qc.liveSleepMs.load() == 0.0f) && !qc.liveActive.load();
+
+    // Part 2: Live DX12 FFX-SC 4X WITHOUT Anti-Lag 2 (AL2=OFF, QueueCut=Auto)
+    writeIni("[Settings]\nConfigVersion=158\nFrameGenMode=4\nFrameGenMultiplier=4\nAutoVrrCap=2\nQueueCut=Auto\nHudFix=1\nDepthAwareMfg=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); return 98; }
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0; fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    bool presentFailed = false;
+    for (int f = 1; f <= 80; ++f) {
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = 16.666f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0472f; prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        g_api.dispatch(&g_fgCtx, &prep.header);
+
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        env.waitQueue(env.cq);
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    dTex->Release(); mvTex->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasPxyActive = (log.find("Post-Present Pxy-Shift ACTIVE") != std::string::npos);
+    const bool hasPxyLive   = (log.find("qc=Auto[path=Pxy act=1 yld=0") != std::string::npos);
+    const bool noAl2Yield   = (log.find("Yielding to Native Anti-Lag 2") == std::string::npos);
+
+    printf("[CASE33 noexcuse_qc_ffx_sc_al2_off_pxy_shift] pathPxy=%d conv=%d(slp=%.2fms pxy=%.2fms shifts=%llu) backoff=%d(%.2f->%.2f) vrrGate=%d livePxy=%d/%d noYield=%d fgCb=%d devRem=0x%08lX\n",
+           pathIsPxy ? 1 : 0, convergedSleep ? 1 : 0, simSleep, lastPxy, (unsigned long long)shifts,
+           fastBackoffOk ? 1 : 0, sleepBeforeUnderflow, sleepAfterUnderflow, vrrGateOk ? 1 : 0,
+           hasPxyActive ? 1 : 0, hasPxyLive ? 1 : 0, noAl2Yield ? 1 : 0, g_fgCbCount.load(), (unsigned long)devRem);
+
+    const bool ok = pathIsPxy && convergedSleep && (shifts >= 20ULL) && fastBackoffOk && vrrGateOk &&
+                    !presentFailed && SUCCEEDED(devRem) && (g_fgCbCount.load() > 0) &&
+                    hasPxyActive && hasPxyLive && noAl2Yield;
+    return ok ? 0 : 33;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -2744,6 +3527,11 @@ int main(int argc, char** argv) {
         if (strcmp(c, "cp2077_nohudless_shadow_3x_fidelity") == 0) return case_cp2077_nohudless_shadow_3x_fidelity();
         if (strcmp(c, "rdna2_fast_async_depth_disocclusion_4x") == 0) return case_rdna2_fast_async_depth_disocclusion_4x();
         if (strcmp(c, "static_exact_zero_hudless_autodetach_4x") == 0) return case_static_exact_zero_hudless_autodetach_4x();
+        if (strcmp(c, "noexcuse_qc_al2_interception_and_modes") == 0) return case_noexcuse_qc_al2_interception_and_modes();
+        if (strcmp(c, "noexcuse_qc_phase_locked_low_jitter") == 0) return case_noexcuse_qc_phase_locked_low_jitter();
+        if (strcmp(c, "noexcuse_qc_ffx_sc_6x_low_jitter") == 0) return case_noexcuse_qc_ffx_sc_6x_low_jitter();
+        if (strcmp(c, "noexcuse_qc_ffx_sc_async_on_al2_yield") == 0) return case_noexcuse_qc_ffx_sc_async_on_al2_yield();
+        if (strcmp(c, "noexcuse_qc_ffx_sc_al2_off_pxy_shift") == 0) return case_noexcuse_qc_ffx_sc_al2_off_pxy_shift();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -2778,9 +3566,14 @@ int main(int argc, char** argv) {
         "cp2077_nohudless_shadow_2x_fidelity",
         "cp2077_nohudless_shadow_3x_fidelity",
         "rdna2_fast_async_depth_disocclusion_4x",
-        "static_exact_zero_hudless_autodetach_4x"
+        "static_exact_zero_hudless_autodetach_4x",
+        "noexcuse_qc_al2_interception_and_modes",
+        "noexcuse_qc_phase_locked_low_jitter",
+        "noexcuse_qc_ffx_sc_6x_low_jitter",
+        "noexcuse_qc_ffx_sc_async_on_al2_yield",
+        "noexcuse_qc_ffx_sc_al2_off_pxy_shift"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (28 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (33 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

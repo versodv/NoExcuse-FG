@@ -1,37 +1,28 @@
-# NoExcuse-FG __TAG__ — RDNA 4/3/2 Disocclusion & Pacing Fix, Async Depth Sync & OptiScaler RDNA 2 UI
+# NoExcuse-FG __TAG__ — Automatic FSR 3.1 → FSR 4.0.2 MLFG + 6x MFG Upgrade (Real HUDLess Fix) & Modular Engine
 
 > [!NOTE]
-> **Stable Release (__TAG__ vs `v1.5.9.5`):** Consolidates all `v1.5.9.6-preview.1`–`preview.6` fixes into a verified stable build across **RDNA 4 / 3 / 2** and **all installation paths** (official Launcher, direct FFX, and OptiScaler v10+ Plugin) with **0.00 ms added latency**. Fully reuses existing `v1.5.6–v1.5.9.5` local shader packs with zero recompilation wait.
+> **Stable Release (__TAG__ vs `v1.5.9.6`):** Automatically upgrades explicit FSR 3.1.6 Frame Generation requests to full **FSR 4.0.2 MLFG + `2x–6x` MFG** while preserving each game's native FSR 3.1 `HUDLessColor` pipeline — unlocking real `HUDLess=YES` with zero HUD ghosting in titles like *Cyberpunk 2077* where the game's FSR 4 FG toggle leaves `HUDLessColor` blank. Fully reuses existing `v1.5.6–v1.5.9.6` local shader packs with zero recompilation wait.
 
-## What's New in __TAG__ (vs v1.5.9.5)
+## What's New in __TAG__ (vs v1.5.9.6)
 
-### 1. Fix `3x–6x` Disocclusion Fragments & Overshoot Weight Flip (`tools/gen_mfg_pass190.cpp`, #8)
-- Added AMD neural mask & splat side-validity confidence (`nearConfS0/S1`, `nearConfF0/F1`) across all four `pass190_multi` shader families (`Multi`, `MultiClean`, `MultiDepth`, `MultiCleanDepth`) and `pass190_t50_antighost`, preventing `photoBias`, `agBias`, and far-side overshoot redirection from stamping occluded character/boot fragments onto disoccluded background.
-- Smoothly pulls far-side overshoot back toward AMD's verified `t = 0.50` sample when the opposite side is disoccluded, and softens slow-edge `Halo Guard` thresholds (`smoothstep(2.5, 5.5, v)`).
+### 1. Automatic FSR 3.1.6 → FSR 4.0.2 MLFG + `2x–6x` MFG Upgrade (`src/wrapper.cpp`, `UpgradeFsr31=1`)
+- When a game explicitly requests FSR 3.1.6 (`OVERRIDE_VERSION = 0xF600000000C01006`), NoExcuse-FG now transparently upgrades the context to **FSR 4.0.2 MLFG + RDNA 4/3/2 `2x–6x` MFG** while keeping the game's FSR 3.1 `HUDLessColor` pipeline intact (with automatic `>4K` safety fallback and stock 3.1.6 fallback if needed; opt out via `UpgradeFsr31=0` in `rdna3_mlfg.ini`).
+- **Live Verified in *Cyberpunk 2077* (RX 7800 XT, `1440p @ 240 Hz`, RT ON):** Selecting in-game **FSR 3.1 Frame Generation** restores a live, full-color `HUDLessColor` (`HUDLess=YES`, razor-sharp UI, zero HUD ghosting) while running full **FSR 4.0.2 MLFG + `6x` MFG** (`mlfgGpu ~2.09–3.04 ms`, `0.32 ms` output jitter).
 
-### 2. Fix `Async=ON` `DEPTH-AWARE` 1-Frame Z-Buffer Desync (`src/mfg_swapchain.h`, #8)
-- Upgraded `DEPTH_RING_SLOTS` from `4` to `8` with exact `frameID` / predecessor matching between `PREPARE` and async `FG DISPATCH`, eliminating 1–2 px jagged silhouette cutouts when `Depth-Aware` is enabled with Async Compute (`CASE 27`: `rdna2_fast_async_depth_disocclusion_4x`).
+### 2. Modularized MFG Engine Architecture (`src/mfg_swapchain.h` → 9 `src/mfg_*.h` Modules)
+- Split the 11,854-line `src/mfg_swapchain.h` into 9 cohesive, zero-overhead headers (`mfg_state.h`, `mfg_pacer_al2.h`, `mfg_engine_init.h`, `mfg_hudfix_blit.h`, `mfg_pass190_dispatch.h`, `mfg_proxy_present.h`, `mfg_real_present.h`, `mfg_direct_swapchain.h`, `mfg_dispatch.h`) behind a 46-line umbrella header with identical compiled binary output.
 
-### 3. RDNA 4 `3x–6x` Hardware Flip Meter Bypass & No-HUDLess Shadow/Limb Block Fix (#7)
-- Routed `3x–6x` on RDNA 4 past AMD's `2x`-only Hardware Flip Meter (`RVA 0x103E18`) to uniform `1/N` CPU pacing while keeping `2x` native HW Flip Meter untouched.
-- Fixed No-HUDLess `8×4` wave-flood shadow striping, `t = 0.50` mask overrides, and `2x` GPU-phase alignment (`ema2xG0LateMs`, `CASE 24`–`26`).
-
-### 4. `3x` High-FPS Pacing Recovery, Persistent `AUTO-HUDLESS-GUARD` & Async GPU Probe (#3)
-- Fixed `3x` high-FPS `fifo=2` inverted-phase recovery (`CASE 23`) and hardened persistent `AUTO-HUDLESS-GUARD` fallback detection, including static/low-flow exact-zero HUDLess auto-detach past `seq >= 210` (`CASE 28`).
-- Moved `D3DKMTQueryStatistics` GPU utilization polling to a dedicated low-priority background thread so kernel queries never stall the Game Thread.
-
-### 5. OptiScaler v10+ Plugin (Experimental) & RDNA 2 Live Profile UI (`src/wrapper.cpp`, #8)
-- Fixed OptiScaler tab RDNA 2 detection across all profile codes (`2 / 28 / 29 / 30`), exposing live hot-swap **RDNA 2 Profile (`Native FP16 100% / Quality / Balanced / Fast`)** + **Neural Scale (`75% / 50%`)** on RDNA 2 and **Neural Scale (`100% / 75% / 50%`)** on RDNA 3 (with live auto-save to `OptiScaler.ini`).
-- Compacted the OptiScaler status banner (`%dx | Base -> Out FPS | MLFG ms | Arch @ Hz`) to eliminate line wrapping and added version display + RDNA 2 profile guidance tooltip.
-- Added OptiScaler Anti-Lag 2 `2x–6x` keepalive (`0x0C + 0x04`) and standalone `optiscaler-plugin-noexcuse-fg-__TAG__.zip` packaging with `Setup_NoExcuse_FG_OptiScaler.bat`.
+### 3. No-HUDLess Fallback & Experimental `QueueCut` Foundation (`QueueCut=Off` by Default)
+- Added `pass190_nohud_post` refinements and the experimental `NoExcuse-QC` (`QueueCut`) adaptive low-latency engine (`src/noexcuse_qc.h`, verified by 5 new stress tests `CASE 29–33`).
+- `QueueCut` is **disabled by default (`QueueCut=Off`)** in `rdna3_mlfg.ini` and hidden from the `[Home]` and OptiScaler menus in this stable release while non-Anti-Lag 2 tuning continues.
 
 ---
 
 ## Known Notes & Limitations
 
 > [!WARNING]
-> - **OptiScaler Plugin Integration (Experimental):** The OptiScaler v10+ plugin bridge (`optiscaler-plugin-noexcuse-fg-__TAG__.zip`) is currently **experimental** and may exhibit game-specific or UI/state issues. For the most stable experience, use the standard native FFX / NoExcuse Launcher installation.
-> - **Lower GPU Utilization in Some Titles (Especially on RDNA 2):** In certain titles running `4x–6x` with Anti-Lag 2 + Async Compute active (most notably reported on **RDNA 2** GPUs), GPU utilization may sit slightly lower (~82–86%) with a modest base FPS reduction compared to `2x`, while maintaining clean low output jitter (`~0.24–0.29 ms`). We are continuing to investigate a zero-jitter solution for future releases.
+> - **OptiScaler Plugin Integration (Experimental):** The OptiScaler v10+ plugin bridge (`optiscaler-plugin-noexcuse-fg-__TAG__.zip`) is currently **experimental**. For the most stable experience, use the standard native FFX / NoExcuse Launcher installation.
+> - **Cyberpunk 2077 Tip:** Select **FSR 3.1 Frame Generation** in-game to get real `HUDLess=YES` (zero HUD ghosting) automatically upgraded to **FSR 4.0.2 MLFG + `2x–6x` MFG**.
 
 ---
 
@@ -39,9 +30,9 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.6` | **AUDIT PASS** |
-| Synthetic DX12 GPU Suites | RDNA 3 `6x`, RDNA 2 `FAST`, Cross-Engine Stress (`28/28`), OptiScaler DLSSG (`36/36`) | **4/4 PASS** |
-| Physical RDNA 2 Live Test (#8) | RX 6900 XT (`1440p @ 180 Hz`, *Ratchet & Clank: Rift Apart*, OptiScaler) — `Balanced INT8 100%` `4x`: `43.4 -> 173.7 FPS`, `mlfgGpu 5.6 ms`, `125,191` presents, 7 live hot-swaps | **VERIFIED** |
+| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.5.9.7` | **AUDIT PASS** |
+| Synthetic DX12 GPU Suites | RDNA 3 `6x`, RDNA 2 `FAST`, Cross-Engine Stress (`33/33`), OptiScaler DLSSG (`36/36`) | **4/4 PASS** |
+| Live *Cyberpunk 2077* Test | RX 7800 XT (`1440p @ 240 Hz`, RT ON, FSR 3.1 FG → MLFG `6x`, `HUDLess=YES`): `mlfgGpu 2.09–3.04 ms`, `0.32 ms` jitter, zero HUD ghosting | **VERIFIED** |
 
 ---
 

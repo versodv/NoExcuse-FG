@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.5.9.6";
+static constexpr const char* kProductVersion = "1.5.9.7";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -296,6 +296,7 @@ static std::atomic<int>  g_cfgNeuralScaleAtomic{0};
 static int  g_cfgNeuralScale      = 0; // 0=auto (75% @ <=1440p / 50% @ 4K for FAST), or explicit 75 / 50 override
 static bool g_cfgForceSync        = false;
 static int  g_cfgDisableHudless   = 0; // 0=Auto black-HUDLess guard, 1=Force disable HUDLess, 2=Force keep HUDLess
+static bool g_cfgUpgradeFsr31     = true; // Auto-upgrade explicit FSR 3.1.6 -> FSR 4.0.2 MLFG + 2x-6x MFG (preserves game's FSR 3.1 HUDLess pipeline!)
 static bool g_cfgAllowAbove4K     = false;
 static bool g_cfgEnablePacingStats = false;
 static bool g_cfgDebugPacingLines  = false;
@@ -581,6 +582,7 @@ static void ensureLoaded() {
             g_cfgDisableHudless = hmode;
             mfg::setDisableHudlessCfg(hmode);
         }
+        g_cfgUpgradeFsr31      = readBoolEnvOrIni("MLFG_UPGRADE_FSR31", iniPath.c_str(), "UpgradeFsr31",      true);
         g_cfgAllowAbove4K      = readBoolEnvOrIni("MLFG_ALLOW_ABOVE_4K", iniPath.c_str(), "AllowAbove4K",     false);
         g_cfgEnablePacingStats = readBoolEnvOrIni("MLFG_PACING_STATS",  iniPath.c_str(), "EnablePacingStats", false);
         g_cfgDebugPacingLines  = readBoolEnvOrIni("MLFG_DEBUG_PACING",  iniPath.c_str(), "DebugPacingLines",  false);
@@ -669,7 +671,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.9.6 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.9.7 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -1660,8 +1662,8 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     const uint64_t reqVer = ovDesc ? ovDesc->versionId : 0ULL;
     const bool isExplicit316 = (reqVer == 0xF600000000C01006ULL);
 
-    if (isExplicit316) {
-        // Explicit FSR 3.1.6 request needs zero MLFG shader hooks
+    if (isExplicit316 && !g_cfgUpgradeFsr31) {
+        // Explicit FSR 3.1.6 passthrough when UpgradeFsr31=0
         ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
         if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
         logMsg("[RDNA-MLFG] ffxCreateContext (explicit FSR 3.1.6 passthrough, %ux%u) rc=%u ctx=%p\n",
@@ -1686,6 +1688,12 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 
     // 4K+ (>3840x2160) Safe Fallback Guard: only needed on RDNA 3/2 (mlfi_8k FP8 runs natively on RDNA 4!).
     if (g_gpuPath != GpuPath::RDNA4_NATIVE && (dispW > 3840u || dispH > 2160u) && !g_cfgAllowAbove4K) {
+        if (isExplicit316) {
+            ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+            if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
+            logMsg("[RDNA-MLFG] >4K explicit FSR 3.1.6 passthrough (%ux%u) rc=%u ctx=%p\n", dispW, dispH, rc, context ? *context : nullptr);
+            return rc;
+        }
         if (reqVer == 0ULL) {
             logMsg("[RDNA-MLFG] Resolution %ux%u exceeds 4K (3840x2160); auto-falling back to FSR 3.1.6 for stability\n", dispW, dispH);
             ffxApiHeader* tail = desc;
@@ -1793,7 +1801,29 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
 
     g_inCreateContext = true;
-    ffxReturnCode_t rc = callOrigCreateContextUpgrade(context, desc, memCb);
+    ffxReturnCode_t rc = 1;
+    if (isExplicit316 && g_cfgUpgradeFsr31) {
+        // Auto-upgrade explicit FSR 3.1.6 (0xF600000000C01006) -> FSR 4.0.2 MLFG + 2x-6x MFG by temporarily
+        // unlinking the OVERRIDE_VERSION node so the game's FSR 3.1 HUDLess pipeline stays intact while MLFG 4.0.2 runs!
+        ffxApiHeader* prev = nullptr;
+        ffxApiHeader* cur  = desc;
+        while (cur && cur->type != 5ULL) { prev = cur; cur = cur->pNext; }
+        ffxApiHeader* upHead = desc;
+        if (cur) {
+            if (prev) prev->pNext = cur->pNext;
+            else      upHead      = cur->pNext;
+        }
+        logMsg("[RDNA-MLFG] Auto-upgrading explicit FSR 3.1.6 (0x%016llX) -> FSR 4.0.2 MLFG + MFG (preserves game FSR 3.1 HUDLess pipeline!)\n",
+            (unsigned long long)reqVer);
+        rc = upHead ? g_origCreateContext(context, upHead, memCb) : 1;
+        if (cur && prev) prev->pNext = cur;
+        if (rc != 0) {
+            logMsg("[RDNA-MLFG] FSR 3.1.6 -> MLFG 4.0.2 upgrade returned rc=%u; falling back to stock FSR 3.1.6\n", rc);
+            rc = g_origCreateContext(context, desc, memCb);
+        }
+    } else {
+        rc = callOrigCreateContextUpgrade(context, desc, memCb);
+    }
     g_inCreateContext = false;
     mfg::commitCreateContextPsos((rc == 0 && context) ? *context : nullptr);
     if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
@@ -2269,10 +2299,14 @@ static void optiFgDrawTab(void*) {
     const bool isRdna4 = (snap.archGen == 4);
 
     if (OPTI_API_HAS(api, TextDisabled)) {
-        char stBuf[160];
+        char stBuf[192];
         const char* archStr = isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting"));
-        snprintf(stBuf, sizeof(stBuf), "Live: %dx | %.1f->%.1f FPS | MLFG %.2fms | %s @ %dHz",
-                 snap.activeMult, snap.baseFps, snap.outFps, snap.mlfgGpuMs, archStr, snap.monHz);
+        const char* qcTag = (cfg.llMode == 0) ? "Off"
+            : ((snap.llPath == 1 || snap.llYieldedNative) ? "NativeAL2"
+            : ((snap.llPath == 2 && snap.llActive) ? "Pxy"
+            : ((snap.llPath == 3 && snap.llActive) ? "Fence" : mfg::queueCutModeName(cfg.llMode))));
+        snprintf(stBuf, sizeof(stBuf), "Live: %dx | %.1f->%.1f FPS | MLFG %.2fms | QC: %s | %s @ %dHz",
+                 snap.activeMult, snap.baseFps, snap.outFps, snap.mlfgGpuMs, qcTag, archStr, snap.monHz);
         api->TextDisabled(stBuf);
     }
 
@@ -2408,6 +2442,9 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
         if (v >= 0 && v <= 3) { cfg.rdna2Int8 = v; loadedAny = true; }
         v = api->GetInt(plugin, "NeuralScale", -999);
         if (v == 0 || v == 50 || v == 75 || v == 100) { cfg.neuralScale = v; loadedAny = true; }
+        v = api->GetInt(plugin, "QueueCut", -999);
+        if (v < 0 || v > 3) v = api->GetInt(plugin, "NoExcuseLL", -999);
+        if (v >= 0 && v <= 3) { cfg.llMode = v; loadedAny = true; }
     }
     if (OPTI_API_HAS(api, GetBool)) {
         bool b = api->GetBool(plugin, "DfgAuto", cfg.dfgAuto);
@@ -2912,6 +2949,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
                 dlssg_bridge::g_dlssg.initialized = false;
             }
             if (g_zeroTouchMode) zero_touch::uninstall();
+            mfg::shutdownNoExcuseQC();
             mfg::uninstallDirectDxgiFactoryHook();
             mfg::OverlayInputBlocker::instance().detachAll();
             mfg::stopGpuProbeThread(false);

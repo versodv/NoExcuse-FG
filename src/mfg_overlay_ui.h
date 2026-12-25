@@ -201,6 +201,8 @@ struct UiHitMap {
     UiRect   themePrev;
     UiRect   themeNext;
     UiRect   themeSyncBtn;
+    UiRect   llPill;       // QueueCut dropdown trigger pill (bottom of menu)
+    UiRect   llDropOpt[4]; // QueueCut dropdown items: 0=Off, 1=Auto, 2=Conservative, 3=Aggressive
     UiRect   logBtn;
     UiRect   hdrBadge;
     UiRect   multBadge;
@@ -241,6 +243,15 @@ struct ModernRenderParams {
     bool  depthAware = false;   // false=v1.5.6 default, true=Z-buffer depth occlusion (cheap)
     bool  fgGuard = false;      // false=v1.5.6 default, true=bidirectional head/whip protection
     bool  antiGhost = false;    // false=off (0.00ms), true=opt-in 2X-6X rotor/hair anti-ghosting
+    int   llMode = 0;           // 0=Off (default), 1=Auto, 2=Conservative, 3=Aggressive
+    bool  llActive = false;
+    bool  llYieldedNative = false;
+    int   llPath = 0;           // 0=Off, 1=NativeAL2, 2=Pxy, 3=Fence
+    int   llAutoProfile = 2;    // 2=Conservative, 3=Aggressive-lean
+    float llRenderLatMs = 0.0f;
+    float llSleepMs = 0.0f;
+    bool  llDropdownOpen = false;
+    int   llDropdownHover = -1;
     int               srRowCount = 0;
     NoExcuseMenuRowV1 srRows[NE_SR_MENU_MAX_ROWS] = {};
     int               srHoverRow = -1;
@@ -361,6 +372,8 @@ public:
         loadChar(0x2022, m_symBullet); // •
         loadChar(0x2039, m_symPrev);   // ‹
         loadChar(0x203A, m_symNext);   // ›
+        loadChar(0x25BE, m_symDown);   // ▾
+        loadChar(0x25B4, m_symUp);     // ▴
 
         if (old) SelectObject(hdc, old);
         DeleteObject(hf);
@@ -379,13 +392,15 @@ public:
     int lineHeight() const { return m_lineH; }
 
     // Supports tiny escape tokens in ASCII strings:
-    //   \x01 = →, \x02 = ×, \x03 = •, \x04 = ‹, \x05 = ›
+    //   \x01 = →, \x02 = ×, \x03 = •, \x04 = ‹, \x05 = ›, \x06 = ▾, \x07 = ▴
     const Glyph& getGlyph(unsigned char c) const {
         if (c == 1) return m_symArrow;
         if (c == 2) return m_symTimes;
         if (c == 3) return m_symBullet;
         if (c == 4) return m_symPrev;
         if (c == 5) return m_symNext;
+        if (c == 6) return m_symDown;
+        if (c == 7) return m_symUp;
         if (c >= 32 && c < 128 && !m_ascii.empty()) return m_ascii[c - 32];
         return m_ascii[0];
     }
@@ -404,13 +419,13 @@ private:
     int  m_ascent = 12;
     int  m_lineH  = 16;
     std::vector<Glyph> m_ascii;
-    Glyph m_symArrow, m_symTimes, m_symBullet, m_symPrev, m_symNext;
+    Glyph m_symArrow, m_symTimes, m_symBullet, m_symPrev, m_symNext, m_symDown, m_symUp;
 };
 
 class ModernOverlayCanvas {
 public:
     static constexpr int MAX_W = 512;
-    static constexpr int MAX_H = 672;
+    static constexpr int MAX_H = 800;
 
     void ensureFonts() {
         if (m_fontsInit) return;
@@ -748,6 +763,7 @@ public:
         const int antiGhostRowIdx = fgGuardRowIdx + 1;
         const int srRowBase       = antiGhostRowIdx + 1;
         const int themeRowIdx = srRowBase + srCount;
+        const int llRowIdx    = themeRowIdx + 1;
 
         // Fast path: if only live telemetry stats (and/or the 1Hz REC timer pill) changed AND we have a cached
         // static backdrop, restore ONLY the dirty rows from `m_staticPremul` and redraw ONLY the live numbers (~0.08 ms CPU!).
@@ -1240,7 +1256,7 @@ public:
                 int slw = fSmall.measureWidth(syncLbl);
                 drawText(fSmall, (syncX0 + syncX1 - slw) / 2, py0 + 4, syncLbl, p.themeSync ? txtMain : txtMuted, 1.0f);
 
-                curY += rowH + 6;
+                curY += rowH + rowGap;
             }
 
             // 9. Static telemetry containers (empty cards / dividers)

@@ -195,7 +195,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.9.6";
+    std::string versionStr = "1.5.9.7";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -480,7 +480,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.9.6", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.5.9.7", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);
@@ -991,6 +991,15 @@ public:
         uint64_t pass190FailedMask4k = 0;
         uint64_t pass190FailedMask8k = 0;
         HRESULT  deviceRemovedHr = S_OK;
+        int      llMode = 1;           // 0=Off, 1=Auto, 2=Conservative, 3=Aggressive
+        bool     llActive = false;
+        bool     llYieldedNative = false;
+        int      llPath = 0;           // 0=Off, 1=NativeAL2, 2=Pxy, 3=Fence
+        float    llRenderLatMs = 0.0f;
+        float    llSleepMs = 0.0f;
+        float    llSafetyMarginMs = 0.0f;
+        uint64_t llInputTicks = 0;
+        uint64_t llStarves = 0;
     };
 
     // Snapshot last 10-30s of telemetry under mtx and write single .txt asynchronously on a background thread.
@@ -1323,6 +1332,17 @@ public:
                 (unsigned long long)p->diag.totalPresents,
                 (unsigned long long)p->diag.totalFgDispatches,
                 (unsigned long)p->diag.deviceRemovedHr); doc += buf;
+            const char* llModeStr = (p->diag.llMode == 0) ? "OFF"
+                : (p->diag.llMode == 2) ? "CONSERVATIVE"
+                : (p->diag.llMode == 3) ? "AGGRESSIVE" : "AUTO";
+            const char* llPathStr = (p->diag.llPath == 1) ? "NativeAL2"
+                : ((p->diag.llPath == 2) ? "Pxy" : ((p->diag.llPath == 3) ? "Fence" : "Off"));
+            const char* llStateStr = (p->diag.llPath == 1 || p->diag.llYieldedNative) ? "NATIVE-AL2"
+                : (p->diag.llActive ? "ACTIVE" : "STANDBY");
+            snprintf(buf, sizeof(buf), "  NoExcuse-QC     : QueueCut=%s | Path=%s | State=%s | RenderLat=%.1fms | Sleep=%.2fms | Margin=%.2fms | Ticks=%llu | Starves=%llu\n",
+                llModeStr, llPathStr, llStateStr,
+                p->diag.llRenderLatMs, p->diag.llSleepMs, p->diag.llSafetyMarginMs,
+                (unsigned long long)p->diag.llInputTicks, (unsigned long long)p->diag.llStarves); doc += buf;
             snprintf(buf, sizeof(buf), "  Loaded Modules  : %s\n", loadedMod.c_str()); doc += buf;
             if (!p->prof.gameConfigSummary.empty()) {
                 snprintf(buf, sizeof(buf), "  Game Settings   : [%s] %s\n",

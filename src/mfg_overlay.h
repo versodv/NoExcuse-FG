@@ -390,7 +390,7 @@ private:
 };
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 672;
+static constexpr UINT OVERLAY_MAX_H = 800;
 static_assert(ModernOverlayCanvas::MAX_W == (int)OVERLAY_MAX_W && ModernOverlayCanvas::MAX_H == (int)OVERLAY_MAX_H,
               "ModernOverlayCanvas MAX_W/MAX_H must match OVERLAY_MAX_W/OVERLAY_MAX_H");
 static constexpr UINT OVERLAY_POS_X = 24;
@@ -417,6 +417,7 @@ struct OverlaySettings {
     bool depthAware   = false;         // false=v1.5.6 default, true=opt-in Z-buffer Depth-Aware (cheap)
     bool fgGuard      = false;         // false=v1.5.6 default, true=opt-in Head/Whip FG Protection
     bool antiGhost    = false;         // false=off (0.00ms), true=opt-in 2X-6X rotor/hair anti-ghosting
+    int  llMode       = 0;             // NoExcuse-QC (QueueCut): 0=Off (default), 1=Auto, 2=Conservative, 3=Aggressive
 };
 
 struct OverlayCB {
@@ -735,6 +736,8 @@ public:
             if (m_menuOpen) {
                 commitTyping(changed);
                 m_menuOpen = false;
+                m_qcDropdownOpen = false;
+                m_qcDropdownHover = -1;
                 OverlayInputBlocker::instance().setBlocking(false, m_menuVk);
             } else {
                 m_menuOpen = true;
@@ -795,6 +798,8 @@ public:
             m_srHoverSub = -1;
             m_multHover = false;
             m_hdrBadgeHover = false;
+            m_qcDropdownOpen = false;
+            m_qcDropdownHover = -1;
             if (gameHwnd && m_hasModernHitMap) {
                 POINT hpt{};
                 if (GetCursorPos(&hpt) && ScreenToClient(gameHwnd, &hpt)) {
@@ -822,13 +827,17 @@ public:
                 }
             }
             if (m_selectedRow >= numRowsNav) m_selectedRow = 0;
-            if (rising(VK_UP, m_prevUp)) {
-                commitTyping(changed);
-                m_selectedRow = (m_selectedRow + numRowsNav - 1) % numRowsNav;
-            }
-            if (rising(VK_DOWN, m_prevDown)) {
-                commitTyping(changed);
-                m_selectedRow = (m_selectedRow + 1) % numRowsNav;
+            const bool trigUp   = rising(VK_UP,   m_prevUp);
+            const bool trigDown = rising(VK_DOWN, m_prevDown);
+            {
+                if (trigUp) {
+                    commitTyping(changed);
+                    m_selectedRow = (m_selectedRow + numRowsNav - 1) % numRowsNav;
+                }
+                if (trigDown) {
+                    commitTyping(changed);
+                    m_selectedRow = (m_selectedRow + 1) % numRowsNav;
+                }
             }
 
             bool trigLeft   = rising(VK_LEFT,    m_prevLeft);
@@ -1295,7 +1304,13 @@ public:
         int activeNeuralScalePct = 0,
         int knownTransferFunc = -1,
         int hudStatus = 0,
-        D3D12_RESOURCE_STATES bbEntryState = D3D12_RESOURCE_STATE_PRESENT)
+        D3D12_RESOURCE_STATES bbEntryState = D3D12_RESOURCE_STATE_PRESENT,
+        bool llActive = false,
+        int llAutoProfile = 2,
+        float llRenderLatMs = 0.0f,
+        bool llYieldedNative = false,
+        int llPath = 0,
+        float llSleepMs = 0.0f)
     {
         auto restoreBbIfEarlyExit = [&]() {
             if (cl && backBuffer && bbEntryState != D3D12_RESOURCE_STATE_PRESENT) {
@@ -1340,6 +1355,7 @@ public:
         const int  antiGhostRowIdx = fgGuardRowIdx + 1;
         const int  srRowBase       = antiGhostRowIdx + 1;
         const int  themeRowIdx   = srRowBase + srCount;
+        const int  llRowIdx      = themeRowIdx + 1;
         UINT pw = compact
             ? ((showLogToast || showBenchToast || showPackMissingToast || showLiveProfToast) ? 448u
               : (benchRec ? 416u
@@ -1418,6 +1434,15 @@ public:
             mp.depthAware = cfg.depthAware;
             mp.fgGuard = cfg.fgGuard;
             mp.antiGhost = cfg.antiGhost;
+            mp.llMode = cfg.llMode;
+            mp.llActive = llActive;
+            mp.llYieldedNative = llYieldedNative;
+            mp.llPath = llPath;
+            mp.llAutoProfile = llAutoProfile;
+            mp.llRenderLatMs = llRenderLatMs;
+            mp.llSleepMs = llSleepMs;
+            mp.llDropdownOpen = m_menuOpen && m_qcDropdownOpen;
+            mp.llDropdownHover = (m_menuOpen && m_qcDropdownOpen) ? m_qcDropdownHover : -1;
             mp.srRowCount = 0;
             for (int r = 0; r < srCount && r < NE_SR_MENU_MAX_ROWS; ++r) {
                 const int hoverSub = (m_menuOpen && m_srHoverRow == r) ? m_srHoverSub : -1;
@@ -1893,6 +1918,8 @@ private:
     int                m_srHoverSub = -1;
     bool               m_multHover = false;
     bool               m_hdrBadgeHover = false;
+    bool               m_qcDropdownOpen = false;
+    int                m_qcDropdownHover = -1;
     PFN_SrMenuGetCount m_pSrMenuGetCount = nullptr;
     PFN_SrMenuGetRow   m_pSrMenuGetRow = nullptr;
     PFN_SrMenuAction   m_pSrMenuAction = nullptr;
@@ -2094,7 +2121,14 @@ private:
             ((uint64_t)(p.depthAware ? 8192 : 0)) | ((uint64_t)(p.fgGuard ? 16384 : 0)) | ((uint64_t)(p.antiGhost ? 32768 : 0)) |
             ((uint64_t)(p.multHover ? 1 : 0) << 19) |
             ((uint64_t)(p.hdrBadgeHover ? 1 : 0) << 20) | ((uint64_t)(p.isRdna4 ? 1 : 0) << 21) |
-            ((uint64_t)(p.themeSync ? 1 : 0) << 22));
+            ((uint64_t)(p.themeSync ? 1 : 0) << 22) | ((uint64_t)(p.llActive ? 1 : 0) << 23) |
+            ((uint64_t)(p.llDropdownOpen ? 1 : 0) << 24) | ((uint64_t)(p.llYieldedNative ? 1 : 0) << 25));
+        mix((uint64_t)p.llMode);
+        mix((uint64_t)p.llPath);
+        mix((uint64_t)p.llAutoProfile);
+        mix((uint64_t)(p.llDropdownHover + 2));
+        mix((uint64_t)(int)std::lround(p.llRenderLatMs * 2.0f));
+        mix((uint64_t)(int)std::lround(p.llSleepMs * 2.0f));
         mix((uint64_t)p.srRowCount);
         mix((uint64_t)p.srHoverRow);
         mix((uint64_t)p.srHoverSub);
