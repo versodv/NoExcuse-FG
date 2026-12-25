@@ -53,7 +53,7 @@
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
 
-1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.9.7-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
+1. **Download & Extract:** Grab **`noexcuse-fg-v1.5.9.8-release.zip`** from [Releases](https://github.com/versodv/noexcuse-fg/releases/latest) and extract it anywhere (e.g. `C:\NoExcuse\`).
 2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
    - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer automatically locates your official AMD FSR 4.0.2 DLL (or guides you to download the official AMD FidelityFX SDK) and prepares your local shader cache once.
    - **Game setup:** Pick your game from the detected list (Steam, Epic, GOG, Xbox, or any folder). Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.

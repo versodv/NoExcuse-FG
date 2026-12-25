@@ -480,7 +480,10 @@ static bool runDiagPass190Inspector(
                 const bool hasActiveMotionNow    = (seq >= 14ULL  && std::isfinite(maxFlow) && maxFlow > 0.0050f);
                 const bool corruptVal        = (badValCnt >= 1u);
                 const bool exactZeroBroken   = (rgb1Any == 0u && uiLit >= 4u);
-                const bool mismatchBroken    = (uiLit >= 6u && (hiCnt >= 14u || midCnt >= 18u || (midCnt >= 14u && meanAbsDiff > 0.06f)));
+                // Only treat hi/mid grid diff as broken when HUDLess itself is dim/empty (rgb1Lit < 6);
+                // a live, illuminated, frame-updating 3D HUDLess under a full-screen 2D menu/pause/map/vignette
+                // (e.g. Cyberpunk 2077 FSR 3.1 -> MLFG 4.0.2 with rgb1Lit=25/25, staleSame=3/25) must NEVER false-trip!
+                const bool mismatchBroken    = (rgb1Lit < 6u && uiLit >= 6u && (hiCnt >= 14u || midCnt >= 18u || (midCnt >= 14u && meanAbsDiff > 0.06f)));
                 const bool staleFrozenBroken = (std::isfinite(maxFlow) && maxFlow > 0.008f && uiLit >= 8u && staleSameCnt >= 23u);
                 const bool brokenHudless     = corruptVal || exactZeroBroken || mismatchBroken || staleFrozenBroken;
                 // Static/low-flow persistent exact-zero HUDLess (e.g. Cyberpunk 2077 native FSR4 where black HUDLess
@@ -496,7 +499,8 @@ static bool runDiagPass190Inspector(
                         (unsigned long long)seq, rgb1Any, rgb1Lit, uiLit, hiCnt, midCnt, staleSameCnt, badValCnt, meanAbsDiff, maxFlow, isReset ? 1 : 0);
                 }
                 const bool cleanHealthyHudless = hasRealGameplayMotion && !isReset &&
-                                                 (rgb1Any >= 1u && uiLit >= 8u && hiCnt <= 8u && midCnt <= 12u && badValCnt == 0u && staleSameCnt < 23u);
+                                                 (rgb1Any >= 1u && uiLit >= 8u && badValCnt == 0u && staleSameCnt < 23u &&
+                                                  ((hiCnt <= 8u && midCnt <= 12u) || (rgb1Lit >= 12u && staleSameCnt < 16u)));
                 const bool motionConfirmed = (hasRealGameplayMotion || hasActiveMotionNow);
                 if (cleanHealthyHudless) {
                     // Require 3 consecutive clean samples DURING active gameplay motion (seq>=180 && maxFlow>0.0032f)

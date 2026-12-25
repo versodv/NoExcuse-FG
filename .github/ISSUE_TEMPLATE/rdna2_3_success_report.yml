@@ -33,7 +33,7 @@ body:
     attributes:
       label: NoExcuse-FG Version & Install Method
       description: Version shown in the overlay/log and how it was installed.
-      placeholder: "e.g., v1.5.9.7 via NoExcuse Launcher / Manual / OptiScaler Plugin"
+      placeholder: "e.g., v1.5.9.8 via NoExcuse Launcher / Manual / OptiScaler Plugin"
     validations:
       required: true
 
