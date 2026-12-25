@@ -331,6 +331,46 @@ bool hasSplatVelCliff(
     return false;
 }
 
+// Wider 8-tap (cardinal + diagonal) flowScale-aware 3D G-buffer MV cliff guard for flow-bleed paths (isSupPx, occFlow):
+// covers the wider 1/10.7-res flow texel halo under RDNA 2 FAST (Neural Scale 75%, ~10.7px/texel) while keeping
+// detectNoHudlessPin on the narrow 4-tap guard so 2D crosshairs stay locked near 3D edges.
+bool hasSplatVelCliffWide(
+    float2 uv, float2 v3d, float v3dPx, float resScale, float flowScaleX,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim, float2 invImgDim)
+{
+    float dPx = ((flowScaleX < 0.85f) ? 5.5f : 3.5f) * resScale;
+    float dDg = dPx * 0.70710678f;
+    float thr = max(4.5f, 0.40f * v3dPx);
+    float2 offs[8] = {
+        float2( dPx * invImgDim.x, 0.0f),
+        float2(-dPx * invImgDim.x, 0.0f),
+        float2(0.0f,  dPx * invImgDim.y),
+        float2(0.0f, -dPx * invImgDim.y),
+        float2( dDg * invImgDim.x,  dDg * invImgDim.y),
+        float2(-dDg * invImgDim.x,  dDg * invImgDim.y),
+        float2( dDg * invImgDim.x, -dDg * invImgDim.y),
+        float2(-dDg * invImgDim.x, -dDg * invImgDim.y)
+    };
+    [unroll]
+    for (int k = 0; k < 8; ++k) {
+        float2 nu = clamp(uv + offs[k], generationRectMinUV, generationRectMaxUV);
+        int2 nc0 = clamp(int2(floor(nu * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+        uint2 nrs0 = r_input_packed_splatted0to05.Load(int3(nc0, 0));
+        bool nOk0 = (nrs0.x != 2080340991u && nrs0.y >= 1u);
+        float2 nV;
+        if (nOk0) {
+            nV = 2.0f * unpackHalf2Safe(nrs0.x);
+        } else {
+            int2 nc1 = clamp(int2(floor(nu * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+            uint2 nrs1 = r_input_packed_splatted1to05.Load(int3(nc1, 0));
+            if (nrs1.x == 2080340991u || nrs1.y < 1u) return true;
+            nV = -2.0f * unpackHalf2Safe(nrs1.x);
+        }
+        if (length((nV - v3d) * imgDim) > thr) return true;
+    }
+    return false;
+}
+
 // Full-resolution (1x1 px) screen-space 2D HUD detector when game provides NO HUDLess texture (hudlessAttachedFactor == 0):
 // Locks crosshairs (opaque & semi-transparent), thin UI text, minimap, and HUD bars via 3D-G-buffer vs 2D-screen motion
 // contradiction while preserving real 3D objects (e.g. lampposts passing across uniform sky).
@@ -733,6 +773,13 @@ void rejectHudGhostEndpoints(
         float g1 = max(max(occFlow1, semiG1), smoothstep(0.052f, 0.018f, dStay1) * smoothstep(0.065f, 0.115f, dWarp));
         k1 *= (1.0f - g1);
     } else {
+        if (occFlow0 > 0.001f || occFlow1 > 0.001f) {
+            float2 uvCur = (float2(xy) + 0.5f) * invImgDim;
+            if (hasSplatVelCliffWide(uvCur, vVec, vPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim)) {
+                occFlow0 = 0.0f;
+                occFlow1 = 0.0f;
+            }
+        }
         k0 *= (1.0f - occFlow0);
         k1 *= (1.0f - occFlow1);
     }
@@ -1214,18 +1261,20 @@ float3 applyNoHudlessUiFix(
                               : (ok0 ? (2.0f * splat0) : (ok1 ? (-2.0f * splat1) : float2(0.0f, 0.0f)));
                 float  vSpPx  = length(vSpVec * imgDim);
                 float  resScaleSp = clamp(imgDim.y * (1.0f / 720.0f), 1.0f, 3.0f);
-                if (hudlessAttachedFactor == 0 && bothSplat && vSpPx > 4.5f && vRefLen < min(14.0f * resScaleSp, 0.42f * vSpPx)) {
+                bool   coherentSp = bothSplat && (length((splat0 + splat1) * imgDim) < 3.0f);
+                if (hudlessAttachedFactor == 0 && coherentSp && vSpPx > 4.5f && vRefLen < min(14.0f * resScaleSp, 0.42f * vSpPx)) {
                     float3 c0s = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
                     float3 c1s = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
                     float3 pAvgS = 0.5f * (toPerceptual3(c0s) + toPerceptual3(c1s));
                     float  lAvgS = dot(pAvgS, float3(0.299f, 0.587f, 0.114f));
                     float  satS  = max(pAvgS.r, max(pAvgS.g, pAvgS.b)) - min(pAvgS.r, min(pAvgS.g, pAvgS.b));
                     bool   darkNeutralS = (lAvgS < 0.32f && satS < 0.22f);
-                    bool supOk = !darkNeutralS && (noHudDStatic < 0.065f);
-                    if (!supOk && !darkNeutralS && noHudWaveContrast) {
+                    bool   supOk = false;
+                    if (!darkNeutralS && (noHudDStatic < 0.065f || noHudWaveContrast)) {
                         float d0s = percepDiff3(c0s, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + vSpVec, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
                         float d1s = percepDiff3(c1s, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - vSpVec, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
-                        supOk = (max(d0s, d1s) > 0.085f);
+                        supOk = (max(d0s, d1s) > 0.085f) &&
+                                !hasSplatVelCliffWide(uv, vSpVec, vSpPx, resScaleSp, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim);
                     }
                     if (supOk) {
                         float uiSup = smoothstep(0.42f * vSpPx, 0.20f * vSpPx, vRefLen) * smoothstep(4.0f, 8.0f, vSpPx);
@@ -4669,9 +4718,46 @@ bool hasSplatVelCliffPost(
     return false;
 }
 
+bool hasSplatVelCliffWidePost(
+    float2 uv, float2 v3d, float v3dPx, float resScale, float flowScaleX,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim, float2 invImgDim)
+{
+    float dPx = ((flowScaleX < 0.85f) ? 5.5f : 3.5f) * resScale;
+    float dDg = dPx * 0.70710678f;
+    float thr = max(4.5f, 0.40f * v3dPx);
+    float2 offs[8] = {
+        float2( dPx * invImgDim.x, 0.0f),
+        float2(-dPx * invImgDim.x, 0.0f),
+        float2(0.0f,  dPx * invImgDim.y),
+        float2(0.0f, -dPx * invImgDim.y),
+        float2( dDg * invImgDim.x,  dDg * invImgDim.y),
+        float2(-dDg * invImgDim.x,  dDg * invImgDim.y),
+        float2( dDg * invImgDim.x, -dDg * invImgDim.y),
+        float2(-dDg * invImgDim.x, -dDg * invImgDim.y)
+    };
+    [unroll]
+    for (int k = 0; k < 8; ++k) {
+        float2 nu = clamp(uv + offs[k], generationRectMinUV, generationRectMaxUV);
+        int2 nc0 = clamp(int2(floor(nu * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+        uint2 nrs0 = r_input_packed_splatted0to05.Load(int3(nc0, 0));
+        bool nOk0 = (nrs0.x != 2080340991u && nrs0.y >= 1u);
+        float2 nV;
+        if (nOk0) {
+            nV = 2.0f * unpackHalf2Safe(nrs0.x);
+        } else {
+            int2 nc1 = clamp(int2(floor(nu * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+            uint2 nrs1 = r_input_packed_splatted1to05.Load(int3(nc1, 0));
+            if (nrs1.x == 2080340991u || nrs1.y < 1u) return true;
+            nV = -2.0f * unpackHalf2Safe(nrs1.x);
+        }
+        if (length((nV - v3d) * imgDim) > thr) return true;
+    }
+    return false;
+}
+
 void rejectGhostPost(
     bool active, bool antiGhost, bool hasDepth, float2 depthDim, float2 invGenSpan,
-    float2 splat0Dim, float2 splat1Dim,
+    float2 splat0Dim, float2 splat1Dim, float2 uv,
     float3 c0Uv, float3 c1Uv, float2 u0, float2 u1, float3 s0Rgb, float3 s1Rgb, float2 vVec, float vPx,
     float2 imgDim, float2 invImgDim, float2 flowScale, float2 flowMinU, float2 flowMaxU,
     inout float k0, inout float k1)
@@ -4857,6 +4943,20 @@ void rejectGhostPost(
         float g1 = max(max(occFlow1, semiG1), smoothstep(0.052f, 0.018f, dStay1) * smoothstep(gWarpLo, gWarpHi, dWarp));
         k1 *= (1.0f - g1);
     } else {
+        if (occFlow0 > 0.001f || occFlow1 > 0.001f) {
+            bool uvIsFg3d = hasSplatVelCliffWidePost(uv, vVec, vPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim);
+            if (!uvIsFg3d && hasDepth) {
+                float zHereO = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
+                                   sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
+                float zBgO   = max(sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).x,
+                                   sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).x);
+                uvIsFg3d = (zBgO > zHereO + 0.06f);
+            }
+            if (uvIsFg3d) {
+                occFlow0 = 0.0f;
+                occFlow1 = 0.0f;
+            }
+        }
         k0 *= (1.0f - occFlow0);
         k1 *= (1.0f - occFlow1);
     }
@@ -5384,7 +5484,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     float3 pAvgSup = 0.5f * (pC0 + pC1);
     float  lAvgSup = dot(pAvgSup, float3(0.299f, 0.587f, 0.114f));
     float  satSup  = max(pAvgSup.r, max(pAvgSup.g, pAvgSup.b)) - min(pAvgSup.r, min(pAvgSup.g, pAvgSup.b));
-    bool   isSupPre = bothSplat && (v3dPx > 4.5f) && (vCPx < min(14.0f * resScale, 0.42f * v3dPx));
+    bool   isSupPre = coherent3d && (v3dPx > 4.5f) && (vCPx < min(14.0f * resScale, 0.42f * v3dPx));
     if (isSupPre && max3dMismatch <= 1e-4f && dStatic < 0.065f) {
         float d0s = percepDiff3(c0, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
         float d1s = percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
@@ -5393,8 +5493,20 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     // Protect dark RT shadows while still allowing static dark translucent UI panels (e.g. minimap) to suppress 3D splat bleed!
     bool   darkPanelOverride = (dStatic < 0.045f) && (vCPx < 1.5f * resScale) && (max3dMismatch > 0.12f);
     bool   darkNeutralSup = (lAvgSup < 0.32f && satSup < 0.26f) && !darkPanelOverride;
-    // Require genuine 3D motion defiance (max3dMismatch > 0.085f) so flat sunlit concrete never erases real 3D floor seams!
+    // Require genuine 3D motion defiance (max3dMismatch > 0.085f) AND protect 3D foreground silhouettes (bright light behind
+    // camera-locked isometric/3rd-person character, e.g. PoE 2 Waypoint) from being overwritten with coarse optical flow!
     bool isSupPx = isSupPre && !darkNeutralSup && (max3dMismatch > 0.085f);
+    if (isSupPx) {
+        bool supFg3d = hasSplatVelCliffWidePost(uv, v3d, v3dPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim);
+        if (!supFg3d && hasDepth) {
+            float zHereSup = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
+                                 sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
+            float zBgSup   = max(sampleLogZ2Post(r_depth1, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x,
+                                 sampleLogZ2Post(r_depth0, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x);
+            supFg3d = (zBgSup > zHereSup + 0.06f);
+        }
+        if (supFg3d) isSupPx = false;
+    }
     bool needSupWave = WaveActiveAnyTrue(isSupPx);
     float2 vFlowSup = float2(0.0f, 0.0f);
     if (needSupWave) {
@@ -5447,7 +5559,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                 float3 spRgb0 = ghostCand ? r_input_rgb0.SampleLevel(g_sampler_linear, uvS0, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
                 float3 spRgb1 = ghostCand ? r_input_rgb1.SampleLevel(g_sampler_linear, uvS1, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
                 float gk0 = 1.0f, gk1 = 1.0f;
-                rejectGhostPost(ghostCand, antiGhost, hasDepth, depthDim, invGenSpan, splat0Dim, splat1Dim, c0, c1, uvS0, uvS1, spRgb0, spRgb1, v3d, v3dPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, gk0, gk1);
+                rejectGhostPost(ghostCand, antiGhost, hasDepth, depthDim, invGenSpan, splat0Dim, splat1Dim, uv, c0, c1, uvS0, uvS1, spRgb0, spRgb1, v3d, v3dPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, gk0, gk1);
                 float dSpPair = percepDiff3(spRgb0, spRgb1);
                 float spDiffThr = antiGhost ? 0.028f : 0.045f;
                 float spFracMax = antiGhost ? 0.95f  : 0.85f;
@@ -5479,7 +5591,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                         bool   darkShadowOut = (lOutG + 0.040f < lBgG) && (satOG < 0.26f);
                         bool   fg3dOut = false;
                         if (!darkShadowOut) {
-                            fg3dOut = hasSplatVelCliffPost(uv, v3d, v3dPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim);
+                            fg3dOut = hasSplatVelCliffWidePost(uv, v3d, v3dPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim);
                             if (!fg3dOut && hasDepth) {
                                 float zHereG = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
                                                    sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
