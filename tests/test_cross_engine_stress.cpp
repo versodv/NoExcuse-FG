@@ -3545,6 +3545,228 @@ static int case_noexcuse_qc_ffx_sc_al2_off_pxy_shift() {
     return ok ? 0 : 33;
 }
 
+// =========================================================================
+// CASE 34: Issue #11 (Path of Exile 2, RX 6800) Isometric Camera-Locked 3D Character
+//          Fidelity under HUDLess=NO (2x PSO_T50_CUSTOM & 3x pass190_nohud_post)
+//   - Scrolling textured gravel ground (+12 px/frame, G-buffer MV=-12, z=2000)
+//   - Camera-locked 3D character at screen center (torso MV=0, oscillating leg/foot MV=+-4, z=1850)
+//   - Real 2D HUD bar over scrolling gravel (G-buffer MV=-12, z=2000)
+//   - Verifies zero character/halo speckle corruption at BOTH 2x and 3x while preserving 2D HUD lock.
+// =========================================================================
+static int runPoe2IsoCharacterPass(int mult, int depthAware, int& outCharBad, int& outCharTot, int& outHaloBad, int& outHaloTot, int& outHudOk, int& outHudTot, HRESULT& outDevRem) {
+    char iniBuf[160];
+    snprintf(iniBuf, sizeof(iniBuf), "[Settings]\nFrameGenMode=%d\nAutoVrrCap=2\nDisableHudless=1\nDepthAwareMfg=%d\nFgGuardMfg=0\nAntiGhostMfg=0\n", mult, depthAware);
+    writeIni(iniBuf);
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = W; sd.Height = H; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 3; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    IDXGISwapChain1* sc1 = nullptr; IDXGISwapChain4* sc4 = nullptr;
+    if (FAILED(env.fac->CreateSwapChainForHwnd(env.cq, env.hwnd, &sd, nullptr, nullptr, &sc1)) || !sc1) {
+        env.cleanup(); return 98;
+    }
+    sc1->QueryInterface(IID_PPV_ARGS(&sc4)); sc1->Release();
+
+    ffxCreateBackendDX12Desc be = {};
+    be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0x20u; // non-inverted depth (inv=0, inf=0) matching PoE 2 D24S8!
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    g_fgCtx = nullptr;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) { sc4->Release(); env.cleanup(); return 97; }
+
+    ID3D12Resource* d       = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv      = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* realTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* genTex  = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    if (!d || !mv || !realTex || !genTex) {
+        if (d) d->Release(); if (mv) mv->Release(); if (realTex) realTex->Release(); if (genTex) genTex->Release();
+        g_api.destroy(&g_fgCtx, nullptr); sc4->Release(); env.cleanup(); return 96;
+    }
+
+    const float zNear = 200.0f, zFar = 37000.0f;
+    auto linToNonInvZ = [&](float z) -> float {
+        return (zFar * (z - zNear)) / (z * (zFar - zNear));
+    };
+    const float dGround = linToNonInvZ(2000.0f);
+    const float dChar   = linToNonInvZ(1850.0f); // delta log2(z) = 0.112 (isometric!)
+    const float groundVelX = 12.0f;
+    const uint16_t mvGroundX = f32ToF16(-groundVelX);
+    const uint16_t mvZero    = f32ToF16(0.0f);
+
+    FfxConfigureFG cfg = {};
+    cfg.header.type = 0x00020002ULL;
+    cfg.swapChain = sc4;
+    cfg.frameGenerationEnabled = true;
+    cfg.allowAsyncWorkloads = false;
+    cfg.flags = 0x20u;
+    cfg.generationRect = {0, 0, (int)W, (int)H};
+
+    std::vector<float> depthCpu((size_t)W * H);
+    std::vector<uint16_t> mvCpu((size_t)W * H * 2);
+    std::vector<uint8_t> rgba((size_t)W * H * 4);
+    bool failed = false;
+    int prevLegShift = 0;
+    for (int f = 1; f <= 7; ++f) {
+        const int legShift = (f % 2 == 0) ? 4 : -4;
+        const float legVelX = (f == 1) ? 0.0f : float(legShift - prevLegShift);
+        const uint16_t mvLegX = f32ToF16(-legVelX);
+        prevLegShift = legShift;
+
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const bool inTorso = (x >= 608u && x < 672u && y >= 280u && y < 380u);
+                const int lx = (int)x - legShift;
+                const bool inLeg   = (lx >= 620 && lx < 660 && y >= 380u && y < 436u);
+                const bool inHud   = (x >= 960u && x < 1040u && y >= 120u && y < 126u);
+                size_t pIdx = (size_t)y * W + x;
+                size_t cIdx = pIdx * 4u;
+
+                // Textured dark gravel ground scrolling at +12 px/frame
+                int gx = ((int)x - f * (int)groundVelX) & 31;
+                int gy = (int)y & 31;
+                uint8_t gBase = ((gx ^ gy) & 8) ? 56u : 42u;
+                depthCpu[pIdx] = dGround;
+                mvCpu[pIdx * 2 + 0] = mvGroundX;
+                mvCpu[pIdx * 2 + 1] = mvZero;
+                rgba[cIdx + 0] = gBase; rgba[cIdx + 1] = (uint8_t)(gBase + 3u); rgba[cIdx + 2] = (uint8_t)(gBase + 6u); rgba[cIdx + 3] = 255u;
+
+                if (inTorso) {
+                    depthCpu[pIdx] = dChar;
+                    mvCpu[pIdx * 2 + 0] = mvZero;
+                    rgba[cIdx + 0] = 68u; rgba[cIdx + 1] = 128u; rgba[cIdx + 2] = 72u;
+                } else if (inLeg) {
+                    depthCpu[pIdx] = dChar;
+                    mvCpu[pIdx * 2 + 0] = mvLegX;
+                    // Light grey leg wrap + dark sandal at bottom
+                    if (y >= 418u) { rgba[cIdx + 0] = 12u; rgba[cIdx + 1] = 10u; rgba[cIdx + 2] = 12u; }
+                    else           { rgba[cIdx + 0] = 148u; rgba[cIdx + 1] = 152u; rgba[cIdx + 2] = 158u; }
+                }
+                if (inHud) {
+                    // Real 2D HUD does NOT modify 3D depth or G-buffer MV!
+                    rgba[cIdx + 0] = 238u; rgba[cIdx + 1] = 204u; rgba[cIdx + 2] = 92u;
+                }
+            }
+        }
+        env.uploadBytes(d,  W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthCpu.data());
+        env.uploadBytes(mv, W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvCpu.data());
+        env.uploadRgba8(realTex, W, H, D3D12_RESOURCE_STATE_COMMON, rgba);
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f; prep.flags = 0x20u;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = 16.6f; prep.reset = (f == 1);
+        prep.cameraNear = zNear; prep.cameraFar = zFar;
+        prep.cameraFovAngleVertical = 0.66f; prep.viewSpaceToMetersFactor = 0.01f;
+        prep.depth = mkRes(d, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mv, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        g_api.dispatch(&g_fgCtx, &prep.header);
+
+        D3D12_RESOURCE_BARRIER bIn[2] = {};
+        bIn[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[0].Transition = {realTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        bIn[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[1].Transition = {genTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        env.cl->ResourceBarrier(2, bIn);
+
+        FfxDispatchFG fd = {};
+        fd.header.type = 0x00020003ULL;
+        fd.commandList = env.cl;
+        fd.presentColor = mkRes(realTex, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        fd.outputs[0]   = mkRes(genTex,  W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 2, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        fd.numGeneratedFrames = 1;
+        fd.reset = (f == 1);
+        fd.backbufferTransferFunction = 0;
+        fd.minMaxLuminance[0] = 0.0f; fd.minMaxLuminance[1] = 1000.0f;
+        fd.generationRect = {0, 0, (int)W, (int)H};
+        fd.frameID = (uint64_t)f;
+        if (g_api.dispatch(&g_fgCtx, &fd.header) != 0) { failed = true; break; }
+
+        D3D12_RESOURCE_BARRIER bOut[2] = {};
+        bOut[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[0].Transition = {realTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+        bOut[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[1].Transition = {genTex, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+        env.cl->ResourceBarrier(2, bOut);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    }
+
+    auto g0 = env.readbackTex(genTex, D3D12_RESOURCE_STATE_COMMON, 4);
+    outCharBad = 0; outCharTot = 0;
+    outHaloBad = 0; outHaloTot = 0;
+    outHudOk   = 0; outHudTot  = 0;
+    // 1. Character torso interior (x=616..664, y=290..370): must remain green tunic (G > R + 20), NOT gravel holes!
+    for (uint32_t y = 290; y < 370; y += 2) {
+        for (uint32_t x = 616; x < 664; x += 2) {
+            size_t idx = ((size_t)y * W + x) * 4u;
+            if ((int)g0[idx + 1] < (int)g0[idx + 0] + 18) outCharBad++;
+            outCharTot++;
+        }
+    }
+    // 2. Halo band outside character legs/torso (x=576..598 and x=682..704, y=290..430): must stay gravel (no pure black/green speckles!)
+    for (uint32_t y = 290; y < 430; y += 2) {
+        for (uint32_t x = 576; x < 598; ++x) {
+            size_t idx = ((size_t)y * W + x) * 4u;
+            int r = g0[idx + 0], g = g0[idx + 1], b = g0[idx + 2];
+            if (r < 20 || g > r + 25 || r > 110) outHaloBad++;
+            outHaloTot++;
+        }
+        for (uint32_t x = 682; x < 704; ++x) {
+            size_t idx = ((size_t)y * W + x) * 4u;
+            int r = g0[idx + 0], g = g0[idx + 1], b = g0[idx + 2];
+            if (r < 20 || g > r + 25 || r > 110) outHaloBad++;
+            outHaloTot++;
+        }
+    }
+    // 3. Real 2D HUD gold bar (x=966..1034, y=121..124): must stay locked gold (R > 160 && G > 140)!
+    for (uint32_t y = 121; y <= 124; ++y) {
+        for (uint32_t x = 966; x < 1034; x += 2) {
+            size_t idx = ((size_t)y * W + x) * 4u;
+            if (g0[idx + 0] > 160u && g0[idx + 1] > 140u) outHudOk++;
+            outHudTot++;
+        }
+    }
+
+    outDevRem = env.dev->GetDeviceRemovedReason();
+    genTex->Release(); realTex->Release(); d->Release(); mv->Release();
+    g_api.destroy(&g_fgCtx, nullptr);
+    sc4->Release();
+    env.cleanup();
+    return failed ? 1 : 0;
+}
+
+static int case_poe2_isometric_nohudless_character_fidelity() {
+    int cBad2 = 0, cTot2 = 0, hBad2 = 0, hTot2 = 0, uOk2 = 0, uTot2 = 0; HRESULT dr2 = S_OK;
+    int rc2 = runPoe2IsoCharacterPass(2, 0, cBad2, cTot2, hBad2, hTot2, uOk2, uTot2, dr2);
+    int cBad3 = 0, cTot3 = 0, hBad3 = 0, hTot3 = 0, uOk3 = 0, uTot3 = 0; HRESULT dr3 = S_OK;
+    int rc3 = runPoe2IsoCharacterPass(3, 1, cBad3, cTot3, hBad3, hTot3, uOk3, uTot3, dr3);
+    printf("[CASE34 poe2_isometric_nohudless_character_fidelity] 2x(charBad=%d/%d haloBad=%d/%d hudOk=%d/%d dr=0x%08lX) 3x(charBad=%d/%d haloBad=%d/%d hudOk=%d/%d dr=0x%08lX)\n",
+           cBad2, cTot2, hBad2, hTot2, uOk2, uTot2, (unsigned long)dr2,
+           cBad3, cTot3, hBad3, hTot3, uOk3, uTot3, (unsigned long)dr3);
+    const bool ok2 = (rc2 == 0 && SUCCEEDED(dr2) && cTot2 > 0 && hTot2 > 0 && uTot2 > 0 &&
+                      cBad2 <= cTot2 / 25 && hBad2 <= hTot2 / 25 && uOk2 >= (uTot2 * 7) / 10);
+    const bool ok3 = (rc3 == 0 && SUCCEEDED(dr3) && cTot3 > 0 && hTot3 > 0 && uTot3 > 0 &&
+                      cBad3 <= cTot3 / 25 && hBad3 <= hTot3 / 25 && uOk3 >= (uTot3 * 7) / 10);
+    return (ok2 && ok3) ? 0 : 34;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -3606,6 +3828,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "noexcuse_qc_ffx_sc_6x_low_jitter") == 0) return case_noexcuse_qc_ffx_sc_6x_low_jitter();
         if (strcmp(c, "noexcuse_qc_ffx_sc_async_on_al2_yield") == 0) return case_noexcuse_qc_ffx_sc_async_on_al2_yield();
         if (strcmp(c, "noexcuse_qc_ffx_sc_al2_off_pxy_shift") == 0) return case_noexcuse_qc_ffx_sc_al2_off_pxy_shift();
+        if (strcmp(c, "poe2_isometric_nohudless_character_fidelity") == 0) return case_poe2_isometric_nohudless_character_fidelity();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -3645,9 +3868,10 @@ int main(int argc, char** argv) {
         "noexcuse_qc_phase_locked_low_jitter",
         "noexcuse_qc_ffx_sc_6x_low_jitter",
         "noexcuse_qc_ffx_sc_async_on_al2_yield",
-        "noexcuse_qc_ffx_sc_al2_off_pxy_shift"
+        "noexcuse_qc_ffx_sc_al2_off_pxy_shift",
+        "poe2_isometric_nohudless_character_fidelity"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (33 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (34 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

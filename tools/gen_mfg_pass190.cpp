@@ -281,6 +281,56 @@ bool detectSemiHudLinear(
     return (outAlpha > 0.01f);
 }
 
+// Returns true when uChk sits on a 3D foreground object (own G-buffer MV != vRef or splat hole) rather than a 2D HUD over vRef.
+bool is3dFgSplatEndpoint(
+    float2 uChk, float2 vRef, float vRefPx,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim)
+{
+    int2 hc0 = clamp(int2(floor(uChk * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+    int2 hc1 = clamp(int2(floor(uChk * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+    uint2 hrs0 = r_input_packed_splatted0to05.Load(int3(hc0, 0));
+    uint2 hrs1 = r_input_packed_splatted1to05.Load(int3(hc1, 0));
+    bool hOk0 = (hrs0.x != 2080340991u && hrs0.y >= 1u);
+    bool hOk1 = (hrs1.x != 2080340991u && hrs1.y >= 1u);
+    if (!hOk0 && !hOk1) return true;
+    float2 hv3d = (hOk0 && hOk1) ? (unpackHalf2Safe(hrs0.x) - unpackHalf2Safe(hrs1.x))
+                : (hOk0 ? (2.0f * unpackHalf2Safe(hrs0.x)) : (-2.0f * unpackHalf2Safe(hrs1.x)));
+    return (length((hv3d - vRef) * imgDim) > max(4.0f, 0.35f * vRefPx));
+}
+
+// Returns true when uv sits within +-3px of a 3D G-buffer MV boundary/disocclusion cliff (e.g. camera-locked isometric/3rd-person character silhouette).
+bool hasSplatVelCliff(
+    float2 uv, float2 v3d, float v3dPx, float resScale,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim, float2 invImgDim)
+{
+    float dPx = 3.0f * resScale;
+    float thr = max(4.5f, 0.40f * v3dPx);
+    float2 offs[4] = {
+        float2( dPx * invImgDim.x, 0.0f),
+        float2(-dPx * invImgDim.x, 0.0f),
+        float2(0.0f,  dPx * invImgDim.y),
+        float2(0.0f, -dPx * invImgDim.y)
+    };
+    [unroll]
+    for (int k = 0; k < 4; ++k) {
+        float2 nu = clamp(uv + offs[k], generationRectMinUV, generationRectMaxUV);
+        int2 nc0 = clamp(int2(floor(nu * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+        uint2 nrs0 = r_input_packed_splatted0to05.Load(int3(nc0, 0));
+        bool nOk0 = (nrs0.x != 2080340991u && nrs0.y >= 1u);
+        float2 nV;
+        if (nOk0) {
+            nV = 2.0f * unpackHalf2Safe(nrs0.x);
+        } else {
+            int2 nc1 = clamp(int2(floor(nu * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+            uint2 nrs1 = r_input_packed_splatted1to05.Load(int3(nc1, 0));
+            if (nrs1.x == 2080340991u || nrs1.y < 1u) return true;
+            nV = -2.0f * unpackHalf2Safe(nrs1.x);
+        }
+        if (length((nV - v3d) * imgDim) > thr) return true;
+    }
+    return false;
+}
+
 // Full-resolution (1x1 px) screen-space 2D HUD detector when game provides NO HUDLess texture (hudlessAttachedFactor == 0):
 // Locks crosshairs (opaque & semi-transparent), thin UI text, minimap, and HUD bars via 3D-G-buffer vs 2D-screen motion
 // contradiction while preserving real 3D objects (e.g. lampposts passing across uniform sky).
@@ -347,8 +397,9 @@ half4 detectNoHudlessPin(
     outWaveContrast = (wSpanC > 0.055f) || (WaveActiveMax(dStatic) > 0.075f);
     outDStatic = dStatic;
 
+    bool coherent3dPin = ok0 && ok1 && (length((sp0 + sp1) * imgDim) < 3.5f);
     bool opaqueCand = (v3dPx >= 1.1f) && (dStatic <= 0.060f);
-    bool semiCand   = (wSpanBoth > 0.060f) && (v3dPx >= 1.5f) && (dStatic > 0.045f) && (dStatic < 0.55f);
+    bool semiCand   = coherent3dPin && (wSpanBoth > 0.060f) && (v3dPx >= 1.5f) && (dStatic > 0.045f) && (dStatic < 0.55f);
     if (WaveActiveAllTrue(!opaqueCand && !semiCand)) return half4(0.0h, 0.0h, 0.0h, 0.0h);
     if (!opaqueCand && !semiCand) return half4(0.0h, 0.0h, 0.0h, 0.0h);
 
@@ -360,6 +411,10 @@ half4 detectNoHudlessPin(
     if (!opaqueCand) {
         float3 aH; float k; float semiA;
         if (detectSemiHudLinear(c0, c1, b0, b1, aH, k, semiA)) {
+            float resScaleS = clamp(imgDim.y * (1.0f / 720.0f), 1.0f, 3.0f);
+            if (hasSplatVelCliff(uv, v3d, v3dPx, resScaleS, splat0Dim, splat1Dim, imgDim, invImgDim)) {
+                return half4(0.0h, 0.0h, 0.0h, 0.0h);
+            }
             float2 f0s = sampleFlowScaled(rw_output_flow_0to05, uv, flowScale, flowMinU, flowMaxU);
             float2 f1s = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
             float2 vFs = f1s - f0s;
@@ -434,8 +489,7 @@ half4 detectNoHudlessPin(
     float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
     float2 vFlow = f1 - f0;
     float vFlowPx = length(vFlow * imgDim);
-    bool coherent3dPin = ok0 && ok1 && (length((sp0 + sp1) * imgDim) < 3.5f);
-    // Protect broad dark neutral RT cast shadows & first-person hands/fingers (3D foreground disocclusion edges)
+    // Protect broad dark neutral RT cast shadows & 3D foreground silhouettes (1st-person hands, isometric/3rd-person characters)
     // from being false-pinned as static 2D HUD!
     float3 pAvgC = 0.5f * (pC0 + pC1);
     float  lAvgC = dot(pAvgC, float3(0.299f, 0.587f, 0.114f));
@@ -457,9 +511,9 @@ half4 detectNoHudlessPin(
         }
     }
     if (!coherent3dPin) {
-        // First-person hands/fingers/weapons create one-sided 3D splat cliffs -> never box/edge-pin!
+        // 3D foreground silhouettes (hands/weapons/isometric character limbs) create 1-sided splat cliffs -> never pin!
         sEdge = 0.0f;
-        if (dStatic > 0.018f || minMove < 0.12f) sThin = 0.0f;
+        sThin = 0.0f;
     }
     // Guard sEdge against 3D ground/concrete pixels adjacent to cast shadows where one side matches v3d and optical flow is fast:
     if (minMove < 0.040f && vFlowPx > max(2.5f * resScale, 0.35f * v3dPx)) {
@@ -476,6 +530,10 @@ half4 detectNoHudlessPin(
     float motionScale = smoothstep(1.1f, 2.4f, v3dPx);
     float alpha = saturate(staticConf * motionScale * max(sThin, max(sEdge, sBox)));
     if (alpha <= 0.002f) return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    // 3D foreground silhouette guard: never pin pixels adjacent to a 3D G-buffer MV cliff (e.g. PoE2 camera-locked character)!
+    if (hasSplatVelCliff(uv, v3d, v3dPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim)) {
+        return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    }
     // Self-overlap-safe optical-flow motion guard: reject moving weapons/hands/RT shadows (>=1px), NEVER static crosshair brackets shifted along themselves!
     if (vFlowPx >= 1.0f) {
         float selfMaxPx = 7.0f * resScale;
@@ -497,6 +555,7 @@ half4 detectNoHudlessPin(
 // Rejects ghost HUD/UI copies when a moving 3D pixel warps from a static, swaying, or wiping 2D UI coordinate (u0 or u1)
 void rejectHudGhostEndpoints(
     bool active, uint2 xy, float2 u0, float2 u1, float3 s0Rgb, float3 s1Rgb, float2 vVec, float vPx,
+    float2 splat0Dim, float2 splat1Dim,
     float2 imgDim, float2 invImgDim, float2 flowScale, float2 flowMinU, float2 flowMaxU,
     inout float k0, inout float k1)
 {
@@ -597,6 +656,16 @@ void rejectHudGhostEndpoints(
                     else        { u1IsHud = true; semiG1 = sA; }
                 }
             }
+        }
+    }
+
+    // 3D foreground G-buffer MV guard: a real 2D HUD does NOT write to the 3D G-buffer MV (so splat(uChk) ~ vVec),
+    // whereas a camera-locked 3D character / limb / weapon DOES write its own slow 3D MV (splat(uChk) != vVec)!
+    if (u0IsHud != u1IsHud) {
+        float2 uChk = u0IsHud ? u0 : u1;
+        if (is3dFgSplatEndpoint(uChk, vVec, vPx, splat0Dim, splat1Dim, imgDim)) {
+            if (u0IsHud) { u0IsHud = false; occFlow0 = 0.0f; semiG0 = 0.0f; }
+            else         { u1IsHud = false; occFlow1 = 0.0f; semiG1 = 0.0f; }
         }
     }
 
@@ -704,7 +773,7 @@ float3 applyNoHudlessUiFix(
         vc = fastVel(uv + vOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
         vc = fastVel(uv - vOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
     }
-    bool hasSlowFlow = (minLenSq <= maxSlowPx * maxSlowPx);
+    bool hasSlowFlow = coherent3d && (minLenSq <= maxSlowPx * maxSlowPx);
     float diffFl3d = length((vCenterIn - v3d) * imgDim);
     bool maybeWipe = coherent3d && (length(vCenterIn * imgDim) < max(4.0f * resScale, 0.25f * v3dPx)) && (diffFl3d > max(6.5f * resScale, 0.35f * v3dPx));
     if (!WaveActiveAnyTrue(hasSlowFlow || maybeWipe)) return synthRgb;
@@ -718,6 +787,7 @@ float3 applyNoHudlessUiFix(
     float min3dMis = min(d0_3d_cur, d1_3d_cur);
     if (!WaveActiveAnyTrue((hasSlowFlow || maybeWipe) && max3dMis > 0.085f)) return synthRgb;
     if (max3dMis <= 0.085f) return synthRgb;
+    if (hasSplatVelCliff(uv, v3d, v3dPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim)) return synthRgb;
 
     // 1. Swaying 2D dialogue text & 1px divider lock (runs ONLY on ~3-5% waves touching slow 2D UI):
     [branch]
@@ -1185,7 +1255,7 @@ float3 applyNoHudlessUiFix(
                 float3 spRgb0 = r_input_rgb0.SampleLevel(g_sampler_linear, uvSplat0, 0.0f).rgb;
                 float3 spRgb1 = r_input_rgb1.SampleLevel(g_sampler_linear, uvSplat1, 0.0f).rgb;
                 float sk0 = k0, sk1 = k1;
-                rejectHudGhostEndpoints(ws0Raw + ws1Raw > 0.05f, tid.xy, uvSplat0, uvSplat1, spRgb0, spRgb1, vSpVec, vSpPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, sk0, sk1);
+                rejectHudGhostEndpoints(ws0Raw + ws1Raw > 0.05f, tid.xy, uvSplat0, uvSplat1, spRgb0, spRgb1, vSpVec, vSpPx, splat0Dim, splat1Dim, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, sk0, sk1);
                 float ws0 = ws0Raw * sk0 + ws1Raw * (1.0f - sk1) * v0Valid * sk0;
                 float ws1 = ws1Raw * sk1 + ws0Raw * (1.0f - sk0) * v1Valid * sk1;
 
@@ -1211,7 +1281,7 @@ float3 applyNoHudlessUiFix(
                 float vFlPx = length(vFlow * imgDim);
                 float fk0 = (vFlPx > 6.0f) ? k0 : 1.0f;
                 float fk1 = (vFlPx > 6.0f) ? k1 : 1.0f;
-                rejectHudGhostEndpoints(w03.z + w03.w > 0.05f, tid.xy, uvF0, uvF1, flRgb0, flRgb1, vFlow, vFlPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, fk0, fk1);
+                rejectHudGhostEndpoints(w03.z + w03.w > 0.05f, tid.xy, uvF0, uvF1, flRgb0, flRgb1, vFlow, vFlPx, splat0Dim, splat1Dim, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, fk0, fk1);
                 float mw2Raw = w03.z * SCALE_1;
                 float mw3Raw = w03.w * SCALE_0;
                 float mw2 = mw2Raw * fk0 + mw3Raw * (1.0f - fk1) * fk0;
@@ -1243,7 +1313,7 @@ float3 applyNoHudlessUiFix(
             float3 bg0 = r_input_rgb0.SampleLevel(g_sampler_linear, uB0, 0.0f).rgb;
             float3 bg1 = r_input_rgb1.SampleLevel(g_sampler_linear, uB1, 0.0f).rgb;
             float bk0 = 1.0f, bk1 = 1.0f;
-            rejectHudGhostEndpoints(true, tid.xy, uB0, uB1, bg0, bg1, vBg, length(vBg * imgDim), imgDim, invImgDim, flowScale, flowMinU, flowMaxU, bk0, bk1);
+            rejectHudGhostEndpoints(true, tid.xy, uB0, uB1, bg0, bg1, vBg, length(vBg * imgDim), splat0Dim, splat1Dim, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, bk0, bk1);
             float eB0 = length((fastVel(uB0, flowScale, flowMinU, flowMaxU) - vBg) * imgDim);
             float eB1 = length((fastVel(uB1, flowScale, flowMinU, flowMaxU) - vBg) * imgDim);
             float wF1 = smoothstep(-6.0f, 6.0f, eB0 - eB1);
@@ -4551,8 +4621,57 @@ bool detectSemiHudLinear(
     return (outAlpha > 0.01f);
 }
 
+bool is3dFgSplatEndpointPost(
+    float2 uChk, float2 vRef, float vRefPx,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim)
+{
+    int2 hc0 = clamp(int2(floor(uChk * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+    int2 hc1 = clamp(int2(floor(uChk * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+    uint2 hrs0 = r_input_packed_splatted0to05.Load(int3(hc0, 0));
+    uint2 hrs1 = r_input_packed_splatted1to05.Load(int3(hc1, 0));
+    bool hOk0 = (hrs0.x != 2080340991u && hrs0.y >= 1u);
+    bool hOk1 = (hrs1.x != 2080340991u && hrs1.y >= 1u);
+    if (!hOk0 && !hOk1) return true;
+    float2 hv3d = (hOk0 && hOk1) ? (unpackHalf2Safe(hrs0.x) - unpackHalf2Safe(hrs1.x))
+                : (hOk0 ? (2.0f * unpackHalf2Safe(hrs0.x)) : (-2.0f * unpackHalf2Safe(hrs1.x)));
+    return (length((hv3d - vRef) * imgDim) > max(4.0f, 0.35f * vRefPx));
+}
+
+bool hasSplatVelCliffPost(
+    float2 uv, float2 v3d, float v3dPx, float resScale,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim, float2 invImgDim)
+{
+    float dPx = 3.0f * resScale;
+    float thr = max(4.5f, 0.40f * v3dPx);
+    float2 offs[4] = {
+        float2( dPx * invImgDim.x, 0.0f),
+        float2(-dPx * invImgDim.x, 0.0f),
+        float2(0.0f,  dPx * invImgDim.y),
+        float2(0.0f, -dPx * invImgDim.y)
+    };
+    [unroll]
+    for (int k = 0; k < 4; ++k) {
+        float2 nu = clamp(uv + offs[k], generationRectMinUV, generationRectMaxUV);
+        int2 nc0 = clamp(int2(floor(nu * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+        uint2 nrs0 = r_input_packed_splatted0to05.Load(int3(nc0, 0));
+        bool nOk0 = (nrs0.x != 2080340991u && nrs0.y >= 1u);
+        float2 nV;
+        if (nOk0) {
+            nV = 2.0f * unpackHalf2Safe(nrs0.x);
+        } else {
+            int2 nc1 = clamp(int2(floor(nu * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+            uint2 nrs1 = r_input_packed_splatted1to05.Load(int3(nc1, 0));
+            if (nrs1.x == 2080340991u || nrs1.y < 1u) return true;
+            nV = -2.0f * unpackHalf2Safe(nrs1.x);
+        }
+        if (length((nV - v3d) * imgDim) > thr) return true;
+    }
+    return false;
+}
+
 void rejectGhostPost(
     bool active, bool antiGhost, bool hasDepth, float2 depthDim, float2 invGenSpan,
+    float2 splat0Dim, float2 splat1Dim,
     float3 c0Uv, float3 c1Uv, float2 u0, float2 u1, float3 s0Rgb, float3 s1Rgb, float2 vVec, float vPx,
     float2 imgDim, float2 invImgDim, float2 flowScale, float2 flowMinU, float2 flowMaxU,
     inout float k0, inout float k1)
@@ -4654,13 +4773,19 @@ void rejectGhostPost(
         }
     }
 
-    // 1st-person 3D foreground depth guard: never mistake near hands/fingers/weapons (zBg > zHud + 0.55) for 2D HUD ghosts!
-    if (hasDepth && (u0IsHud != u1IsHud)) {
-        float zHud = u0IsHud ? sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).y
-                             : sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).y;
-        float zBg  = u0IsHud ? sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).x
-                             : sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).x;
-        if (zBg > zHud + 0.55f) {
+    // 3D foreground guard (depth + G-buffer MV): never mistake 1st-person hands/weapons OR camera-locked
+    // 3rd-person/isometric characters (e.g. Path of Exile 2, log2(zBg)-log2(zFg) ~ 0.06..0.15) for 2D HUD ghosts!
+    if (u0IsHud != u1IsHud) {
+        float2 uChk = u0IsHud ? u0 : u1;
+        bool isFg3dEp = is3dFgSplatEndpointPost(uChk, vVec, vPx, splat0Dim, splat1Dim, imgDim);
+        if (!isFg3dEp && hasDepth) {
+            float zHud = u0IsHud ? sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).y
+                                 : sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).y;
+            float zBg  = u0IsHud ? sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).x
+                                 : sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).x;
+            isFg3dEp = (zBg > zHud + 0.06f);
+        }
+        if (isFg3dEp) {
             if (u0IsHud) { u0IsHud = false; occFlow0 = 0.0f; semiG0 = 0.0f; }
             else         { u1IsHud = false; occFlow1 = 0.0f; semiG1 = 0.0f; }
         }
@@ -4985,8 +5110,9 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
 
     // 2. Static 2D HUD / Crosshair / Text pin detector (0 extra VGPRs; skips ~95% of moving 3D edges!)
     half4 hudPack = half4(0.0h, 0.0h, 0.0h, 0.0h);
+    bool coherent3dPin = bothSplat && (length((sp0 + sp1) * imgDim) < 3.5f);
     bool pinCand  = (v3dPx >= 1.1f) && (dStatic <= 0.060f);
-    bool semiPinC = (wSpanBoth > (antiGhost ? 0.060f : 0.12f)) && (v3dPx >= 1.5f) && (dStatic > 0.045f) && (dStatic < 0.55f);
+    bool semiPinC = coherent3dPin && (wSpanBoth > (antiGhost ? 0.060f : 0.12f)) && (v3dPx >= 1.5f) && (dStatic > 0.045f) && (dStatic < 0.55f);
     [branch]
     if (WaveActiveAnyTrue(pinCand || semiPinC)) {
         if (pinCand || semiPinC) {
@@ -5027,7 +5153,6 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                     float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
                     float2 vFlow = f1 - f0;
                     float vFlowPx = length(vFlow * imgDim);
-                    bool coherent3dPin = bothSplat && (length((sp0 + sp1) * imgDim) < 3.5f);
                     float3 pAvgC = 0.5f * (pC0 + pC1);
                     float  lAvgC = dot(pAvgC, float3(0.299f, 0.587f, 0.114f));
                     float  satC  = max(pAvgC.r, max(pAvgC.g, pAvgC.b)) - min(pAvgC.r, min(pAvgC.g, pAvgC.b));
@@ -5052,18 +5177,22 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                     }
                     if (!coherent3dPin) {
                         sEdge = 0.0f;
-                        if (dStatic > 0.018f || minMove < 0.12f) sThin = 0.0f;
+                        sThin = 0.0f;
                     }
                     if (minMove < 0.040f && vFlowPx > max(2.5f * resScalePin, 0.35f * v3dPx)) {
                         sEdge = 0.0f;
                     }
                     bool isFg3dBox = false;
-                    if (hasDepth && coherent3dPin && !isDarkNeutralShadow && v3dPx > 2.5f && maxMove > 0.035f) {
+                    if (hasDepth && coherent3dPin && !isDarkNeutralShadow && v3dPx > 1.1f && maxMove > 0.035f) {
                         float zHere = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
                                           sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
                         float zBgPin = max(sampleLogZ2Post(r_depth1, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x,
                                            sampleLogZ2Post(r_depth0, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x);
-                        isFg3dBox = (zBgPin > zHere + 0.55f);
+                        isFg3dBox = (zBgPin > zHere + 0.06f);
+                    }
+                    if (isFg3dBox) {
+                        sThin = 0.0f;
+                        sEdge = 0.0f;
                     }
                     float sBox = (coherent3dPin && !isDarkNeutralShadow && !isFg3dBox && v3dPx > 2.5f)
                         ? (smoothstep(2.5f, 5.0f, v3dPx)
@@ -5074,7 +5203,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                     float staticConf  = 1.0f - smoothstep(0.020f, 0.058f, dStatic);
                     float motionScale = smoothstep(1.1f, 2.4f, v3dPx);
                     float alpha = saturate(staticConf * motionScale * max(sThin, max(sEdge, sBox)));
-                    if (alpha > 0.002f) {
+                    if (alpha > 0.002f && !hasSplatVelCliffPost(uv, v3d, v3dPx, resScalePin, splat0Dim, splat1Dim, imgDim, invImgDim)) {
                         bool movedWithFlow = false;
                         if (vFlowPx >= 1.0f) {
                             float selfMaxPx = 7.0f * resScalePin;
@@ -5099,7 +5228,16 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                 }
             } else if (min(dFwd, dBwd) >= 0.055f) {
                 float3 sAH; float sK; float sA;
-                if (detectSemiHudLinear(c0, c1, b0, b1, sAH, sK, sA)) {
+                float resScaleSemi = clamp(imgDim.y * (1.0f / 720.0f), 1.0f, 3.0f);
+                bool semiFg3d = hasSplatVelCliffPost(uv, v3d, v3dPx, resScaleSemi, splat0Dim, splat1Dim, imgDim, invImgDim);
+                if (!semiFg3d && hasDepth) {
+                    float zHereS = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
+                                       sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
+                    float zBgS   = max(sampleLogZ2Post(r_depth1, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x,
+                                       sampleLogZ2Post(r_depth0, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x);
+                    semiFg3d = (zBgS > zHereS + 0.06f);
+                }
+                if (!semiFg3d && detectSemiHudLinear(c0, c1, b0, b1, sAH, sK, sA)) {
                     float2 vFs = fastVel(uv, flowScale, flowMinU, flowMaxU);
                     bool movedWithFlow = false;
                     float vFsPx = length(vFs * imgDim);
@@ -5169,7 +5307,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
             vc = fastVel(uv + vOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
             vc = fastVel(uv - vOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
         }
-        hasSlowFlow = (v3dPx > 2.5f) && (minLenSq <= maxSlowPx * maxSlowPx);
+        hasSlowFlow = coherent3d && (v3dPx > 2.5f) && (minLenSq <= maxSlowPx * maxSlowPx);
         bool maybeWipe = coherent3d && (v3dPx > 2.5f) && (vCPx < max(4.0f * resScale, 0.25f * v3dPx)) && (length((vC - v3d) * imgDim) > max(6.5f * resScale, 0.35f * v3dPx));
         [branch]
         if (WaveActiveAnyTrue(hasSlowFlow || maybeWipe)) {
@@ -5177,6 +5315,12 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
             float d1_3d = percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
             max3dMismatch = max(d0_3d, d1_3d);
             min3dMismatch = min(d0_3d, d1_3d);
+            bool uiCliff = ((hasSlowFlow || maybeWipe) && max3dMismatch > 0.095f) &&
+                           hasSplatVelCliffPost(uv, v3d, v3dPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim);
+            if (uiCliff) {
+                hasSlowFlow = false;
+                maybeWipe   = false;
+            }
             needUiFixWave = WaveActiveAnyTrue((hasSlowFlow || maybeWipe) && max3dMismatch > 0.125f);
             hasSlowFlow = hasSlowFlow && (max3dMismatch > 0.095f);
             if (needUiFixWave && maybeWipe && dStatic > 0.075f) {
@@ -5303,7 +5447,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                 float3 spRgb0 = ghostCand ? r_input_rgb0.SampleLevel(g_sampler_linear, uvS0, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
                 float3 spRgb1 = ghostCand ? r_input_rgb1.SampleLevel(g_sampler_linear, uvS1, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
                 float gk0 = 1.0f, gk1 = 1.0f;
-                rejectGhostPost(ghostCand, antiGhost, hasDepth, depthDim, invGenSpan, c0, c1, uvS0, uvS1, spRgb0, spRgb1, v3d, v3dPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, gk0, gk1);
+                rejectGhostPost(ghostCand, antiGhost, hasDepth, depthDim, invGenSpan, splat0Dim, splat1Dim, c0, c1, uvS0, uvS1, spRgb0, spRgb1, v3d, v3dPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, gk0, gk1);
                 float dSpPair = percepDiff3(spRgb0, spRgb1);
                 float spDiffThr = antiGhost ? 0.028f : 0.045f;
                 float spFracMax = antiGhost ? 0.95f  : 0.85f;
@@ -5334,12 +5478,15 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                         float  satOG = max(pOutG.r, max(pOutG.g, pOutG.b)) - min(pOutG.r, min(pOutG.g, pOutG.b));
                         bool   darkShadowOut = (lOutG + 0.040f < lBgG) && (satOG < 0.26f);
                         bool   fg3dOut = false;
-                        if (hasDepth && !darkShadowOut) {
-                            float zHereG = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
-                                               sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
-                            float zBgG   = max(sampleLogZ2Post(r_depth0, uvS0, depthDim, invGenSpan).x,
-                                               sampleLogZ2Post(r_depth1, uvS1, depthDim, invGenSpan).x);
-                            fg3dOut = (zBgG > zHereG + 0.55f);
+                        if (!darkShadowOut) {
+                            fg3dOut = hasSplatVelCliffPost(uv, v3d, v3dPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim);
+                            if (!fg3dOut && hasDepth) {
+                                float zHereG = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
+                                                   sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
+                                float zBgG   = max(sampleLogZ2Post(r_depth0, uvS0, depthDim, invGenSpan).x,
+                                                   sampleLogZ2Post(r_depth1, uvS1, depthDim, invGenSpan).x);
+                                fg3dOut = (zBgG > zHereG + 0.06f);
+                            }
                         }
                         if (!darkShadowOut && !fg3dOut) {
                             float3 src0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
