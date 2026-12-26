@@ -353,12 +353,17 @@ static uint32_t dispatchFrameGenMfg(
     ActiveGuard activeDispatchGuard(g_mfg.activeMfgDispatches);
 
     const int mult = g_mfg.multiplier.load(std::memory_order_acquire);
-    auto pushFgPair = [&](int m, int sl, int ex) {
+    const bool wantAdaptiveNow = !isResetFrame &&
+                                 !g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed) &&
+                                 (g_mfg.adaptiveActive.load(std::memory_order_acquire) != 0) &&
+                                 (g_mfg.adaptiveGoalOutFps.load(std::memory_order_relaxed) >= 30.0);
+    auto pushFgEntryPair = [&](const PresentQueueEntry& genEnt, const PresentQueueEntry& realEnt) {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         if (fgJustResumed) {
             g_mfg.presentQueueFifo.clear();
             g_mfg.fifoEpoch++;
             g_mfg.phaseSkipNextGen = false;
+            g_mfg.phaseSkipIsRollback = false;
             g_mfg.phaseInvertStreak = 0;
         }
         // Strip any stale FG=OFF/warmup {false, 1} entries at the front so extraRing[slot] stays 1:1 locked to realSC->Present()!
@@ -377,8 +382,13 @@ static uint32_t dispatchFrameGenMfg(
             }
             g_mfg.fifoEpoch++;
         }
-        g_mfg.presentQueueFifo.push_back({true,  m, sl, ex});
-        g_mfg.presentQueueFifo.push_back({false, m, -1, 0});
+        g_mfg.presentQueueFifo.push_back(genEnt);
+        g_mfg.presentQueueFifo.push_back(realEnt);
+    };
+    auto pushFgPair = [&](int m, int sl, int ex) {
+        PresentQueueEntry g{}; g.isGenerated = true;  g.mult = m; g.ringSlot = sl; g.extraCnt = ex;
+        PresentQueueEntry r{}; r.isGenerated = false; r.mult = m; r.ringSlot = -1; r.extraCnt = 0;
+        pushFgEntryPair(g, r);
     };
 
     // Capture HDR transfer function & luminance metadata cleanly once/when changed
@@ -404,9 +414,11 @@ static uint32_t dispatchFrameGenMfg(
         if (out0) recordDirectGenOut(out0);
         const double targetOutFps = g_mfg.activeTargetOutFps.load(std::memory_order_relaxed);
         double vrrWaitMs = 0.0;
-        if (!isResetFrame && targetOutFps >= 30.0 && mult >= 2 && g_mfg.qpcFreq.QuadPart > 0) {
+        if (!isResetFrame && targetOutFps >= 30.0 && (mult >= 2 || wantAdaptiveNow) && g_mfg.qpcFreq.QuadPart > 0) {
             const double qpcMs = (double)g_mfg.qpcFreq.QuadPart / 1000.0;
-            const double minBaseDtMs  = (1000.0 * (double)mult) / targetOutFps;
+            const double minBaseDtMs  = wantAdaptiveNow
+                ? (1000.0 / targetOutFps)
+                : ((1000.0 * (double)mult) / targetOutFps);
             const int64_t minTicks    = (int64_t)(minBaseDtMs * qpcMs);
             const double maxVrrWaitMs = std::clamp(minBaseDtMs * 1.25, 40.0, 125.0);
             LARGE_INTEGER curQ{};
@@ -452,7 +464,7 @@ static uint32_t dispatchFrameGenMfg(
     const bool needAntiGhost2x  = (mult <= 2) && isAntiGhostWanted();
     const bool needDiag         = g_mfg.pacingDiagEnabled;
 
-    if ((mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needHudGuard && !needNoHudless2x && !needAntiGhost2x && !needDiag) ||
+    if ((!wantAdaptiveNow && mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needHudGuard && !needNoHudless2x && !needAntiGhost2x && !needDiag) ||
         (isResetFrame && !needPsoSwap && !needNeuralScale) || !contextPtr || !cl || !out0 ||
         g_mfg.scShuttingDown.load(std::memory_order_seq_cst) ||
         g_mfg.scResizing.load(std::memory_order_seq_cst)) {
@@ -506,26 +518,177 @@ static uint32_t dispatchFrameGenMfg(
     int slot = -1;
     int effMult = mult;
     ID3D12Resource* hudRawTarget = nullptr;
+
+    // Dispatch-time fractional phase accumulator for Adaptive FG (1.0x..6.0x)
+    bool  adaptActiveFrame = false;
+    int   adaptTotalK      = 2;
+    int   adaptSynthCnt    = 0;
+    int   adaptExtraCnt    = 0;
+    bool  adaptLastIsReal  = false;
+    float adaptTVals[6]    = {};
+    float adaptRatioDisp   = 2.0f;
+    float adaptGapPrev     = 0.5f;
+    if (wantAdaptiveNow) {
+        const bool isDirect = g_mfg.directSwapChainMode.load(std::memory_order_relaxed);
+        const bool al2On    = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
+        const double goalOut = std::clamp(g_mfg.adaptiveGoalOutFps.load(std::memory_order_relaxed), 30.0, 600.0);
+        const double baseMs  = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 2.0, 125.0);
+        const double outMs   = 1000.0 / goalOut;
+        const double minR    = (!isDirect && al2On && g_mfg.al2K1CircuitBroken.load(std::memory_order_acquire)) ? 2.0 : 1.0;
+        // Physical capacity estimation for FFX-SC Adaptive FG:
+        // When Presenter holds origProxyPresent (emaPxy > 6ms) and is NOT starved (r2gEx < 0.8ms),
+        // decouple true GPU/CPU render time max(cpuFloorMs, baseMs * gpuUtil / peakGpu) from Presenter sleep.
+        // Preserves 95-98% of uncapped base FPS and breaks 6.00x Presenter ratchet traps while leaving
+        // genuinely GPU-bound (gpuUtil >= peakGpu) and CPU-bound (cpuFloorMs >= baseMs) streams untouched.
+        double effBaseMs = baseMs;
+        bool gpuThrottled = false;
+        if (!isDirect) {
+            const double emaPxyMs   = (double)g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed);
+            const float  r2gExMs    = g_mfg.emaAdaptR2gExcessMs.load(std::memory_order_relaxed);
+            const bool   haveGpu    = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed);
+            const double gpuUtil    = g_mfg.emaGpuUtil.load(std::memory_order_relaxed);
+            const double peakGpu    = std::clamp(g_mfg.adaptPeakBusyGpu.load(std::memory_order_relaxed), 0.85, 0.99);
+            const double engMs      = (double)g_mfg.emaGameEngineMs.load(std::memory_order_relaxed);
+            const double cpuFloorMs = (engMs > 0.5) ? (engMs + 2.0) : 0.0;
+            if (r2gExMs < 0.8f && emaPxyMs > 6.0) {
+                const double pxyRamp = std::clamp((emaPxyMs - 6.0) / 4.0, 0.0, 1.0);
+                if (haveGpu && gpuUtil > 0.10) {
+                    const double gpuBusyMs   = baseMs * std::clamp(gpuUtil / peakGpu, 0.20, 1.0);
+                    const double estRenderMs = std::clamp(std::max(cpuFloorMs, gpuBusyMs), outMs * minR, baseMs);
+                    if (estRenderMs < baseMs - 0.15) {
+                        effBaseMs = baseMs - (baseMs - estRenderMs) * pxyRamp;
+                        if (gpuUtil < peakGpu * 0.96 && emaPxyMs >= 8.0) {
+                            gpuThrottled = true;
+                        }
+                    }
+                } else if (emaPxyMs > 12.0 && engMs > 0.5 && engMs < baseMs * 0.50) {
+                    const double fbRamp    = std::clamp((emaPxyMs - 12.0) / 6.0, 0.0, 1.0);
+                    const double excessPxy = std::min(emaPxyMs - 12.0, baseMs * 0.25);
+                    effBaseMs = std::max(std::max(outMs * minR, cpuFloorMs), baseMs - excessPxy * 0.45 * fbRamp);
+                }
+            }
+        }
+        const double rawR    = std::clamp(effBaseMs / outMs, minR, 6.0);
+        if (fgJustResumed || g_mfg.adaptEmaRatio < 0.5) {
+            g_mfg.adaptEmaRatio = rawR;
+            g_mfg.adaptPhase    = 0.0;
+            g_mfg.adaptLastT    = 1.0;
+            g_mfg.adaptCeilingLocked = false;
+            g_mfg.emaAdaptR2gExcessMs.store(0.0f, std::memory_order_relaxed);
+        } else {
+            // Downward-favored EMA (0.22 up / 0.30 down): eliminates upward ratchet during K/K+1 alternation
+            // while unwinding promptly when scene load drops or Presenter backpressure is stripped.
+            const double ratioAlpha = (rawR > g_mfg.adaptEmaRatio) ? 0.22 : 0.30;
+            g_mfg.adaptEmaRatio = g_mfg.adaptEmaRatio * (1.0 - ratioAlpha) + rawR * ratioAlpha;
+        }
+        double effR = std::clamp(g_mfg.adaptEmaRatio, minR, 6.0);
+        // Tightened 6.00x ceiling lock (>=5.97x enter, <5.90x exit): breaks immediately if rawR < 5.80x
+        // or GPU throttling is detected so a transient load spike can never trap base FPS at targetOut/6!
+        if (g_mfg.adaptCeilingLocked) {
+            if (effR < 5.90 || rawR < 5.80 || gpuThrottled) {
+                g_mfg.adaptCeilingLocked = false;
+            } else {
+                effR = 6.0;
+            }
+        } else if (effR >= 5.97 && rawR >= 5.95 && !gpuThrottled) {
+            g_mfg.adaptCeilingLocked = true;
+            effR = 6.0;
+        }
+        g_mfg.liveAdaptiveRatio.store((float)effR, std::memory_order_release);
+        adaptRatioDisp = (float)effR;
+        adaptActiveFrame = true;
+
+        if (effR >= 5.999) {
+            adaptTotalK     = 6;
+            adaptLastIsReal = true;
+            adaptSynthCnt   = 5;
+            for (int i = 0; i < 5; ++i) adaptTVals[i] = (float)(i + 1) / 6.0f;
+            adaptTVals[5]   = 1.0f;
+            adaptGapPrev    = (float)((1.0 - g_mfg.adaptLastT) + (1.0 / 6.0));
+            g_mfg.adaptLastT = 1.0;
+            g_mfg.adaptPhase = 0.0;
+        } else if (effR <= 1.02) {
+            adaptTotalK = 1;
+            if (!isDirect && al2On) {
+                adaptTVals[0]   = 0.99f;
+                adaptLastIsReal = false;
+                adaptSynthCnt   = 1;
+            } else {
+                adaptTVals[0]   = 1.0f;
+                adaptLastIsReal = true;
+                adaptSynthCnt   = 0;
+            }
+            adaptGapPrev     = (float)((1.0 - g_mfg.adaptLastT) + (double)adaptTVals[0]);
+            g_mfg.adaptLastT = 1.0;
+            g_mfg.adaptPhase = 0.0;
+        } else {
+            const double step = 1.0 / effR;
+            double tCur = (1.0 - std::clamp(g_mfg.adaptPhase, 0.0, 0.9999)) * step;
+            if (tCur < 0.01) tCur = 0.01;
+            int k = 0;
+            while (tCur <= 1.0001 && k < 6) {
+                adaptTVals[k++] = (float)std::min(tCur, 1.0);
+                tCur += step;
+            }
+            if (k == 0) { adaptTVals[0] = 1.0f; k = 1; }
+            adaptTotalK = k;
+            if (adaptTVals[k - 1] >= 0.97f) {
+                adaptLastIsReal = true;
+                adaptTVals[k - 1] = 1.0f;
+                adaptSynthCnt = k - 1;
+            } else {
+                adaptLastIsReal = false;
+                adaptSynthCnt = k;
+            }
+            if (adaptTotalK == 1 && adaptLastIsReal && !isDirect && al2On) {
+                adaptLastIsReal = false;
+                adaptTVals[0]   = 0.99f;
+                adaptSynthCnt   = 1;
+            }
+            adaptGapPrev = (float)((1.0 - g_mfg.adaptLastT) + (double)adaptTVals[0]);
+            g_mfg.adaptLastT = adaptLastIsReal ? 1.0 : (double)adaptTVals[adaptTotalK - 1];
+            g_mfg.adaptPhase = std::clamp((1.0 - g_mfg.adaptLastT) * effR, 0.0, 0.9999);
+        }
+        adaptExtraCnt = std::max(0, adaptSynthCnt - 1);
+        g_mfg.liveAdaptiveTotalK.store(adaptTotalK, std::memory_order_release);
+        effMult = std::clamp((int)std::lround(effR), 2, 6);
+    } else if (isResetFrame) {
+        g_mfg.adaptPhase = 0.0;
+        g_mfg.adaptLastT = 1.0;
+        g_mfg.adaptCeilingLocked = false;
+        g_mfg.emaAdaptR2gExcessMs.store(0.0f, std::memory_order_relaxed);
+    }
+
     if (cp && fgDev &&
         !g_mfg.scShuttingDown.load(std::memory_order_seq_cst) &&
         !g_mfg.scResizing.load(std::memory_order_seq_cst))
     {
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
-        const bool wantMfg = !isResetFrame && (mult >= 3) && ensureExtraTextures(fgDev, out0, mult - 2);
+        bool wantMfg = false;
+        if (adaptActiveFrame) {
+            if (adaptSynthCnt >= 1) {
+                wantMfg = (adaptExtraCnt == 0) || ensureExtraTextures(fgDev, out0, adaptExtraCnt);
+                if (!wantMfg) {
+                    adaptActiveFrame = false;
+                }
+            }
+        } else {
+            wantMfg = !isResetFrame && (mult >= 3) && ensureExtraTextures(fgDev, out0, mult - 2);
+        }
         const bool wantScale = cp->scale.active;
         const bool wantPsoOv = cp->hotSwap.enabled && (cp->hotSwap.activeShaderSet != cp->hotSwap.initShaderSet);
         const bool wantGuard = !g_mfg.hudlessGuardChecked &&
                                g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
-        const bool wantNoHudless2x = (mult <= 2) &&
+        const bool wantNoHudless2x = !adaptActiveFrame && (mult <= 2) &&
                                      !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                      !g_mfg.hasPresentCb.load(std::memory_order_acquire) &&
                                      !g_mfg.larpPostHudActive;
-        const bool wantAntiGhost2x = (mult <= 2) && isAntiGhostWanted();
+        const bool wantAntiGhost2x = !adaptActiveFrame && (mult <= 2) && isAntiGhostWanted();
         if (wantMfg || wantScale || wantPsoOv || wantGuard || wantNoHudless2x || wantAntiGhost2x || g_mfg.pacingDiagEnabled) {
-            effMult = wantMfg ? mult : 2;
+            if (!adaptActiveFrame) effMult = wantMfg ? mult : 2;
             slot = wantMfg ? (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS) : -1;
-            if (wantMfg && slot >= 0 && hudFixWanted() && ensureHudRawTextures(fgDev)) {
+            if (wantMfg && slot >= 0 && ((adaptActiveFrame && adaptExtraCnt > 0) || !adaptActiveFrame) && hudFixWanted() && ensureHudRawTextures(fgDev)) {
                 hudRawTarget = g_mfg.g0RawRing[slot];
             }
             g_mfg.activeDispatchCtx = cp;
@@ -550,7 +713,15 @@ static uint32_t dispatchFrameGenMfg(
             g_mfg.lastDlssgSlot.store(-1, std::memory_order_release);
             g_mfg.lastDlssgExtraCnt.store(0, std::memory_order_release);
         } else if (rc == 0) {
-            pushFgPair(2, -1, 0);
+            if (adaptActiveFrame && adaptSynthCnt == 0) {
+                PresentQueueEntry g{}; g.isGenerated = true; g.mult = effMult; g.ringSlot = -1; g.extraCnt = 0;
+                g.isAdaptive = true; g.lastIsReal = true; g.totalFrames = 1; g.tVals[0] = 1.0f; g.ratioAtDisp = adaptRatioDisp; g.gapFromPrev = adaptGapPrev;
+                PresentQueueEntry r{}; r.isGenerated = false; r.mult = effMult; r.ringSlot = -1; r.extraCnt = 0;
+                r.isAdaptive = true; r.lastIsReal = true; r.totalFrames = 1; r.tVals[0] = 1.0f; r.ratioAtDisp = adaptRatioDisp;
+                pushFgEntryPair(g, r);
+            } else {
+                pushFgPair(2, -1, 0);
+            }
         }
         return rc;
     }
@@ -563,6 +734,10 @@ static uint32_t dispatchFrameGenMfg(
     g_mfg.curDispatchOut = out0;
     g_mfg.curDispatchMult = effMult;
     g_mfg.curDispatchSlot = slot;
+    g_mfg.curDispatchAdaptive = (adaptActiveFrame && adaptSynthCnt >= 1);
+    g_mfg.curDispatchAdaptSynthCnt = adaptSynthCnt;
+    memcpy(g_mfg.curDispatchAdaptT, adaptTVals, sizeof(adaptTVals));
+    g_mfg.curDispatchAdaptLastIsReal = adaptLastIsReal;
     g_mfg.curDispatchFrameId = *(const uint64_t*)(raw + 304);
     g_mfg.curHudRaw = hudRawTarget;
     g_mfg.dispatchedExtra = false;
@@ -589,6 +764,8 @@ static uint32_t dispatchFrameGenMfg(
     g_mfg.curDispatchCl.store(nullptr, std::memory_order_release);
     g_mfg.curDispatchTid.store(0, std::memory_order_release);
     g_mfg.activeDispatchCtx = nullptr;
+    g_mfg.curDispatchAdaptive = false;
+    g_mfg.curDispatchAdaptSynthCnt = 0;
     const bool didHudRaw = (rc == 0 && g_mfg.dispatchedExtra && g_mfg.curHudRaw != nullptr && slot >= 0 && slot < RING_SLOTS);
     g_mfg.curHudRaw = nullptr;
     if (didHudRaw) {
@@ -608,7 +785,30 @@ static uint32_t dispatchFrameGenMfg(
             g_mfg.lastDlssgExtraCnt.store(0, std::memory_order_release);
         }
     } else if (rc == 0) {
-        if (g_mfg.dispatchedExtra) {
+        if (adaptActiveFrame && (g_mfg.dispatchedExtra || adaptSynthCnt == 0)) {
+            PresentQueueEntry g{};
+            g.isGenerated = true;
+            g.mult        = effMult;
+            g.ringSlot    = g_mfg.dispatchedExtra ? slot : -1;
+            g.extraCnt    = g_mfg.dispatchedExtra ? adaptExtraCnt : 0;
+            g.isAdaptive  = true;
+            g.lastIsReal  = adaptLastIsReal;
+            g.totalFrames = (uint8_t)adaptTotalK;
+            memcpy(g.tVals, adaptTVals, sizeof(adaptTVals));
+            g.ratioAtDisp = adaptRatioDisp;
+            g.gapFromPrev = adaptGapPrev;
+            PresentQueueEntry r{};
+            r.isGenerated = false;
+            r.mult        = effMult;
+            r.ringSlot    = -1;
+            r.extraCnt    = 0;
+            r.isAdaptive  = true;
+            r.lastIsReal  = adaptLastIsReal;
+            r.totalFrames = (uint8_t)adaptTotalK;
+            memcpy(r.tVals, adaptTVals, sizeof(adaptTVals));
+            r.ratioAtDisp = adaptRatioDisp;
+            pushFgEntryPair(g, r);
+        } else if (g_mfg.dispatchedExtra) {
             pushFgPair(effMult, slot, effMult - 2);
         } else {
             pushFgPair(2, -1, 0);
@@ -673,6 +873,7 @@ struct OptiFgSnapshot {
     float llRenderLatMs = 0.0f;
     float llSleepMs = 0.0f;
     int   llInFlight = 0;
+    float adaptiveRatio = 0.0f;
 };
 
 static void getOptiUiSnapshot(OptiFgSnapshot& out) {
@@ -695,6 +896,7 @@ static void getOptiUiSnapshot(OptiFgSnapshot& out) {
     out.llRenderLatMs = g_mfg.qc.liveRenderLatencyMs.load(std::memory_order_relaxed);
     out.llSleepMs     = g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed);
     out.llInFlight    = g_mfg.qc.liveInFlight.load(std::memory_order_relaxed);
+    out.adaptiveRatio = g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed);
 }
 
 static void applyOptiUiSettings(const OverlaySettings& newCfg, bool tearFree) {
@@ -722,7 +924,8 @@ static void applyOptiUiSettings(const OverlaySettings& newCfg, bool tearFree) {
         (newCfg.vrrMode != prevCfg.vrrMode) ||
         (newCfg.vrrManualHz != prevCfg.vrrManualHz) ||
         (newCfg.dfgAuto != prevCfg.dfgAuto) ||
-        (newCfg.dfgTargetFps != prevCfg.dfgTargetFps);
+        (newCfg.dfgTargetFps != prevCfg.dfgTargetFps) ||
+        (newCfg.dfgAdaptive != prevCfg.dfgAdaptive);
     if (vrrOrTargetChanged || multChanged) {
         g_mfg.vrrNextProxyQpc = 0;
         g_mfg.directVrrNextQpc = 0;

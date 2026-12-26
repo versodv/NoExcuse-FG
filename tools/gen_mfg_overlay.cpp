@@ -209,16 +209,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
     uint yShift     = canScale ? 26u : 0u;
     uint optRowY0   = 114u + yShift;
     uint themeRowY0 = 140u + yShift;
-    uint depthSel   = canScale ? 4u : 3u;
-    uint fgGuardSel = depthSel + 1u;
-    uint agSel      = depthSel + 2u;
-    uint qcSel      = depthSel + 3u;
-    uint srRowBase  = depthSel + 4u;
-    uint themeRowSel= srRowBase + srCount;
-    bool onOptRow   = (selectedRow == depthSel || selectedRow == fgGuardSel || selectedRow == agSel);
-    bool onQcRow    = (selectedRow == qcSel);
-    bool onSrRow    = (srCount > 0u && selectedRow >= srRowBase && selectedRow < themeRowSel);
-    bool onThemeRow = (selectedRow == themeRowSel);
+    // Matches OverlayMenuRowId enum in mfg_overlay_ui.h:
+    // 0=MFG, 1=TARGET_FPS, 2=AUTO_STYLE, 3=VRR_CAP, 4=FG_SCALE,
+    // 5=DEPTH, 6=HALO_GUARD, 7=ANTI_GHOST, 8=QUEUECUT, 9..14=SR, 15=THEME, 16=THEME_SYNC
+    bool onAutoRow  = (selectedRow == 1u || selectedRow == 2u);
+    bool onVrrRow   = (selectedRow == 3u);
+    bool onScaleRow = (canScale && selectedRow == 4u);
+    bool onOptRow   = (selectedRow == 5u || selectedRow == 6u || selectedRow == 7u);
+    bool onQcRow    = (selectedRow == 8u);
+    bool onSrRow    = (srCount > 0u && selectedRow >= 9u && selectedRow < (9u + srCount));
+    bool onThemeRow = (selectedRow == 15u || selectedRow == 16u);
 
     bool isBorder  = (x < 2u || y < 2u || x + 2u >= panelW || y + 2u >= panelH);
     bool isHeader  = (compactMode == 0u && y >= 2u && y < 30u);
@@ -248,9 +248,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         bool hasHl = false;
         uint hlY0 = 0u, hlY1 = 0u;
         if (selectedRow == 0u)                 { hlY0 = 34u; hlY1 = 58u; hasHl = true; }
-        else if (selectedRow == 1u)            { hlY0 = 62u; hlY1 = 86u; hasHl = true; }
-        else if (selectedRow == 2u)            { hlY0 = 88u; hlY1 = 112u; hasHl = true; }
-        else if (canScale && selectedRow == 3u){ hlY0 = 114u; hlY1 = 138u; hasHl = true; }
+        else if (onVrrRow)                     { hlY0 = 62u; hlY1 = 86u; hasHl = true; }
+        else if (onAutoRow)                    { hlY0 = 88u; hlY1 = 112u; hasHl = true; }
+        else if (onScaleRow)                   { hlY0 = 114u; hlY1 = 138u; hasHl = true; }
         else if (onOptRow)                     { hlY0 = optRowY0; hlY1 = optRowY0 + 24u; hasHl = true; }
         else if (onThemeRow)                   { hlY0 = themeRowY0; hlY1 = themeRowY0 + 24u; hasHl = true; }
         else if (onQcRow || onSrRow)           { hlY0 = 277u + yShift; hlY1 = 291u + yShift; hasHl = true; }
@@ -322,9 +322,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (oIdx < 3u) {
             bool pb = (x == ox0 || x + 1u == ox1 || y == (optRowY0 + 1u) || y == (optRowY0 + 22u));
             bool isOn = (oIdx == 0u) ? depthOn : ((oIdx == 1u) ? fgGuardOn : antiGhostOn);
-            bool isFoc = (oIdx == 0u && selectedRow == depthSel)
-                      || (oIdx == 1u && selectedRow == fgGuardSel)
-                      || (oIdx == 2u && selectedRow == agSel);
+            bool isFoc = (oIdx == 0u && selectedRow == 5u)
+                      || (oIdx == 1u && selectedRow == 6u)
+                      || (oIdx == 2u && selectedRow == 7u);
             if (isOn) {
                 cardCol = pb ? (isFoc ? float3(1.0f, 1.0f, 1.0f) : accent) : accentFill;
                 cardAlpha = 0.96f;
@@ -336,20 +336,20 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // THEME pills: "THEME: [<]  CLASSIC  [>]  1/8 [SYNC]"
+    // THEME pills: "THEME: [<] CLASSIC   [>] 12/12 [SYNC]"
     if (compactMode == 0u && y >= (themeRowY0 + 1u) && y < (themeRowY0 + 23u)) {
         uint tx0 = 0u, tx1 = 0u, tPart = 0u;
         if      (x >=  94u && x < 136u) { tx0 =  94u; tx1 = 136u; tPart = 1u; }
         else if (x >= 140u && x < 258u) { tx0 = 140u; tx1 = 258u; tPart = 2u; }
         else if (x >= 262u && x < 304u) { tx0 = 262u; tx1 = 304u; tPart = 3u; }
-        else if (x >= 370u && x < 448u) { tx0 = 370u; tx1 = 448u; tPart = 4u; }
+        else if (x >= 384u && x < 464u) { tx0 = 384u; tx1 = 464u; tPart = 4u; }
         if (tPart > 0u) {
             bool pb = (x == tx0 || x + 1u == tx1 || y == (themeRowY0 + 1u) || y == (themeRowY0 + 22u));
             if (tPart == 2u) {
-                cardCol = pb ? accent : float3(0.08f, 0.16f, 0.24f);
+                cardCol = pb ? ((selectedRow == 15u) ? float3(1.0f, 1.0f, 1.0f) : accent) : float3(0.08f, 0.16f, 0.24f);
                 cardAlpha = 0.95f;
             } else if (tPart == 4u) {
-                cardCol = pb ? (themeSyncOn ? accent : float3(0.34f, 0.46f, 0.60f))
+                cardCol = pb ? ((selectedRow == 16u) ? float3(1.0f, 1.0f, 1.0f) : (themeSyncOn ? accent : float3(0.34f, 0.46f, 0.60f)))
                              : (themeSyncOn ? float3(0.10f, 0.36f, 0.46f) : float3(0.07f, 0.12f, 0.18f));
                 cardAlpha = 0.94f;
             } else {
@@ -427,12 +427,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     else if (col >= 29u && col <= 36u) textCol = antiGhostOn ? float3(1.0f, 1.0f, 1.0f) : float3(0.76f, 0.84f, 0.92f);
                 } else if (compactMode == 0u && rowIdx == themeTextRow) {
                     if (col >= 11u && col <= 19u)      textCol = accent;
-                    else if (col >= 30u && col <= 35u) textCol = themeSyncOn ? float3(0.45f, 0.96f, 0.88f) : float3(0.68f, 0.76f, 0.86f);
+                    else if (col >= 31u && col <= 36u) textCol = themeSyncOn ? float3(0.45f, 0.96f, 0.88f) : float3(0.68f, 0.76f, 0.86f);
                     else if (col >= 25u)               textCol = float3(0.72f, 0.80f, 0.88f);
                 } else if (compactMode == 0u && rowIdx == botRow && col >= 56u) {
                     textCol = accent;
                 } else if (compactMode == 0u && rowIdx >= helpRow0) {
-                    bool hiHelp = (rowIdx == helpRow0) && ((canScale && selectedRow == 3u) || onOptRow || onSrRow || onThemeRow);
+                    bool hiHelp = (rowIdx == helpRow0) && (onScaleRow || onAutoRow || onVrrRow || onOptRow || onQcRow || onSrRow || onThemeRow);
                     textCol = hiHelp ? accent : float3(0.72f, 0.80f, 0.88f);
                 }
                 outRgb = encodeOutput(textCol);

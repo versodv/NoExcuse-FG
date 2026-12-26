@@ -1,43 +1,41 @@
-# NoExcuse-FG __TAG__ — `NoExcuse-QC (QueueCut)` Low-Latency Engine, Improved HUDLess Detection, OptiScaler DLSSG Fix & Expanded Benchmarks
-
-> [!NOTE]
-> **Major Stable Release (__TAG__ vs `v1.5.9.8`):** Introduces the tuned **`NoExcuse-QC (QueueCut)`** AL2-absent render-queue latency reduction engine (`Auto` default, zero conflict with Anti-Lag 2), `[F7]` report & CSV `QueueCut` telemetry, improved `HUDLess` detection, OptiScaler DLSSG bridge HDR10/BGRA/Depth/MV black-screen fix (#10) + pacer-synced `Base FPS Cap`, and full real-game + community benchmark documentation. Reuses existing `v1.5.6–v1.5.9.8` local shader packs immediately with zero recompilation wait.
+# NoExcuse-FG __TAG__ — Fractional Adaptive FG (`1.0×–6.0×`), Redesigned `[Home]` Overlay & Isometric `HUDLess=NO` Halo Fix
 
 > [!IMPORTANT]
-> **Cyberpunk 2077 & Dual-Option Games — Select *FSR 3.1 Frame Generation* In-Game:**
-> Whenever a game offers **both** *FSR 3.1 FG* and *FSR 4 FG* (e.g., *Cyberpunk 2077*), **always select FSR 3.1 Frame Generation**. NoExcuse-FG (`UpgradeFsr31=1`) automatically upgrades it to full **FSR 4.0.2 MLFG + `2×–6×` MFG** while preserving the game's working `HUDLess=YES` pipeline (zero HUD ghosting and lower GPU frame time).
+> **In-Game Setting Tip (e.g., *Cyberpunk 2077*):** Whenever a game lists **both** *FSR 3.1 Frame Generation* and *FSR 4 Frame Generation*, **always select FSR 3.1 Frame Generation**. NoExcuse-FG (`UpgradeFsr31=1`) automatically upgrades it to full **FSR 4.0.2 MLFG + `Auto` / `2×–6×` MFG** while preserving the game's working `HUDLess=YES` pipeline (zero HUD ghosting and faster GPU frame time).
 
-## What's New in __TAG__ (vs v1.5.9.8)
+> [!NOTE]
+> **Upgrading from `v1.5.6–v1.6.0`:** Run `install_game.bat` from the release archive — existing local RDNA 2 / RDNA 3 shader packs are reused immediately with zero recompilation wait, and `rdna3_mlfg.ini` safely auto-migrates (`ConfigVersion 159 → 160`, `DfgAdaptive=1`).
 
-### 1. `NoExcuse-QC (QueueCut)` — AL2-Absent Low-Latency Engine (`Auto` Default)
-- **3-Tier Render-Queue Latency Reduction (`Conservative` / `Auto` / `Aggressive`):** Shifts wasted `Present()` render-queue wait ahead of next-frame input polling in DX12 games that lack AMD Anti-Lag 2, while preserving **`95–98%` GPU utilization** and **`~98–100%` FPS**.
-- **Verified in *Pragmata* (`RX 7800 XT`, `1440p`, `VRR Cap=OFF`, `2×–6×`, `Scale=100%`):**
-  - `Off`: `0.00 ms` shift · `Present-Queue (pxy) = 2.98–5.44 ms` · `6×: 492.2 FPS (0.13 ms jitter)`
-  - `Conservative`: **`1.39–3.33 ms`** shift · `pxy = 2.73–4.31 ms` · `6×: 489.1 FPS (351.7 Out 1% Low)`
-  - `Auto` *(Default)*: **`3.65–4.88 ms`** shift · `pxy = 2.48–3.51 ms` · `6×: 519.6 FPS (348.4 Out 1% Low, 0.15 ms jitter)`
-  - `Aggressive`: **`6.25–7.57 ms`** shift · `pxy = 1.77–1.94 ms` · `CPU→Present` cut from `12.1 ms → 4.7 ms`
-- **Strict Zero-Conflict Policy:** Whenever Native AMD Anti-Lag 2 or an Anti-Lag 2 proxy is active (*Cyberpunk 2077*, *Crimson Desert*), `QueueCut` automatically locks **`Off / NativeAL2`** (`0%` active, `0.00 ms` sleep).
-- **`[F7]` Benchmark Report & CSV Integration:** Every `[F7]` and session report now prints a per-mode `QueueCut` summary row (`Mode`, `Path`, `Active%`, `Input-Shift(slp)`, `Present-Queue(pxy)`), and `.csv` exports include `qc_mode,qc_active,qc_sleep_ms,qc_pxy_ms`.
-- **Automatic `ConfigVersion 158 → 159` Migration:** Existing `v1.5.9.7`/`v1.5.9.8` installs with `QueueCut=Off` automatically migrate once to `QueueCut=Auto` (subsequent manual `Off` choices are respected permanently).
+## What's New in __TAG__ (vs v1.6.0)
 
-### 2. Improved `HUDLess` Detection (`AUTO-HUDLESS-GUARD`)
-- Live 3D `HUDLessColor` detection is hardened against false-positive fallbacks during menus, pause screens, and overlays while retaining full broken/static-zero/stale/NaN `HUDLess` protection.
+### 1. Fractional Adaptive Frame Generation (`1.0×–6.0×`, Default in `Auto`) & Deferred Burst Pacer
+- **Continuous Fractional Ratio (`DfgAdaptive=1`):** `Auto` mode now smoothly scales between `1.0×` and `6.0×` (e.g. `2.55×`, `3.64×`, `4.74×`) to lock directly onto your VRR ceiling or custom target FPS without discrete integer multiplier jumps, while classic integer `Step (2×–6×)` mode remains selectable live inside `[Home]`.
+- **Physical Capacity Estimation & Deferred Case-2 Burst:** Eliminates sawtooth/ratchet oscillation on GPU-bound scenes and keeps sub-frame delivery tightly locked (`4.1–4.3 ms` at `232 FPS` target on `240 Hz`).
+- **Live Target & Refresh Switching:** Switching `Auto (240 Hz → 232 cap)` ↔ `Manual (144 Hz → 139 cap)` updates sub-frame cadence (`4.3 ms` ↔ `7.2 ms`) live with zero stalls.
 
-### 3. OptiScaler v10+ Plugin Fixes *(Still Experimental)* ([#10](https://github.com/versodv/noexcuse-fg/issues/10))
-- **Fixed DLSSG Bridge Black Screen on HDR10 / BGRA8 / Depth / MV Formats (`src/dlssg_bridge.h`):** Corrected `dxgiToFfxFormat()` to match official `FfxApiSurfaceFormat` enum values (`R32_FLOAT/D32_FLOAT=28`, `R16G16_FLOAT=18`, `R10G10B10A2_UNORM=17`, `B8G8R8A8_UNORM=14`, `R8G8B8A8_SRGB=12`, `R11G11B10_FLOAT=16`) + added `HDR10` & `BGRA8` `4×` GPU regression tests.
-- **Pacer-Synced `Base FPS Cap` (`0–240 FPS`) & `Manual VRR Hz` (`30–360 Hz`) in `PLUGINS → NoExcuse-FG`:** Use NoExcuse-FG's built-in VRR Cap or Base FPS Cap instead of OptiScaler's Frame Rate Limit to avoid double-limiter latency & pacing jitter.
-- **Clear `Host / FlipMeter` QueueCut Lock:** When running in `DLSSG / FlipMeter` mode (where OptiScaler owns the SwapChain), the `QueueCut` selector cleanly displays `Host / FlipMeter`.
+### 2. Redesigned `[Home]` Overlay UI & Classic Menu Fixes
+- **Cleaner 4-Section Layout (`FRAME GENERATION`, `IMAGE & LATENCY`, `UPSCALING`, `APPEARANCE`):** Keeps all 12 themes (including `Vice`, `Sakura`, `Aurora`, `Emerald`, `Amber`, `Crimson`, `Light`) and the top Hero FPS / Telemetry deck while standardizing multi-option controls into clean right-aligned `< Value >` selectors and `[On/Off]` toggles.
+- **Zero-Redundancy `Auto` Flow & Smart Keyboard Navigation:** `Target FPS` and `Auto Style` (`Adaptive` / `Step`) appear only when `MFG = Auto`, and hidden or locked rows (such as `QueueCut` under `AL2 Active`) are automatically skipped by Up/Down navigation.
+- **Classic Menu (`THEME_CLASSIC`) Fixes:** Unified `OverlayMenuRowId` focus synchronization across Modern ↔ Classic themes, fixed `12/12` `[SYNC]` pill alignment, added `onQcRow` highlight, `ADAPT`/`STEP` status display, fractional `ADAPT` readout, and `FG=OFF` `NEXT: AUTO` target calculation.
 
-### 4. Expanded Benchmarks & Independent Community Field Reports
-- Updated [docs/BENCHMARKS.md](https://github.com/versodv/noexcuse-fg/blob/main/docs/BENCHMARKS.md) with full `2×–6×` × `100%/75%/50%` matrices for *Pragmata*, *Cyberpunk 2077* (`346.7–363.6 FPS @ 6×`, `HUDLess=YES`), and *Crimson Desert* (`331.4–344.7 FPS @ 6×`, `0.08–0.10 ms` jitter, `99–100%` GPU).
-- Added [docs/COMMUNITY_TESTS.md](https://github.com/versodv/noexcuse-fg/blob/main/docs/COMMUNITY_TESTS.md) documenting independent community tests on **RDNA 4 (`RX 9060 XT 16 GB`)**, **RDNA 2 (`RX 6900 XT`)**, and **Linux/Proton (`RX 7900 XTX`, Mesa RADV)**.
+### 3. `NoExcuse-QC (QueueCut)` Zero-Mean Per-`K` Compensation for Adaptive FG
+- **Stable Input-Latency Reduction in `ADAPT` Mode:** Tracks recency-weighted per-`K` `pxy` baselines (`<= 24` frames) and applies zero-mean centering so alternating `K=2 ↔ K=3` bursts no longer trigger false starvation or `slp → 0` collapses.
+- **Clean Telemetry (`g2r`):** Fixed the `g2r=12.4 ms` logging artifact on `K=2` deferred bursts and swallowed real frames (`0/22` false spikes).
+- **Zero-Conflict Anti-Lag 2 Policy Preserved:** Automatically yields (`NativeAL2`, `0.00 ms`) whenever AMD Anti-Lag 2 is active.
+
+### 4. Fixed Isometric / 3rd-Person `HUDLess=NO` Character Halo & Bright-Light Silhouette Artifacts ([#11](https://github.com/versodv/NoExcuse-FG/issues/11))
+- **3D G-Buffer MV Endpoint Guard (`2×` & `3×–6×`):** Prevents camera-locked 3D characters, limbs, and weapons from being misclassified as static 2D HUD ghosts while keeping real 2D HUD elements locked.
+- **8-Tap `flowScale`-Aware Silhouette Guard & Isometric Depth Threshold (`0.55 → 0.06` in `log2(z)`):** Eliminates bright-light halo bleed (e.g. *Path of Exile 2* Waypoint glow) across `100%` and RDNA 2 `FAST` `75%` neural scales.
 
 ---
 
-## Known Notes & Limitations
+## Verified Real-Game Results (`RX 7800 XT`, `2560×1440 @ 240 Hz`)
 
-> [!WARNING]
-> - **OptiScaler Plugin Integration (Still Experimental):** Although `__TAG__` fixes the DLSSG format black-screen bug and adds pacer-synced FPS limiting, OptiScaler v10+ plugin support (`optiscaler-plugin-noexcuse-fg-__TAG__.zip`) is **still experimental and not yet stabilized across all games/interfaces**. For the most reliable experience, use the standard standalone / **NoExcuse Launcher** installation.
+| Game | Pipeline Profile | Mode (`Auto` Adaptive) | Base Avg / 1%L | Out Avg / 1%L | Jitter | MLFG GPU | Notes |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **Cyberpunk 2077** *(FSR 3.1 FG → MLFG 4.0.2)* | `Async=ON`, `HUDLess=YES`, `AL2=ACTIVE`, `RT=ON`, `NoExcuse-SR` | `AUTO MFG` (`1.88×–4.68×`) | `59.9 / 44.8` *(F7: `60.2 / 50.2`)* | **`223.5 / 138.2`** *(F7: **`229.8 / 189.7`**)* | **`0.13–0.18 ms`** | `2.30–2.35 ms` | `64,946` presents, `0` pacer stalls, live `144↔240 Hz` verified |
+| **Pragmata** | `Async=OFF`, `HUDLess=YES`, `AL2=OFF`, `QueueCut=Auto/Cons` | `AUTO MFG` (`2.31×–3.39×`) | `89.7 / 67.0` | **`230.1 / 145.3`** | `0.40 ms` | `1.77 ms` | `51,948` presents, **`0` stalls**, `QueueCut slp=2.13 ms`, fixed `3×` `272.0 FPS / 0.14 ms` |
+| **Crimson Desert** | `Async=OFF`, `HUDLess=YES`, `AL2=ACTIVE` | `AUTO MFG` (`4.35×–5.22×`) | `49.3 / 33.4` | **`222.3 / 124.9`** *(live `227.6–234.6`)* | `0.41 ms` | `2.24 ms` | `r2g=4.3 ms / g2r=4.3 ms`, `0` in-game ADAPT stalls, `QueueCut -> NativeAL2` |
 
 ---
 
@@ -45,9 +43,8 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.6.0` | **AUDIT PASS** |
-| Synthetic DX12 GPU Suites | RDNA 3 `6x`, RDNA 2 `FAST`, Cross-Engine Stress (`33/33`), OptiScaler DLSSG (incl. HDR10 & BGRA8 `4x`) | **4/4 PASS** |
-| Live Real-Game Matrix (`RX 7800 XT`, `1440p`) | *Pragmata* (`QueueCut` `1.39–7.57 ms` shift), *Cyberpunk 2077* (`346.7–363.6 FPS @ 6x`, `HUDLess=YES`), *Crimson Desert* (`331.4–344.7 FPS @ 6x`, `0.08–0.10 ms` jitter) | **VERIFIED** |
+| Binary Dependency Audit | `objdump -p` zero-MinGW audit (10/10 binaries), `ProductVersion=1.7.0` | **AUDIT PASS** |
+| Synthetic DX12 GPU Suites | RDNA 3 `6×`, RDNA 2 `FAST`, Cross-Engine Stress (**`43/43`** incl. `CASE 34–35` PoE 2 fidelity & `CASE 36–43` Fractional Adaptive / Deferred Burst / Anti-Ratchet), OptiScaler DLSSG (HDR10 & BGRA8 `4×`) | **4/4 PASS** |
 
 ---
 

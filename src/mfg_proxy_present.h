@@ -116,7 +116,8 @@ static HRESULT handleProxyPresent(
             (cfg.vrrMode != prevCfg.vrrMode) ||
             (cfg.vrrManualHz != prevCfg.vrrManualHz) ||
             (cfg.dfgAuto != prevCfg.dfgAuto) ||
-            (cfg.dfgTargetFps != prevCfg.dfgTargetFps);
+            (cfg.dfgTargetFps != prevCfg.dfgTargetFps) ||
+            (cfg.dfgAdaptive != prevCfg.dfgAdaptive);
         if (vrrOrTargetChanged || multChanged) {
             // Only release stale low-Hz VRR pacer history when the limiter was actually throttling frames
             // (emaVrrWaitMs >= 1.0 ms). When running below the VRR ceiling (GPU/CPU-bound), emaGameBaseDtMs
@@ -210,9 +211,12 @@ static HRESULT handleProxyPresent(
                 diag.pass190FailedMask8k |= kv.second->set8k.failedMask.load(std::memory_order_relaxed);
             }
         }
+        const float snapAdaptR = (cfg.selectedMode == MODE_DFG && cfg.dfgAdaptive)
+            ? g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed) : 0.0f;
         g_mfg.tele.triggerCollectLogSnapshot(
             cfg.selectedMode, curMult, fgOn,
-            cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps, diag);
+            cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps, diag,
+            snapAdaptR, cfg.dfgAdaptive);
     }
     const double vrrMaxOutFps = (cfg.vrrMode == VRR_OFF)
         ? ((syncInterval > 0 || g_mfg.gameRequestedVsync.load(std::memory_order_acquire)) && monHz >= 30 ? ((double)monHz * 0.990) : 0.0)
@@ -229,9 +233,40 @@ static HRESULT handleProxyPresent(
         ? (cfg.dfgAuto ? vrrMaxOutFps : (double)cfg.dfgTargetFps)
         : vrrMaxOutFps;
     g_mfg.activeTargetOutFps.store(targetOutFps, std::memory_order_relaxed);
+    const bool adaptModeOn = fgOn && (cfg.selectedMode == MODE_DFG) && cfg.dfgAdaptive &&
+                             !g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed) &&
+                             (dfgGoalOutFps >= 30.0);
+    g_mfg.adaptiveActive.store(adaptModeOn ? 1 : 0, std::memory_order_release);
+    g_mfg.adaptiveGoalOutFps.store(adaptModeOn ? dfgGoalOutFps : 0.0, std::memory_order_relaxed);
+    if (!adaptModeOn) {
+        g_mfg.liveAdaptiveRatio.store(0.0f, std::memory_order_relaxed);
+    }
 
     // 4. Track BOTH CPU render time AND real hardware GPU 3D/Compute busy ratio (D3DKMT) for Dynamic MFG!
     pollGpuUtil(enterProxyQpc.QuadPart);
+    if (gameEngineMs > 0.1 && gameEngineMs < 100.0) {
+        const float prevEng = g_mfg.emaGameEngineMs.load(std::memory_order_relaxed);
+        const float nextEng = (prevEng <= 0.05f) ? (float)gameEngineMs : (prevEng * 0.80f + (float)gameEngineMs * 0.20f);
+        g_mfg.emaGameEngineMs.store(nextEng, std::memory_order_relaxed);
+    }
+    if (g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed)) {
+        const double gpuNowP = g_mfg.emaGpuUtil.load(std::memory_order_relaxed);
+        if (gpuNowP > 0.10) {
+            const float emaPxyP = g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed);
+            const float r2gExP  = g_mfg.emaAdaptR2gExcessMs.load(std::memory_order_relaxed);
+            double peakG = g_mfg.adaptPeakBusyGpu.load(std::memory_order_relaxed);
+            if (gpuNowP >= peakG) {
+                const double obsUp = std::clamp(gpuNowP, 0.85, 0.99);
+                peakG = std::clamp(peakG * 0.75 + obsUp * 0.25, 0.85, 0.99);
+                g_mfg.adaptPeakBusyGpu.store(peakG, std::memory_order_relaxed);
+            } else if (gpuNowP >= 0.82 && g_mfg.emaVrrWaitMs < 0.5 && (emaPxyP < 6.0f || r2gExP > 0.8f)) {
+                // Calibrate downward ONLY when Presenter is definitely NOT throttling (low pxy or r2g starvation)
+                const double obsDn = std::clamp(gpuNowP, 0.85, 0.99);
+                peakG = std::clamp(peakG * 0.92 + obsDn * 0.08, 0.85, 0.99);
+                g_mfg.adaptPeakBusyGpu.store(peakG, std::memory_order_relaxed);
+            }
+        }
+    }
     // Only clamp origProxyPresent wait when VRR limiter is ACTUALLY sleeping (emaVrrWaitMs >= 0.5 ms);
     // when below VRR ceiling (GPU/CPU-bound), origProxyMs is real GPU/Anti-Lag-2 render wait!
     const double effProxyMs = (g_mfg.emaVrrWaitMs >= 0.5)
@@ -247,7 +282,7 @@ static HRESULT handleProxyPresent(
     //    - Zero 10% base-preservation gap: steps UP cleanly whenever current tier N cannot sustain >=96% of target
     //      (locking flat at targetOutFps / N for 0.00ms jitter), and only steps DOWN when tier N-1 has >=103% headroom
     //      (+7% clean hysteresis -> zero ping-pong, zero mid-tier gap)!
-    if (cfg.selectedMode == MODE_DFG && fgOn && dfgGoalOutFps >= 40.0 &&
+    if (cfg.selectedMode == MODE_DFG && !cfg.dfgAdaptive && fgOn && dfgGoalOutFps >= 40.0 &&
         (nowTick >= g_mfg.dfgSwitchGraceUntilTick))
     {
         const double curBaseFps     = 1000.0 / std::max(2.0, g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed));
@@ -398,11 +433,15 @@ static HRESULT handleProxyPresent(
     }
 
     // 6. Phase-Locked VRR / DFG Base-FPS Limiter (keeps output locked to targetOutFps with 0.00 ms jitter!)
+    //    In Fractional Adaptive mode, ONLY cap base FPS at 1.0x targetOutFps (never artificially crush base FPS down
+    //    to targetOutFps / mult, so base stays uncapped and NoExcuse-QC stays 100% active!).
     const bool capActive = fgOn && targetOutFps >= 30.0 && g_mfg.qpcFreq.QuadPart > 0 &&
                            (cfg.selectedMode == MODE_DFG || curMult >= 2);
     double vrrWaitMs = 0.0;
     if (capActive) {
-        const double minBaseDtMs  = (1000.0 * (double)curMult) / targetOutFps;
+        const double minBaseDtMs  = adaptModeOn
+            ? (1000.0 / targetOutFps)
+            : ((1000.0 * (double)curMult) / targetOutFps);
         const int64_t minTicks    = (int64_t)(minBaseDtMs * qpcMs);
         const double maxVrrWaitMs = std::clamp(minBaseDtMs * 1.25, 40.0, 125.0);
         LARGE_INTEGER curQ{};
@@ -468,11 +507,12 @@ static HRESULT handleProxyPresent(
             g_mfg.prevGameDtMs = dtMs;
 
             const bool fgCfgOn = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire);
-            const int mShow = fgCfgOn ? curMult : 1;
+            const float adaptR = adaptModeOn ? std::clamp(g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed), 1.0f, 6.0f) : 0.0f;
+            const float mShow  = fgCfgOn ? ((adaptR >= 1.0f) ? adaptR : (float)curMult) : 1.0f;
             float baseFps = (float)(1000.0 / g_mfg.dispEmaBaseDtMs);
             g_mfg.liveBaseMs.store((float)g_mfg.dispEmaBaseDtMs, std::memory_order_relaxed);
             g_mfg.liveBaseFps.store(baseFps, std::memory_order_relaxed);
-            g_mfg.liveOutFps.store(baseFps * (float)mShow, std::memory_order_relaxed);
+            g_mfg.liveOutFps.store(baseFps * mShow, std::memory_order_relaxed);
             g_mfg.liveOutMs.store((float)(g_mfg.dispEmaBaseDtMs / (double)mShow), std::memory_order_relaxed);
 
             // Feed comprehensive per-mode session & F7 telemetry (captures BOTH FG=OFF and FG=ON!)
@@ -485,7 +525,8 @@ static HRESULT handleProxyPresent(
                 g_mfg.qc.activePath.load(std::memory_order_relaxed),
                 g_mfg.qc.liveActive.load(std::memory_order_relaxed),
                 g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
-                g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed));
+                g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed),
+                adaptR);
         }
     }
     g_mfg.lastGamePresentQpc = now.QuadPart;
@@ -511,11 +552,43 @@ static HRESULT handleProxyPresent(
     const double origProxyMs = double(p1.QuadPart - p0.QuadPart) / qpcMs;
     g_mfg.lastOrigProxyMs = origProxyMs;
     g_mfg.atomicOrigProxyMs.store((float)origProxyMs, std::memory_order_relaxed);
+    {
+        const float prevPxy = g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed);
+        // Ignore single-frame stall/Delag outliers (>35 ms while steady-state EMA < 20 ms)
+        // so a transient 100 ms hitch never poisons Adaptive pacer / ratio for 15+ frames.
+        if (origProxyMs <= 35.0 || prevPxy >= 20.0f) {
+            const float clampedPxy = (float)std::clamp(origProxyMs, 0.0, 50.0);
+            const float pxyAlpha = (clampedPxy > prevPxy) ? 0.18f : 0.15f;
+            g_mfg.emaOrigProxyMs.store(prevPxy * (1.0f - pxyAlpha) + clampedPxy * pxyAlpha, std::memory_order_relaxed);
+        }
+    }
     const uint64_t curDispSeq = g_mfg.dispatchedFrameSeq.load(std::memory_order_acquire);
     const uint64_t prevDispSeq = g_mfg.lastSeenDispatchSeq.exchange(curDispSeq, std::memory_order_acq_rel);
     const bool frameDispatched = (curDispSeq != prevDispSeq);
     // Signal NoExcuse-QC hardware fence AFTER origProxyPresent (skipped automatically when yielded to Native AL2 on FFX-SC Async=OFF).
     if (SUCCEEDED(hr) && !(flags & DXGI_PRESENT_TEST)) {
+        // AL2 + K=1 (1.0x-2.0x) automatic stall circuit breaker: if Delag stalls >35ms for 3 consecutive frames
+        // while in the K=1 zone, clamp AL2 adaptive floor to 2.0x for this session.
+        if (adaptModeOn && g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed) &&
+            !g_mfg.al2K1CircuitBroken.load(std::memory_order_relaxed)) {
+            const float lr = g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed);
+            if (lr >= 1.0f && lr < 2.0f) {
+                if (origProxyMs > 35.0 && gameEngineMs < 15.0) {
+                    if (++g_mfg.al2K1StallStreak >= 3) {
+                        g_mfg.al2K1CircuitBroken.store(true, std::memory_order_release);
+                        g_mfg.al2K1StallStreak = 0;
+                        if (g_mfg.log) {
+                            g_mfg.log("[RDNA-MLFG] ADAPTIVE-AL2: Detected Delag stall (>35ms) in 1.0x-2.0x K=1 zone (pxy=%.1fms) -> clamping AL2 adaptive floor to 2.0x for this session\n",
+                                origProxyMs);
+                        }
+                    }
+                } else if (origProxyMs < 15.0) {
+                    g_mfg.al2K1StallStreak = 0;
+                }
+            } else {
+                g_mfg.al2K1StallStreak = 0;
+            }
+        }
         const float g0Lag = g_mfg.emaG0GpuLagMs.load(std::memory_order_relaxed);
         const float g1Lag = g_mfg.emaG1GpuLagMs.load(std::memory_order_relaxed);
         const float refLag = (curMult >= 4 && g1Lag > 0.05f) ? std::clamp(g1Lag, 0.25f, 1.00f) : 0.65f;
@@ -525,7 +598,7 @@ static HRESULT handleProxyPresent(
             g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed),
             g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed),
             g_mfg.atomicVrrWaitMs.load(std::memory_order_relaxed),
-            fgOn || frameDispatched, curMult,
+            fgOn || frameDispatched, adaptModeOn ? 100 : curMult,
             g_mfg.curAllowAsync.load(std::memory_order_relaxed),
             g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
             p0.QuadPart, (float)origProxyMs, g0Excess, false);
@@ -557,8 +630,14 @@ static HRESULT handleProxyPresent(
         }
         double blitWait = g_mfg.maxBlitWaitMs.exchange(0.0, std::memory_order_relaxed);
         if (g_mfg.log) {
-            g_mfg.log("[RDNA-MLFG] MFG-STALL(%dx): dt=%.1fms | gameMs=%.1fms vrrMs=%.1fms origProxyMs=%.1fms dispMs=%.2fms | pqLag=%llu blitWait=%.1fms\n",
-                curMult, dtMs, gameEngineMs, vrrWaitMs, origProxyMs, dispMs, (unsigned long long)pqLag, blitWait);
+            if (adaptModeOn) {
+                g_mfg.log("[RDNA-MLFG] MFG-STALL(ADAPT %.2fx/%.0f): dt=%.1fms | gameMs=%.1fms vrrMs=%.1fms origProxyMs=%.1fms dispMs=%.2fms | pqLag=%llu blitWait=%.1fms\n",
+                    g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed), dfgGoalOutFps,
+                    dtMs, gameEngineMs, vrrWaitMs, origProxyMs, dispMs, (unsigned long long)pqLag, blitWait);
+            } else {
+                g_mfg.log("[RDNA-MLFG] MFG-STALL(%dx): dt=%.1fms | gameMs=%.1fms vrrMs=%.1fms origProxyMs=%.1fms dispMs=%.2fms | pqLag=%llu blitWait=%.1fms\n",
+                    curMult, dtMs, gameEngineMs, vrrWaitMs, origProxyMs, dispMs, (unsigned long long)pqLag, blitWait);
+            }
         }
     }
 
@@ -571,6 +650,7 @@ static HRESULT handleProxyPresent(
         g_mfg.presentQueueFifo.clear();
         g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
+        g_mfg.phaseSkipIsRollback = false;
         g_mfg.phaseInvertStreak = 0;
     }
 
@@ -586,7 +666,8 @@ static HRESULT handleProxyPresent(
             origProxyMs,
             gameEngineMs,
             dtMs,
-            g_mfg.atomicVrrWaitMs.load(std::memory_order_relaxed));
+            g_mfg.atomicVrrWaitMs.load(std::memory_order_relaxed),
+            adaptModeOn ? g_mfg.liveAdaptiveTotalK.load(std::memory_order_acquire) : 0);
         LARGE_INTEGER pExit{};
         QueryPerformanceCounter(&pExit);
         g_mfg.lastProxyExitQpc = pExit.QuadPart;
@@ -1588,7 +1669,8 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
             (cfg.vrrMode != prevCfg.vrrMode) ||
             (cfg.vrrManualHz != prevCfg.vrrManualHz) ||
             (cfg.dfgAuto != prevCfg.dfgAuto) ||
-            (cfg.dfgTargetFps != prevCfg.dfgTargetFps);
+            (cfg.dfgTargetFps != prevCfg.dfgTargetFps) ||
+            (cfg.dfgAdaptive != prevCfg.dfgAdaptive);
         if (vrrOrTargetChanged || multChanged) {
             g_mfg.directVrrNextQpc = 0;
             g_mfg.directHaveRealTarget = false;
@@ -1659,9 +1741,12 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
                 diag.pass190FailedMask8k |= kv.second->set8k.failedMask.load(std::memory_order_relaxed);
             }
         }
+        const float snapAdaptR = (cfg.selectedMode == MODE_DFG && cfg.dfgAdaptive)
+            ? g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed) : 0.0f;
         g_mfg.tele.triggerCollectLogSnapshot(
             cfg.selectedMode, curMult, fgOn,
-            cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps, diag);
+            cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps, diag,
+            snapAdaptR, cfg.dfgAdaptive);
     }
     const double vrrMaxOutFps = (cfg.vrrMode == VRR_OFF)
         ? ((syncInterval > 0) && monHz >= 30 ? ((double)monHz * 0.990) : 0.0)
@@ -1674,6 +1759,14 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
         ? (cfg.dfgAuto ? vrrMaxOutFps : (double)cfg.dfgTargetFps)
         : vrrMaxOutFps;
     g_mfg.activeTargetOutFps.store(targetOutFps, std::memory_order_relaxed);
+    const bool adaptModeOn = fgOn && (cfg.selectedMode == MODE_DFG) && cfg.dfgAdaptive &&
+                             !g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed) &&
+                             (dfgGoalOutFps >= 30.0);
+    g_mfg.adaptiveActive.store(adaptModeOn ? 1 : 0, std::memory_order_release);
+    g_mfg.adaptiveGoalOutFps.store(adaptModeOn ? dfgGoalOutFps : 0.0, std::memory_order_relaxed);
+    if (!adaptModeOn) {
+        g_mfg.liveAdaptiveRatio.store(0.0f, std::memory_order_relaxed);
+    }
 
     // 4. Measure true base frame time (R_{n-1} -> R_n) & hardware GPU utilization (D3DKMT)
     pollGpuUtil(enterQpc);
@@ -1689,11 +1782,12 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
             double dispAlpha = (dtMs > 45.0) ? 0.30 : 0.15;
             g_mfg.dispEmaBaseDtMs = g_mfg.dispEmaBaseDtMs * (1.0 - dispAlpha) + dtMs * dispAlpha;
             g_mfg.prevGameDtMs = dtMs;
-            const int mShow = fgOn ? curMult : 1;
+            const float adaptR = adaptModeOn ? std::clamp(g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed), 1.0f, 6.0f) : 0.0f;
+            const float mShow  = fgOn ? ((adaptR >= 1.0f) ? adaptR : (float)curMult) : 1.0f;
             float baseFps = (float)(1000.0 / g_mfg.dispEmaBaseDtMs);
             g_mfg.liveBaseMs.store((float)g_mfg.dispEmaBaseDtMs, std::memory_order_relaxed);
             g_mfg.liveBaseFps.store(baseFps, std::memory_order_relaxed);
-            g_mfg.liveOutFps.store(baseFps * (float)mShow, std::memory_order_relaxed);
+            g_mfg.liveOutFps.store(baseFps * mShow, std::memory_order_relaxed);
             g_mfg.liveOutMs.store((float)(g_mfg.dispEmaBaseDtMs / (double)mShow), std::memory_order_relaxed);
 
             const float vrrWait = g_mfg.directEmaVrrWaitMs.load(std::memory_order_relaxed);
@@ -1706,14 +1800,15 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
                 g_mfg.qc.activePath.load(std::memory_order_relaxed),
                 g_mfg.qc.liveActive.load(std::memory_order_relaxed),
                 g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
-                -1.0f);
+                -1.0f,
+                adaptR);
         }
     }
     g_mfg.directPrevRealTickQpc = enterQpc;
 
     // 5. Fixed-Multiplier Tier Auto-MFG (DFG 2x <-> 3x <-> 4x <-> 5x <-> 6x)
     const double vrrWaitEma = (double)g_mfg.directEmaVrrWaitMs.load(std::memory_order_relaxed);
-    if (cfg.selectedMode == MODE_DFG && fgOn && dfgGoalOutFps >= 40.0 &&
+    if (cfg.selectedMode == MODE_DFG && !cfg.dfgAdaptive && fgOn && dfgGoalOutFps >= 40.0 &&
         (nowTick >= g_mfg.dfgSwitchGraceUntilTick))
     {
         const double curBaseFps = 1000.0 / std::max(2.0, g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed));

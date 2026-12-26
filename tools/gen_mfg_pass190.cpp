@@ -281,6 +281,96 @@ bool detectSemiHudLinear(
     return (outAlpha > 0.01f);
 }
 
+// Returns true when uChk sits on a 3D foreground object (own G-buffer MV != vRef or splat hole) rather than a 2D HUD over vRef.
+bool is3dFgSplatEndpoint(
+    float2 uChk, float2 vRef, float vRefPx,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim)
+{
+    int2 hc0 = clamp(int2(floor(uChk * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+    int2 hc1 = clamp(int2(floor(uChk * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+    uint2 hrs0 = r_input_packed_splatted0to05.Load(int3(hc0, 0));
+    uint2 hrs1 = r_input_packed_splatted1to05.Load(int3(hc1, 0));
+    bool hOk0 = (hrs0.x != 2080340991u && hrs0.y >= 1u);
+    bool hOk1 = (hrs1.x != 2080340991u && hrs1.y >= 1u);
+    if (!hOk0 && !hOk1) return true;
+    float2 hv3d = (hOk0 && hOk1) ? (unpackHalf2Safe(hrs0.x) - unpackHalf2Safe(hrs1.x))
+                : (hOk0 ? (2.0f * unpackHalf2Safe(hrs0.x)) : (-2.0f * unpackHalf2Safe(hrs1.x)));
+    return (length((hv3d - vRef) * imgDim) > max(4.0f, 0.35f * vRefPx));
+}
+
+// Returns true when uv sits within +-3px of a 3D G-buffer MV boundary/disocclusion cliff (e.g. camera-locked isometric/3rd-person character silhouette).
+bool hasSplatVelCliff(
+    float2 uv, float2 v3d, float v3dPx, float resScale,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim, float2 invImgDim)
+{
+    float dPx = 3.0f * resScale;
+    float thr = max(4.5f, 0.40f * v3dPx);
+    float2 offs[4] = {
+        float2( dPx * invImgDim.x, 0.0f),
+        float2(-dPx * invImgDim.x, 0.0f),
+        float2(0.0f,  dPx * invImgDim.y),
+        float2(0.0f, -dPx * invImgDim.y)
+    };
+    [unroll]
+    for (int k = 0; k < 4; ++k) {
+        float2 nu = clamp(uv + offs[k], generationRectMinUV, generationRectMaxUV);
+        int2 nc0 = clamp(int2(floor(nu * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+        uint2 nrs0 = r_input_packed_splatted0to05.Load(int3(nc0, 0));
+        bool nOk0 = (nrs0.x != 2080340991u && nrs0.y >= 1u);
+        float2 nV;
+        if (nOk0) {
+            nV = 2.0f * unpackHalf2Safe(nrs0.x);
+        } else {
+            int2 nc1 = clamp(int2(floor(nu * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+            uint2 nrs1 = r_input_packed_splatted1to05.Load(int3(nc1, 0));
+            if (nrs1.x == 2080340991u || nrs1.y < 1u) return true;
+            nV = -2.0f * unpackHalf2Safe(nrs1.x);
+        }
+        if (length((nV - v3d) * imgDim) > thr) return true;
+    }
+    return false;
+}
+
+// Wider 8-tap (cardinal + diagonal) flowScale-aware 3D G-buffer MV cliff guard for flow-bleed paths (isSupPx, occFlow):
+// covers the wider 1/10.7-res flow texel halo under RDNA 2 FAST (Neural Scale 75%, ~10.7px/texel) while keeping
+// detectNoHudlessPin on the narrow 4-tap guard so 2D crosshairs stay locked near 3D edges.
+bool hasSplatVelCliffWide(
+    float2 uv, float2 v3d, float v3dPx, float resScale, float flowScaleX,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim, float2 invImgDim)
+{
+    float dPx = ((flowScaleX < 0.85f) ? 5.5f : 3.5f) * resScale;
+    float dDg = dPx * 0.70710678f;
+    float thr = max(4.5f, 0.40f * v3dPx);
+    float2 offs[8] = {
+        float2( dPx * invImgDim.x, 0.0f),
+        float2(-dPx * invImgDim.x, 0.0f),
+        float2(0.0f,  dPx * invImgDim.y),
+        float2(0.0f, -dPx * invImgDim.y),
+        float2( dDg * invImgDim.x,  dDg * invImgDim.y),
+        float2(-dDg * invImgDim.x,  dDg * invImgDim.y),
+        float2( dDg * invImgDim.x, -dDg * invImgDim.y),
+        float2(-dDg * invImgDim.x, -dDg * invImgDim.y)
+    };
+    [unroll]
+    for (int k = 0; k < 8; ++k) {
+        float2 nu = clamp(uv + offs[k], generationRectMinUV, generationRectMaxUV);
+        int2 nc0 = clamp(int2(floor(nu * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+        uint2 nrs0 = r_input_packed_splatted0to05.Load(int3(nc0, 0));
+        bool nOk0 = (nrs0.x != 2080340991u && nrs0.y >= 1u);
+        float2 nV;
+        if (nOk0) {
+            nV = 2.0f * unpackHalf2Safe(nrs0.x);
+        } else {
+            int2 nc1 = clamp(int2(floor(nu * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+            uint2 nrs1 = r_input_packed_splatted1to05.Load(int3(nc1, 0));
+            if (nrs1.x == 2080340991u || nrs1.y < 1u) return true;
+            nV = -2.0f * unpackHalf2Safe(nrs1.x);
+        }
+        if (length((nV - v3d) * imgDim) > thr) return true;
+    }
+    return false;
+}
+
 // Full-resolution (1x1 px) screen-space 2D HUD detector when game provides NO HUDLess texture (hudlessAttachedFactor == 0):
 // Locks crosshairs (opaque & semi-transparent), thin UI text, minimap, and HUD bars via 3D-G-buffer vs 2D-screen motion
 // contradiction while preserving real 3D objects (e.g. lampposts passing across uniform sky).
@@ -347,8 +437,9 @@ half4 detectNoHudlessPin(
     outWaveContrast = (wSpanC > 0.055f) || (WaveActiveMax(dStatic) > 0.075f);
     outDStatic = dStatic;
 
+    bool coherent3dPin = ok0 && ok1 && (length((sp0 + sp1) * imgDim) < 3.5f);
     bool opaqueCand = (v3dPx >= 1.1f) && (dStatic <= 0.060f);
-    bool semiCand   = (wSpanBoth > 0.060f) && (v3dPx >= 1.5f) && (dStatic > 0.045f) && (dStatic < 0.55f);
+    bool semiCand   = coherent3dPin && (wSpanBoth > 0.060f) && (v3dPx >= 1.5f) && (dStatic > 0.045f) && (dStatic < 0.55f);
     if (WaveActiveAllTrue(!opaqueCand && !semiCand)) return half4(0.0h, 0.0h, 0.0h, 0.0h);
     if (!opaqueCand && !semiCand) return half4(0.0h, 0.0h, 0.0h, 0.0h);
 
@@ -360,6 +451,10 @@ half4 detectNoHudlessPin(
     if (!opaqueCand) {
         float3 aH; float k; float semiA;
         if (detectSemiHudLinear(c0, c1, b0, b1, aH, k, semiA)) {
+            float resScaleS = clamp(imgDim.y * (1.0f / 720.0f), 1.0f, 3.0f);
+            if (hasSplatVelCliff(uv, v3d, v3dPx, resScaleS, splat0Dim, splat1Dim, imgDim, invImgDim)) {
+                return half4(0.0h, 0.0h, 0.0h, 0.0h);
+            }
             float2 f0s = sampleFlowScaled(rw_output_flow_0to05, uv, flowScale, flowMinU, flowMaxU);
             float2 f1s = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
             float2 vFs = f1s - f0s;
@@ -434,8 +529,7 @@ half4 detectNoHudlessPin(
     float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
     float2 vFlow = f1 - f0;
     float vFlowPx = length(vFlow * imgDim);
-    bool coherent3dPin = ok0 && ok1 && (length((sp0 + sp1) * imgDim) < 3.5f);
-    // Protect broad dark neutral RT cast shadows & first-person hands/fingers (3D foreground disocclusion edges)
+    // Protect broad dark neutral RT cast shadows & 3D foreground silhouettes (1st-person hands, isometric/3rd-person characters)
     // from being false-pinned as static 2D HUD!
     float3 pAvgC = 0.5f * (pC0 + pC1);
     float  lAvgC = dot(pAvgC, float3(0.299f, 0.587f, 0.114f));
@@ -457,9 +551,9 @@ half4 detectNoHudlessPin(
         }
     }
     if (!coherent3dPin) {
-        // First-person hands/fingers/weapons create one-sided 3D splat cliffs -> never box/edge-pin!
+        // 3D foreground silhouettes (hands/weapons/isometric character limbs) create 1-sided splat cliffs -> never pin!
         sEdge = 0.0f;
-        if (dStatic > 0.018f || minMove < 0.12f) sThin = 0.0f;
+        sThin = 0.0f;
     }
     // Guard sEdge against 3D ground/concrete pixels adjacent to cast shadows where one side matches v3d and optical flow is fast:
     if (minMove < 0.040f && vFlowPx > max(2.5f * resScale, 0.35f * v3dPx)) {
@@ -476,6 +570,10 @@ half4 detectNoHudlessPin(
     float motionScale = smoothstep(1.1f, 2.4f, v3dPx);
     float alpha = saturate(staticConf * motionScale * max(sThin, max(sEdge, sBox)));
     if (alpha <= 0.002f) return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    // 3D foreground silhouette guard: never pin pixels adjacent to a 3D G-buffer MV cliff (e.g. PoE2 camera-locked character)!
+    if (hasSplatVelCliff(uv, v3d, v3dPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim)) {
+        return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    }
     // Self-overlap-safe optical-flow motion guard: reject moving weapons/hands/RT shadows (>=1px), NEVER static crosshair brackets shifted along themselves!
     if (vFlowPx >= 1.0f) {
         float selfMaxPx = 7.0f * resScale;
@@ -497,6 +595,7 @@ half4 detectNoHudlessPin(
 // Rejects ghost HUD/UI copies when a moving 3D pixel warps from a static, swaying, or wiping 2D UI coordinate (u0 or u1)
 void rejectHudGhostEndpoints(
     bool active, uint2 xy, float2 u0, float2 u1, float3 s0Rgb, float3 s1Rgb, float2 vVec, float vPx,
+    float2 splat0Dim, float2 splat1Dim,
     float2 imgDim, float2 invImgDim, float2 flowScale, float2 flowMinU, float2 flowMaxU,
     inout float k0, inout float k1)
 {
@@ -600,6 +699,16 @@ void rejectHudGhostEndpoints(
         }
     }
 
+    // 3D foreground G-buffer MV guard: a real 2D HUD does NOT write to the 3D G-buffer MV (so splat(uChk) ~ vVec),
+    // whereas a camera-locked 3D character / limb / weapon DOES write its own slow 3D MV (splat(uChk) != vVec)!
+    if (u0IsHud != u1IsHud) {
+        float2 uChk = u0IsHud ? u0 : u1;
+        if (is3dFgSplatEndpoint(uChk, vVec, vPx, splat0Dim, splat1Dim, imgDim)) {
+            if (u0IsHud) { u0IsHud = false; occFlow0 = 0.0f; semiG0 = 0.0f; }
+            else         { u1IsHud = false; occFlow1 = 0.0f; semiG1 = 0.0f; }
+        }
+    }
+
     // Self-overlap-safe optical-flow motion guard + broad dark neutral RT shadow guard:
     // never punch bright concrete holes inside a dark RT cast shadow or erase moving hands/weapons!
     if (u0IsHud != u1IsHud) {
@@ -664,6 +773,13 @@ void rejectHudGhostEndpoints(
         float g1 = max(max(occFlow1, semiG1), smoothstep(0.052f, 0.018f, dStay1) * smoothstep(0.065f, 0.115f, dWarp));
         k1 *= (1.0f - g1);
     } else {
+        if (occFlow0 > 0.001f || occFlow1 > 0.001f) {
+            float2 uvCur = (float2(xy) + 0.5f) * invImgDim;
+            if (hasSplatVelCliffWide(uvCur, vVec, vPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim)) {
+                occFlow0 = 0.0f;
+                occFlow1 = 0.0f;
+            }
+        }
         k0 *= (1.0f - occFlow0);
         k1 *= (1.0f - occFlow1);
     }
@@ -704,7 +820,7 @@ float3 applyNoHudlessUiFix(
         vc = fastVel(uv + vOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
         vc = fastVel(uv - vOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
     }
-    bool hasSlowFlow = (minLenSq <= maxSlowPx * maxSlowPx);
+    bool hasSlowFlow = coherent3d && (minLenSq <= maxSlowPx * maxSlowPx);
     float diffFl3d = length((vCenterIn - v3d) * imgDim);
     bool maybeWipe = coherent3d && (length(vCenterIn * imgDim) < max(4.0f * resScale, 0.25f * v3dPx)) && (diffFl3d > max(6.5f * resScale, 0.35f * v3dPx));
     if (!WaveActiveAnyTrue(hasSlowFlow || maybeWipe)) return synthRgb;
@@ -718,6 +834,7 @@ float3 applyNoHudlessUiFix(
     float min3dMis = min(d0_3d_cur, d1_3d_cur);
     if (!WaveActiveAnyTrue((hasSlowFlow || maybeWipe) && max3dMis > 0.085f)) return synthRgb;
     if (max3dMis <= 0.085f) return synthRgb;
+    if (hasSplatVelCliff(uv, v3d, v3dPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim)) return synthRgb;
 
     // 1. Swaying 2D dialogue text & 1px divider lock (runs ONLY on ~3-5% waves touching slow 2D UI):
     [branch]
@@ -1144,18 +1261,20 @@ float3 applyNoHudlessUiFix(
                               : (ok0 ? (2.0f * splat0) : (ok1 ? (-2.0f * splat1) : float2(0.0f, 0.0f)));
                 float  vSpPx  = length(vSpVec * imgDim);
                 float  resScaleSp = clamp(imgDim.y * (1.0f / 720.0f), 1.0f, 3.0f);
-                if (hudlessAttachedFactor == 0 && bothSplat && vSpPx > 4.5f && vRefLen < min(14.0f * resScaleSp, 0.42f * vSpPx)) {
+                bool   coherentSp = bothSplat && (length((splat0 + splat1) * imgDim) < 3.0f);
+                if (hudlessAttachedFactor == 0 && coherentSp && vSpPx > 4.5f && vRefLen < min(14.0f * resScaleSp, 0.42f * vSpPx)) {
                     float3 c0s = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
                     float3 c1s = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
                     float3 pAvgS = 0.5f * (toPerceptual3(c0s) + toPerceptual3(c1s));
                     float  lAvgS = dot(pAvgS, float3(0.299f, 0.587f, 0.114f));
                     float  satS  = max(pAvgS.r, max(pAvgS.g, pAvgS.b)) - min(pAvgS.r, min(pAvgS.g, pAvgS.b));
                     bool   darkNeutralS = (lAvgS < 0.32f && satS < 0.22f);
-                    bool supOk = !darkNeutralS && (noHudDStatic < 0.065f);
-                    if (!supOk && !darkNeutralS && noHudWaveContrast) {
+                    bool   supOk = false;
+                    if (!darkNeutralS && (noHudDStatic < 0.065f || noHudWaveContrast)) {
                         float d0s = percepDiff3(c0s, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + vSpVec, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
                         float d1s = percepDiff3(c1s, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - vSpVec, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
-                        supOk = (max(d0s, d1s) > 0.085f);
+                        supOk = (max(d0s, d1s) > 0.085f) &&
+                                !hasSplatVelCliffWide(uv, vSpVec, vSpPx, resScaleSp, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim);
                     }
                     if (supOk) {
                         float uiSup = smoothstep(0.42f * vSpPx, 0.20f * vSpPx, vRefLen) * smoothstep(4.0f, 8.0f, vSpPx);
@@ -1185,7 +1304,7 @@ float3 applyNoHudlessUiFix(
                 float3 spRgb0 = r_input_rgb0.SampleLevel(g_sampler_linear, uvSplat0, 0.0f).rgb;
                 float3 spRgb1 = r_input_rgb1.SampleLevel(g_sampler_linear, uvSplat1, 0.0f).rgb;
                 float sk0 = k0, sk1 = k1;
-                rejectHudGhostEndpoints(ws0Raw + ws1Raw > 0.05f, tid.xy, uvSplat0, uvSplat1, spRgb0, spRgb1, vSpVec, vSpPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, sk0, sk1);
+                rejectHudGhostEndpoints(ws0Raw + ws1Raw > 0.05f, tid.xy, uvSplat0, uvSplat1, spRgb0, spRgb1, vSpVec, vSpPx, splat0Dim, splat1Dim, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, sk0, sk1);
                 float ws0 = ws0Raw * sk0 + ws1Raw * (1.0f - sk1) * v0Valid * sk0;
                 float ws1 = ws1Raw * sk1 + ws0Raw * (1.0f - sk0) * v1Valid * sk1;
 
@@ -1211,7 +1330,7 @@ float3 applyNoHudlessUiFix(
                 float vFlPx = length(vFlow * imgDim);
                 float fk0 = (vFlPx > 6.0f) ? k0 : 1.0f;
                 float fk1 = (vFlPx > 6.0f) ? k1 : 1.0f;
-                rejectHudGhostEndpoints(w03.z + w03.w > 0.05f, tid.xy, uvF0, uvF1, flRgb0, flRgb1, vFlow, vFlPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, fk0, fk1);
+                rejectHudGhostEndpoints(w03.z + w03.w > 0.05f, tid.xy, uvF0, uvF1, flRgb0, flRgb1, vFlow, vFlPx, splat0Dim, splat1Dim, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, fk0, fk1);
                 float mw2Raw = w03.z * SCALE_1;
                 float mw3Raw = w03.w * SCALE_0;
                 float mw2 = mw2Raw * fk0 + mw3Raw * (1.0f - fk1) * fk0;
@@ -1243,7 +1362,7 @@ float3 applyNoHudlessUiFix(
             float3 bg0 = r_input_rgb0.SampleLevel(g_sampler_linear, uB0, 0.0f).rgb;
             float3 bg1 = r_input_rgb1.SampleLevel(g_sampler_linear, uB1, 0.0f).rgb;
             float bk0 = 1.0f, bk1 = 1.0f;
-            rejectHudGhostEndpoints(true, tid.xy, uB0, uB1, bg0, bg1, vBg, length(vBg * imgDim), imgDim, invImgDim, flowScale, flowMinU, flowMaxU, bk0, bk1);
+            rejectHudGhostEndpoints(true, tid.xy, uB0, uB1, bg0, bg1, vBg, length(vBg * imgDim), splat0Dim, splat1Dim, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, bk0, bk1);
             float eB0 = length((fastVel(uB0, flowScale, flowMinU, flowMaxU) - vBg) * imgDim);
             float eB1 = length((fastVel(uB1, flowScale, flowMinU, flowMaxU) - vBg) * imgDim);
             float wF1 = smoothstep(-6.0f, 6.0f, eB0 - eB1);
@@ -1288,15 +1407,15 @@ float3 applyNoHudlessUiFix(
 // - Parallel 4-corner ScratchBuffer mask read (zero dependent WaveActiveAllTrue stall, zero alloca!)
 // - NO maxVelSq cap: smooth fast camera pans stay on Path A (eliminates +0.50ms Path-A/B cliff & 6X pan jitter!)
 // - Ultra-lean 1-tap foreground-first edge reprojection in Path B (16x fewer fetches & ~2x higher RDNA 3 occupancy!)
-static std::string makePass190MultiHlsl(int mult, bool is8k, bool withDepthLite = false) {
-    const int numOuts = mult - 1; // 2, 3, 4, 5
+static std::string makePass190MultiHlsl(int mult, bool is8k, bool withDepthLite = false, bool isAdaptive = false) {
+    const int numOuts = isAdaptive ? 6 : (mult - 1); // 2..5 fixed, or 1..6 adaptive
     const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
     const uint32_t maskRowStride = is8k ? 23064u : 11544u;
     char invMBuf[64];
     snprintf(invMBuf, sizeof(invMBuf), "%.8ff", 1.0 / double(mult));
 
     std::string s;
-    s += "// Auto-generated FAR-OVERSHOOT-SAFE ZERO-PATHB FUSED 1-dispatch MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + std::to_string(mult) + "X, HUDLess=NO)\n";
+    s += "// Auto-generated FAR-OVERSHOOT-SAFE ZERO-PATHB FUSED 1-dispatch MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + (isAdaptive ? std::string("ADAPT") : (std::to_string(mult) + "X")) + ", HUDLess=NO)\n";
     s += "cbuffer CsFrameInterpolationConstants : register(b0) {\n";
     s += "    uint2  renderSize;\n";
     s += "    uint2  displaySize;\n";
@@ -1316,6 +1435,15 @@ static std::string makePass190MultiHlsl(int mult, bool is8k, bool withDepthLite 
     s += "};\n";
     s += "cbuffer CsMfgMulti : register(b2) {\n";
     s += "    uint writeHudRaw;\n";
+    if (isAdaptive) {
+        s += "    uint  numOutsDyn;\n";
+        s += "    float tVals0;\n";
+        s += "    float tVals1;\n";
+        s += "    float tVals2;\n";
+        s += "    float tVals3;\n";
+        s += "    float tVals4;\n";
+        s += "    float tVals5;\n";
+    }
     s += "};\n";
     s += "SamplerState g_sampler_linear : register(s0);\n";
     s += "Texture2D<float4> r_input_rgb0                 : register(t1);\n";
@@ -1336,11 +1464,23 @@ static std::string makePass190MultiHlsl(int mult, bool is8k, bool withDepthLite 
     if (numOuts >= 4) s += "RWTexture2D<float4> rw_out3                    : register(u4);\n";
     if (numOuts >= 5) s += "RWTexture2D<float4> rw_out4                    : register(u5);\n";
     s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n";
-    s += "RWByteAddressBuffer rw_ghostMask               : register(u7);\n\n";
+    s += "RWByteAddressBuffer rw_ghostMask               : register(u7);\n";
+    if (numOuts >= 6) s += "RWTexture2D<float4> rw_out5                    : register(u8);\n";
+    s += "\n";
 
     s += "static const int   NUM_OUTS = " + std::to_string(numOuts) + ";\n";
     s += "static const float INV_MULT = " + std::string(invMBuf) + ";\n";
     s += "static const uint  MASK_ROW_STRIDE = " + std::to_string(maskRowStride) + "u;\n\n";
+    if (isAdaptive) {
+        s += "float getAdaptiveT(int idx) {\n";
+        s += "    if (idx == 0) return tVals0;\n";
+        s += "    if (idx == 1) return tVals1;\n";
+        s += "    if (idx == 2) return tVals2;\n";
+        s += "    if (idx == 3) return tVals3;\n";
+        s += "    if (idx == 4) return tVals4;\n";
+        s += "    return tVals5;\n";
+        s += "}\n\n";
+    }
 
     s += R"HLSL(
 float3 toPerceptual3M(float3 c) {
@@ -1551,6 +1691,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     if (numOuts >= 3) s += "    else if (idx == 2) rw_out2[xy] = v;\n";
     if (numOuts >= 4) s += "    else if (idx == 3) rw_out3[xy] = v;\n";
     if (numOuts >= 5) s += "    else if (idx == 4) rw_out4[xy] = v;\n";
+    if (numOuts >= 6) s += "    else if (idx == 5) rw_out5[xy] = v;\n";
     s += "}\n\n";
 
     s += "[WaveSize(32)]\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {\n";
@@ -1590,11 +1731,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         if (noHud && WaveIsFirstLane()) {
             uint baseAddr = (gid.y * 1024u + gid.x) * 8u;
@@ -1720,9 +1870,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     }
 
     uint ghostBits = 0u;
-    [loop]
-    for (int i = 0; i < NUM_OUTS; ++i) {
-        float t  = float(i + 1) * INV_MULT;
+)HLSL";
+    if (isAdaptive) {
+        s += "    int loopCnt = clamp((int)numOutsDyn, 1, 6);\n";
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < loopCnt; ++i) {\n";
+        s += "        float t  = clamp(getAdaptiveT(i), 0.01f, 0.99f);\n";
+    } else {
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < NUM_OUTS; ++i) {\n";
+        s += "        float t  = float(i + 1) * INV_MULT;\n";
+    }
+    s += R"HLSL(
         float s0 = 2.0f * t;
         float s1 = 2.0f * (1.0f - t);
         float offMidMag = abs(0.5f - t) * 2.0f;
@@ -2109,15 +2268,15 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
 //     2) Mirror-safe per-side splats (-splat_other) across forward-splat holes
 //     3) Budget- & occlusion-preserving temporal reweighting (100% AMD stock 2X parity at t=0.50)
 //     4) Secondary photometric overshoot guard on off-midpoint fast motion
-static std::string makePass190MultiCleanHlsl(int mult, bool is8k, bool withDepthLite = false) {
-    const int numOuts = mult - 1; // 2, 3, 4, 5
+static std::string makePass190MultiCleanHlsl(int mult, bool is8k, bool withDepthLite = false, bool isAdaptive = false) {
+    const int numOuts = isAdaptive ? 6 : (mult - 1); // 2..5 fixed, or 1..6 adaptive
     const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
     const uint32_t maskRowStride = is8k ? 23064u : 11544u;
     char invMBuf[64];
     snprintf(invMBuf, sizeof(invMBuf), "%.8ff", 1.0 / double(mult));
 
     std::string s;
-    s += "// Auto-generated FAR-OVERSHOOT-SAFE CLEAN MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + std::to_string(mult) + "X, HUDLess=YES)\n";
+    s += "// Auto-generated FAR-OVERSHOOT-SAFE CLEAN MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + (isAdaptive ? std::string("ADAPT") : (std::to_string(mult) + "X")) + ", HUDLess=YES)\n";
     s += "cbuffer CsFrameInterpolationConstants : register(b0) {\n";
     s += "    uint2  renderSize;\n";
     s += "    uint2  displaySize;\n";
@@ -2137,6 +2296,15 @@ static std::string makePass190MultiCleanHlsl(int mult, bool is8k, bool withDepth
     s += "};\n";
     s += "cbuffer CsMfgMulti : register(b2) {\n";
     s += "    uint writeHudRaw;\n";
+    if (isAdaptive) {
+        s += "    uint  numOutsDyn;\n";
+        s += "    float tVals0;\n";
+        s += "    float tVals1;\n";
+        s += "    float tVals2;\n";
+        s += "    float tVals3;\n";
+        s += "    float tVals4;\n";
+        s += "    float tVals5;\n";
+    }
     s += "};\n";
     s += "SamplerState g_sampler_linear : register(s0);\n";
     s += "Texture2D<float4> r_input_rgb0                 : register(t1);\n";
@@ -2156,11 +2324,23 @@ static std::string makePass190MultiCleanHlsl(int mult, bool is8k, bool withDepth
     if (numOuts >= 3) s += "RWTexture2D<float4> rw_out2                    : register(u3);\n";
     if (numOuts >= 4) s += "RWTexture2D<float4> rw_out3                    : register(u4);\n";
     if (numOuts >= 5) s += "RWTexture2D<float4> rw_out4                    : register(u5);\n";
-    s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n\n";
+    s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n";
+    if (numOuts >= 6) s += "RWTexture2D<float4> rw_out5                    : register(u8);\n";
+    s += "\n";
 
     s += "static const int   NUM_OUTS = " + std::to_string(numOuts) + ";\n";
     s += "static const float INV_MULT = " + std::string(invMBuf) + ";\n";
     s += "static const uint  MASK_ROW_STRIDE = " + std::to_string(maskRowStride) + "u;\n\n";
+    if (isAdaptive) {
+        s += "float getAdaptiveT(int idx) {\n";
+        s += "    if (idx == 0) return tVals0;\n";
+        s += "    if (idx == 1) return tVals1;\n";
+        s += "    if (idx == 2) return tVals2;\n";
+        s += "    if (idx == 3) return tVals3;\n";
+        s += "    if (idx == 4) return tVals4;\n";
+        s += "    return tVals5;\n";
+        s += "}\n\n";
+    }
 
     s += R"HLSL(
 float3 toPerceptual3M(float3 c) {
@@ -2373,6 +2553,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     if (numOuts >= 3) s += "    else if (idx == 2) rw_out2[xy] = v;\n";
     if (numOuts >= 4) s += "    else if (idx == 3) rw_out3[xy] = v;\n";
     if (numOuts >= 5) s += "    else if (idx == 4) rw_out4[xy] = v;\n";
+    if (numOuts >= 6) s += "    else if (idx == 5) rw_out5[xy] = v;\n";
     s += "}\n\n";
 
     s += "[WaveSize(32)]\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID) {\n";
@@ -2408,11 +2589,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         return;
     }
@@ -2422,11 +2612,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         return;
     }
@@ -2547,9 +2746,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float nearConfF0 = smoothstep(0.18f, 0.42f, wf0Base * wfInvPair);
     float nearConfF1 = smoothstep(0.18f, 0.42f, wf1Base * wfInvPair);
 
-    [loop]
-    for (int i = 0; i < NUM_OUTS; ++i) {
-        float t  = float(i + 1) * INV_MULT;
+)HLSL";
+    if (isAdaptive) {
+        s += "    int loopCnt = clamp((int)numOutsDyn, 1, 6);\n";
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < loopCnt; ++i) {\n";
+        s += "        float t  = clamp(getAdaptiveT(i), 0.01f, 0.99f);\n";
+    } else {
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < NUM_OUTS; ++i) {\n";
+        s += "        float t  = float(i + 1) * INV_MULT;\n";
+    }
+    s += R"HLSL(
         float s0 = 2.0f * t;
         float s1 = 2.0f * (1.0f - t);
         float offMidMag = abs(0.5f - t) * 2.0f;
@@ -2894,15 +3102,15 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
 // Dedicated ZERO-alloca No-HUDLess UI/Ghost/Dialogue/Wipe post-pass for 3X..6X:
 // Dispatched ONLY when hudlessAttachedFactor == 0 (0.000 ms overhead on all HUDLess=YES games!),
 // keeping pass190_multi at ~3,150 DXIL lines (~44 VGPRs -> 100% RDNA 3 wave occupancy!).
-static std::string makePass190MultiDepthHlsl(int mult, bool is8k) {
-    const int numOuts = mult - 1; // 2, 3, 4, 5
+static std::string makePass190MultiDepthHlsl(int mult, bool is8k, bool isAdaptive = false) {
+    const int numOuts = isAdaptive ? 6 : (mult - 1); // 2..5 fixed, or 1..6 adaptive
     const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
     const uint32_t maskRowStride = is8k ? 23064u : 11544u;
     char invMBuf[64];
     snprintf(invMBuf, sizeof(invMBuf), "%.8ff", 1.0 / double(mult));
 
     std::string s;
-    s += "// Auto-generated FAR-OVERSHOOT-SAFE ZERO-PATHB FUSED 1-dispatch MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + std::to_string(mult) + "X, HUDLess=NO)\n";
+    s += "// Auto-generated FAR-OVERSHOOT-SAFE ZERO-PATHB FUSED 1-dispatch MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + (isAdaptive ? std::string("ADAPT") : (std::to_string(mult) + "X")) + ", HUDLess=NO)\n";
     s += "cbuffer CsFrameInterpolationConstants : register(b0) {\n";
     s += "    uint2  renderSize;\n";
     s += "    uint2  displaySize;\n";
@@ -2922,6 +3130,15 @@ static std::string makePass190MultiDepthHlsl(int mult, bool is8k) {
     s += "};\n";
     s += "cbuffer CsMfgMulti : register(b2) {\n";
     s += "    uint writeHudRaw;\n";
+    if (isAdaptive) {
+        s += "    uint  numOutsDyn;\n";
+        s += "    float tVals0;\n";
+        s += "    float tVals1;\n";
+        s += "    float tVals2;\n";
+        s += "    float tVals3;\n";
+        s += "    float tVals4;\n";
+        s += "    float tVals5;\n";
+    }
     s += "};\n";
     s += "SamplerState g_sampler_linear : register(s0);\n";
     s += "Texture2D<float4> r_input_rgb0                 : register(t1);\n";
@@ -2940,11 +3157,23 @@ static std::string makePass190MultiDepthHlsl(int mult, bool is8k) {
     if (numOuts >= 4) s += "RWTexture2D<float4> rw_out3                    : register(u4);\n";
     if (numOuts >= 5) s += "RWTexture2D<float4> rw_out4                    : register(u5);\n";
     s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n";
-    s += "RWByteAddressBuffer rw_ghostMask               : register(u7);\n\n";
+    s += "RWByteAddressBuffer rw_ghostMask               : register(u7);\n";
+    if (numOuts >= 6) s += "RWTexture2D<float4> rw_out5                    : register(u8);\n";
+    s += "\n";
 
     s += "static const int   NUM_OUTS = " + std::to_string(numOuts) + ";\n";
     s += "static const float INV_MULT = " + std::string(invMBuf) + ";\n";
     s += "static const uint  MASK_ROW_STRIDE = " + std::to_string(maskRowStride) + "u;\n\n";
+    if (isAdaptive) {
+        s += "float getAdaptiveT(int idx) {\n";
+        s += "    if (idx == 0) return tVals0;\n";
+        s += "    if (idx == 1) return tVals1;\n";
+        s += "    if (idx == 2) return tVals2;\n";
+        s += "    if (idx == 3) return tVals3;\n";
+        s += "    if (idx == 4) return tVals4;\n";
+        s += "    return tVals5;\n";
+        s += "}\n\n";
+    }
 
     s += R"HLSL(
 float3 toPerceptual3M(float3 c) {
@@ -3219,6 +3448,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     if (numOuts >= 3) s += "    else if (idx == 2) rw_out2[xy] = v;\n";
     if (numOuts >= 4) s += "    else if (idx == 3) rw_out3[xy] = v;\n";
     if (numOuts >= 5) s += "    else if (idx == 4) rw_out4[xy] = v;\n";
+    if (numOuts >= 6) s += "    else if (idx == 5) rw_out5[xy] = v;\n";
     s += "}\n\n";
 
     s += "[WaveSize(32)]\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {\n";
@@ -3267,11 +3497,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         if (noHud && WaveIsFirstLane()) {
             uint baseAddr = (gid.y * 1024u + gid.x) * 8u;
@@ -3389,9 +3628,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     }
 
     uint ghostBits = 0u;
-    [loop]
-    for (int i = 0; i < NUM_OUTS; ++i) {
-        float t  = float(i + 1) * INV_MULT;
+)HLSL";
+    if (isAdaptive) {
+        s += "    int loopCnt = clamp((int)numOutsDyn, 1, 6);\n";
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < loopCnt; ++i) {\n";
+        s += "        float t  = clamp(getAdaptiveT(i), 0.01f, 0.99f);\n";
+    } else {
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < NUM_OUTS; ++i) {\n";
+        s += "        float t  = float(i + 1) * INV_MULT;\n";
+    }
+    s += R"HLSL(
         float s0 = 2.0f * t;
         float s1 = 2.0f * (1.0f - t);
         float offMidMag = abs(0.5f - t) * 2.0f;
@@ -3660,15 +3908,15 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
 //     2) Mirror-safe per-side splats (-splat_other) across forward-splat holes
 //     3) Budget- & occlusion-preserving temporal reweighting (100% AMD stock 2X parity at t=0.50)
 //     4) Secondary photometric overshoot guard on off-midpoint fast motion
-static std::string makePass190MultiCleanDepthHlsl(int mult, bool is8k) {
-    const int numOuts = mult - 1; // 2, 3, 4, 5
+static std::string makePass190MultiCleanDepthHlsl(int mult, bool is8k, bool isAdaptive = false) {
+    const int numOuts = isAdaptive ? 6 : (mult - 1); // 2..5 fixed, or 1..6 adaptive
     const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
     const uint32_t maskRowStride = is8k ? 23064u : 11544u;
     char invMBuf[64];
     snprintf(invMBuf, sizeof(invMBuf), "%.8ff", 1.0 / double(mult));
 
     std::string s;
-    s += "// Auto-generated FAR-OVERSHOOT-SAFE CLEAN MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + std::to_string(mult) + "X, HUDLess=YES)\n";
+    s += "// Auto-generated FAR-OVERSHOOT-SAFE CLEAN MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + (isAdaptive ? std::string("ADAPT") : (std::to_string(mult) + "X")) + ", HUDLess=YES)\n";
     s += "cbuffer CsFrameInterpolationConstants : register(b0) {\n";
     s += "    uint2  renderSize;\n";
     s += "    uint2  displaySize;\n";
@@ -3688,6 +3936,15 @@ static std::string makePass190MultiCleanDepthHlsl(int mult, bool is8k) {
     s += "};\n";
     s += "cbuffer CsMfgMulti : register(b2) {\n";
     s += "    uint writeHudRaw;\n";
+    if (isAdaptive) {
+        s += "    uint  numOutsDyn;\n";
+        s += "    float tVals0;\n";
+        s += "    float tVals1;\n";
+        s += "    float tVals2;\n";
+        s += "    float tVals3;\n";
+        s += "    float tVals4;\n";
+        s += "    float tVals5;\n";
+    }
     s += "};\n";
     s += "SamplerState g_sampler_linear : register(s0);\n";
     s += "Texture2D<float4> r_input_rgb0                 : register(t1);\n";
@@ -3705,11 +3962,23 @@ static std::string makePass190MultiCleanDepthHlsl(int mult, bool is8k) {
     if (numOuts >= 3) s += "RWTexture2D<float4> rw_out2                    : register(u3);\n";
     if (numOuts >= 4) s += "RWTexture2D<float4> rw_out3                    : register(u4);\n";
     if (numOuts >= 5) s += "RWTexture2D<float4> rw_out4                    : register(u5);\n";
-    s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n\n";
+    s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n";
+    if (numOuts >= 6) s += "RWTexture2D<float4> rw_out5                    : register(u8);\n";
+    s += "\n";
 
     s += "static const int   NUM_OUTS = " + std::to_string(numOuts) + ";\n";
     s += "static const float INV_MULT = " + std::string(invMBuf) + ";\n";
     s += "static const uint  MASK_ROW_STRIDE = " + std::to_string(maskRowStride) + "u;\n\n";
+    if (isAdaptive) {
+        s += "float getAdaptiveT(int idx) {\n";
+        s += "    if (idx == 0) return tVals0;\n";
+        s += "    if (idx == 1) return tVals1;\n";
+        s += "    if (idx == 2) return tVals2;\n";
+        s += "    if (idx == 3) return tVals3;\n";
+        s += "    if (idx == 4) return tVals4;\n";
+        s += "    return tVals5;\n";
+        s += "}\n\n";
+    }
 
     s += R"HLSL(
 float3 toPerceptual3M(float3 c) {
@@ -3986,6 +4255,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     if (numOuts >= 3) s += "    else if (idx == 2) rw_out2[xy] = v;\n";
     if (numOuts >= 4) s += "    else if (idx == 3) rw_out3[xy] = v;\n";
     if (numOuts >= 5) s += "    else if (idx == 4) rw_out4[xy] = v;\n";
+    if (numOuts >= 6) s += "    else if (idx == 5) rw_out5[xy] = v;\n";
     s += "}\n\n";
 
     s += "[WaveSize(32)]\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID) {\n";
@@ -4030,11 +4300,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         return;
     }
@@ -4044,11 +4323,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         return;
     }
@@ -4161,9 +4449,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
          ((w4 > 0.25f) && length(splat0 * imgDim) > 12.0f));
     bool  waveFgRescue = WaveActiveAnyTrue(canFgRescue);
 
-    [loop]
-    for (int i = 0; i < NUM_OUTS; ++i) {
-        float t  = float(i + 1) * INV_MULT;
+)HLSL";
+    if (isAdaptive) {
+        s += "    int loopCnt = clamp((int)numOutsDyn, 1, 6);\n";
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < loopCnt; ++i) {\n";
+        s += "        float t  = clamp(getAdaptiveT(i), 0.01f, 0.99f);\n";
+    } else {
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < NUM_OUTS; ++i) {\n";
+        s += "        float t  = float(i + 1) * INV_MULT;\n";
+    }
+    s += R"HLSL(
         float s0 = 2.0f * t;
         float s1 = 2.0f * (1.0f - t);
         float offMidMag = abs(0.5f - t) * 2.0f;
@@ -4418,7 +4715,14 @@ cbuffer CsTensorSizes : register(b1) {
     uint4 tensorSizes[92];
 };
 cbuffer CsMfgMulti : register(b2) {
-    uint packedCfg; // bit 0 = writeHudRaw, bits 8..15 = mult (3..6)
+    uint  packedCfg; // bit 0 = writeHudRaw, bit 4 = isAdaptive, bits 8..15 = mult (3..6)
+    uint  numOutsDyn;
+    float tVals0;
+    float tVals1;
+    float tVals2;
+    float tVals3;
+    float tVals4;
+    float tVals5;
 };
 SamplerState g_sampler_linear : register(s0);
 Texture2D<float4> r_input_rgb0                 : register(t1);
@@ -4438,6 +4742,16 @@ RWTexture2D<float4> rw_out3                    : register(u4);
 RWTexture2D<float4> rw_out4                    : register(u5);
 RWTexture2D<float4> rw_hudraw                  : register(u6);
 RWByteAddressBuffer rw_ghostMask               : register(u7);
+RWTexture2D<float4> rw_out5                    : register(u8);
+
+float getAdaptiveTPost(int idx) {
+    if (idx == 0) return tVals0;
+    if (idx == 1) return tVals1;
+    if (idx == 2) return tVals2;
+    if (idx == 3) return tVals3;
+    if (idx == 4) return tVals4;
+    return tVals5;
+}
 
 float2 unpackHalf2Safe(uint packed) {
     float x = f16tof32(packed & 0xFFFFu);
@@ -4484,7 +4798,8 @@ float3 readMultiOut(int idx, uint2 xy) {
     if (idx == 1) return rw_out1[xy].rgb;
     if (idx == 2) return rw_out2[xy].rgb;
     if (idx == 3) return rw_out3[xy].rgb;
-    return rw_out4[xy].rgb;
+    if (idx == 4) return rw_out4[xy].rgb;
+    return rw_out5[xy].rgb;
 }
 
 void writeMultiOut(int idx, uint2 xy, float3 outRgb, uint writeHudRaw) {
@@ -4495,7 +4810,8 @@ void writeMultiOut(int idx, uint2 xy, float3 outRgb, uint writeHudRaw) {
     } else if (idx == 1) rw_out1[xy] = v;
     else if (idx == 2) rw_out2[xy] = v;
     else if (idx == 3) rw_out3[xy] = v;
-    else rw_out4[xy] = v;
+    else if (idx == 4) rw_out4[xy] = v;
+    else rw_out5[xy] = v;
 }
 
 bool detectSemiHudLinear(
@@ -4551,8 +4867,94 @@ bool detectSemiHudLinear(
     return (outAlpha > 0.01f);
 }
 
+bool is3dFgSplatEndpointPost(
+    float2 uChk, float2 vRef, float vRefPx,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim)
+{
+    int2 hc0 = clamp(int2(floor(uChk * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+    int2 hc1 = clamp(int2(floor(uChk * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+    uint2 hrs0 = r_input_packed_splatted0to05.Load(int3(hc0, 0));
+    uint2 hrs1 = r_input_packed_splatted1to05.Load(int3(hc1, 0));
+    bool hOk0 = (hrs0.x != 2080340991u && hrs0.y >= 1u);
+    bool hOk1 = (hrs1.x != 2080340991u && hrs1.y >= 1u);
+    if (!hOk0 && !hOk1) return true;
+    float2 hv3d = (hOk0 && hOk1) ? (unpackHalf2Safe(hrs0.x) - unpackHalf2Safe(hrs1.x))
+                : (hOk0 ? (2.0f * unpackHalf2Safe(hrs0.x)) : (-2.0f * unpackHalf2Safe(hrs1.x)));
+    return (length((hv3d - vRef) * imgDim) > max(4.0f, 0.35f * vRefPx));
+}
+
+bool hasSplatVelCliffPost(
+    float2 uv, float2 v3d, float v3dPx, float resScale,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim, float2 invImgDim)
+{
+    float dPx = 3.0f * resScale;
+    float thr = max(4.5f, 0.40f * v3dPx);
+    float2 offs[4] = {
+        float2( dPx * invImgDim.x, 0.0f),
+        float2(-dPx * invImgDim.x, 0.0f),
+        float2(0.0f,  dPx * invImgDim.y),
+        float2(0.0f, -dPx * invImgDim.y)
+    };
+    [unroll]
+    for (int k = 0; k < 4; ++k) {
+        float2 nu = clamp(uv + offs[k], generationRectMinUV, generationRectMaxUV);
+        int2 nc0 = clamp(int2(floor(nu * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+        uint2 nrs0 = r_input_packed_splatted0to05.Load(int3(nc0, 0));
+        bool nOk0 = (nrs0.x != 2080340991u && nrs0.y >= 1u);
+        float2 nV;
+        if (nOk0) {
+            nV = 2.0f * unpackHalf2Safe(nrs0.x);
+        } else {
+            int2 nc1 = clamp(int2(floor(nu * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+            uint2 nrs1 = r_input_packed_splatted1to05.Load(int3(nc1, 0));
+            if (nrs1.x == 2080340991u || nrs1.y < 1u) return true;
+            nV = -2.0f * unpackHalf2Safe(nrs1.x);
+        }
+        if (length((nV - v3d) * imgDim) > thr) return true;
+    }
+    return false;
+}
+
+bool hasSplatVelCliffWidePost(
+    float2 uv, float2 v3d, float v3dPx, float resScale, float flowScaleX,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim, float2 invImgDim)
+{
+    float dPx = ((flowScaleX < 0.85f) ? 5.5f : 3.5f) * resScale;
+    float dDg = dPx * 0.70710678f;
+    float thr = max(4.5f, 0.40f * v3dPx);
+    float2 offs[8] = {
+        float2( dPx * invImgDim.x, 0.0f),
+        float2(-dPx * invImgDim.x, 0.0f),
+        float2(0.0f,  dPx * invImgDim.y),
+        float2(0.0f, -dPx * invImgDim.y),
+        float2( dDg * invImgDim.x,  dDg * invImgDim.y),
+        float2(-dDg * invImgDim.x,  dDg * invImgDim.y),
+        float2( dDg * invImgDim.x, -dDg * invImgDim.y),
+        float2(-dDg * invImgDim.x, -dDg * invImgDim.y)
+    };
+    [unroll]
+    for (int k = 0; k < 8; ++k) {
+        float2 nu = clamp(uv + offs[k], generationRectMinUV, generationRectMaxUV);
+        int2 nc0 = clamp(int2(floor(nu * splat0Dim)), int2(0, 0), max(int2(splat0Dim) - 1, int2(0, 0)));
+        uint2 nrs0 = r_input_packed_splatted0to05.Load(int3(nc0, 0));
+        bool nOk0 = (nrs0.x != 2080340991u && nrs0.y >= 1u);
+        float2 nV;
+        if (nOk0) {
+            nV = 2.0f * unpackHalf2Safe(nrs0.x);
+        } else {
+            int2 nc1 = clamp(int2(floor(nu * splat1Dim)), int2(0, 0), max(int2(splat1Dim) - 1, int2(0, 0)));
+            uint2 nrs1 = r_input_packed_splatted1to05.Load(int3(nc1, 0));
+            if (nrs1.x == 2080340991u || nrs1.y < 1u) return true;
+            nV = -2.0f * unpackHalf2Safe(nrs1.x);
+        }
+        if (length((nV - v3d) * imgDim) > thr) return true;
+    }
+    return false;
+}
+
 void rejectGhostPost(
     bool active, bool antiGhost, bool hasDepth, float2 depthDim, float2 invGenSpan,
+    float2 splat0Dim, float2 splat1Dim, float2 uv,
     float3 c0Uv, float3 c1Uv, float2 u0, float2 u1, float3 s0Rgb, float3 s1Rgb, float2 vVec, float vPx,
     float2 imgDim, float2 invImgDim, float2 flowScale, float2 flowMinU, float2 flowMaxU,
     inout float k0, inout float k1)
@@ -4654,13 +5056,19 @@ void rejectGhostPost(
         }
     }
 
-    // 1st-person 3D foreground depth guard: never mistake near hands/fingers/weapons (zBg > zHud + 0.55) for 2D HUD ghosts!
-    if (hasDepth && (u0IsHud != u1IsHud)) {
-        float zHud = u0IsHud ? sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).y
-                             : sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).y;
-        float zBg  = u0IsHud ? sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).x
-                             : sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).x;
-        if (zBg > zHud + 0.55f) {
+    // 3D foreground guard (depth + G-buffer MV): never mistake 1st-person hands/weapons OR camera-locked
+    // 3rd-person/isometric characters (e.g. Path of Exile 2, log2(zBg)-log2(zFg) ~ 0.06..0.15) for 2D HUD ghosts!
+    if (u0IsHud != u1IsHud) {
+        float2 uChk = u0IsHud ? u0 : u1;
+        bool isFg3dEp = is3dFgSplatEndpointPost(uChk, vVec, vPx, splat0Dim, splat1Dim, imgDim);
+        if (!isFg3dEp && hasDepth) {
+            float zHud = u0IsHud ? sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).y
+                                 : sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).y;
+            float zBg  = u0IsHud ? sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).x
+                                 : sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).x;
+            isFg3dEp = (zBg > zHud + 0.06f);
+        }
+        if (isFg3dEp) {
             if (u0IsHud) { u0IsHud = false; occFlow0 = 0.0f; semiG0 = 0.0f; }
             else         { u1IsHud = false; occFlow1 = 0.0f; semiG1 = 0.0f; }
         }
@@ -4732,6 +5140,20 @@ void rejectGhostPost(
         float g1 = max(max(occFlow1, semiG1), smoothstep(0.052f, 0.018f, dStay1) * smoothstep(gWarpLo, gWarpHi, dWarp));
         k1 *= (1.0f - g1);
     } else {
+        if (occFlow0 > 0.001f || occFlow1 > 0.001f) {
+            bool uvIsFg3d = hasSplatVelCliffWidePost(uv, vVec, vPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim);
+            if (!uvIsFg3d && hasDepth) {
+                float zHereO = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
+                                   sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
+                float zBgO   = max(sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).x,
+                                   sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).x);
+                uvIsFg3d = (zBgO > zHereO + 0.06f);
+            }
+            if (uvIsFg3d) {
+                occFlow0 = 0.0f;
+                occFlow1 = 0.0f;
+            }
+        }
         k0 *= (1.0f - occFlow0);
         k1 *= (1.0f - occFlow1);
     }
@@ -4936,8 +5358,9 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
         if (percepDiff3(r_input_rgb0.SampleLevel(g_sampler_linear, p3, 0.0f).rgb, r_input_rgb1.SampleLevel(g_sampler_linear, p3, 0.0f).rgb) < 0.040f && length(fastVel(p3, flowScale, flowMinU, flowMaxU) * imgDim) < qFlowThr) quietCnt++;
         if (WaveActiveAnyTrue(quietCnt >= 3) && quietCnt >= 3) {
             uint writeHudRawS = packedCfg & 1u;
+            bool isAdaptS     = (packedCfg & 16u) != 0u;
             int  multS        = clamp((int)((packedCfg >> 8u) & 0xFFu), 3, 6);
-            int  numOutsS     = multS - 1;
+            int  numOutsS     = isAdaptS ? clamp((int)numOutsDyn, 1, 6) : (multS - 1);
             float3 c1S = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
             [loop]
             for (int i = 0; i < numOutsS; ++i) {
@@ -4952,8 +5375,9 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     uint writeHudRaw = packedCfg & 1u;
     bool hasDepth    = (packedCfg & 4u) != 0u;
     bool antiGhost   = (packedCfg & 8u) != 0u;
+    bool isAdapt     = (packedCfg & 16u) != 0u;
     int  mult        = clamp((int)((packedCfg >> 8u) & 0xFFu), 3, 6);
-    int  numOuts     = mult - 1;
+    int  numOuts     = isAdapt ? clamp((int)numOutsDyn, 1, 6) : (mult - 1);
     float invMult    = 1.0f / float(mult);
 
     float2 depthDim   = float2(0.0f, 0.0f);
@@ -4985,8 +5409,9 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
 
     // 2. Static 2D HUD / Crosshair / Text pin detector (0 extra VGPRs; skips ~95% of moving 3D edges!)
     half4 hudPack = half4(0.0h, 0.0h, 0.0h, 0.0h);
+    bool coherent3dPin = bothSplat && (length((sp0 + sp1) * imgDim) < 3.5f);
     bool pinCand  = (v3dPx >= 1.1f) && (dStatic <= 0.060f);
-    bool semiPinC = (wSpanBoth > (antiGhost ? 0.060f : 0.12f)) && (v3dPx >= 1.5f) && (dStatic > 0.045f) && (dStatic < 0.55f);
+    bool semiPinC = coherent3dPin && (wSpanBoth > (antiGhost ? 0.060f : 0.12f)) && (v3dPx >= 1.5f) && (dStatic > 0.045f) && (dStatic < 0.55f);
     [branch]
     if (WaveActiveAnyTrue(pinCand || semiPinC)) {
         if (pinCand || semiPinC) {
@@ -5027,7 +5452,6 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                     float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
                     float2 vFlow = f1 - f0;
                     float vFlowPx = length(vFlow * imgDim);
-                    bool coherent3dPin = bothSplat && (length((sp0 + sp1) * imgDim) < 3.5f);
                     float3 pAvgC = 0.5f * (pC0 + pC1);
                     float  lAvgC = dot(pAvgC, float3(0.299f, 0.587f, 0.114f));
                     float  satC  = max(pAvgC.r, max(pAvgC.g, pAvgC.b)) - min(pAvgC.r, min(pAvgC.g, pAvgC.b));
@@ -5052,18 +5476,22 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                     }
                     if (!coherent3dPin) {
                         sEdge = 0.0f;
-                        if (dStatic > 0.018f || minMove < 0.12f) sThin = 0.0f;
+                        sThin = 0.0f;
                     }
                     if (minMove < 0.040f && vFlowPx > max(2.5f * resScalePin, 0.35f * v3dPx)) {
                         sEdge = 0.0f;
                     }
                     bool isFg3dBox = false;
-                    if (hasDepth && coherent3dPin && !isDarkNeutralShadow && v3dPx > 2.5f && maxMove > 0.035f) {
+                    if (hasDepth && coherent3dPin && !isDarkNeutralShadow && v3dPx > 1.1f && maxMove > 0.035f) {
                         float zHere = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
                                           sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
                         float zBgPin = max(sampleLogZ2Post(r_depth1, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x,
                                            sampleLogZ2Post(r_depth0, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x);
-                        isFg3dBox = (zBgPin > zHere + 0.55f);
+                        isFg3dBox = (zBgPin > zHere + 0.06f);
+                    }
+                    if (isFg3dBox) {
+                        sThin = 0.0f;
+                        sEdge = 0.0f;
                     }
                     float sBox = (coherent3dPin && !isDarkNeutralShadow && !isFg3dBox && v3dPx > 2.5f)
                         ? (smoothstep(2.5f, 5.0f, v3dPx)
@@ -5074,7 +5502,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                     float staticConf  = 1.0f - smoothstep(0.020f, 0.058f, dStatic);
                     float motionScale = smoothstep(1.1f, 2.4f, v3dPx);
                     float alpha = saturate(staticConf * motionScale * max(sThin, max(sEdge, sBox)));
-                    if (alpha > 0.002f) {
+                    if (alpha > 0.002f && !hasSplatVelCliffPost(uv, v3d, v3dPx, resScalePin, splat0Dim, splat1Dim, imgDim, invImgDim)) {
                         bool movedWithFlow = false;
                         if (vFlowPx >= 1.0f) {
                             float selfMaxPx = 7.0f * resScalePin;
@@ -5099,7 +5527,16 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                 }
             } else if (min(dFwd, dBwd) >= 0.055f) {
                 float3 sAH; float sK; float sA;
-                if (detectSemiHudLinear(c0, c1, b0, b1, sAH, sK, sA)) {
+                float resScaleSemi = clamp(imgDim.y * (1.0f / 720.0f), 1.0f, 3.0f);
+                bool semiFg3d = hasSplatVelCliffPost(uv, v3d, v3dPx, resScaleSemi, splat0Dim, splat1Dim, imgDim, invImgDim);
+                if (!semiFg3d && hasDepth) {
+                    float zHereS = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
+                                       sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
+                    float zBgS   = max(sampleLogZ2Post(r_depth1, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x,
+                                       sampleLogZ2Post(r_depth0, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x);
+                    semiFg3d = (zBgS > zHereS + 0.06f);
+                }
+                if (!semiFg3d && detectSemiHudLinear(c0, c1, b0, b1, sAH, sK, sA)) {
                     float2 vFs = fastVel(uv, flowScale, flowMinU, flowMaxU);
                     bool movedWithFlow = false;
                     float vFsPx = length(vFs * imgDim);
@@ -5169,7 +5606,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
             vc = fastVel(uv + vOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
             vc = fastVel(uv - vOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
         }
-        hasSlowFlow = (v3dPx > 2.5f) && (minLenSq <= maxSlowPx * maxSlowPx);
+        hasSlowFlow = coherent3d && (v3dPx > 2.5f) && (minLenSq <= maxSlowPx * maxSlowPx);
         bool maybeWipe = coherent3d && (v3dPx > 2.5f) && (vCPx < max(4.0f * resScale, 0.25f * v3dPx)) && (length((vC - v3d) * imgDim) > max(6.5f * resScale, 0.35f * v3dPx));
         [branch]
         if (WaveActiveAnyTrue(hasSlowFlow || maybeWipe)) {
@@ -5177,6 +5614,12 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
             float d1_3d = percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
             max3dMismatch = max(d0_3d, d1_3d);
             min3dMismatch = min(d0_3d, d1_3d);
+            bool uiCliff = ((hasSlowFlow || maybeWipe) && max3dMismatch > 0.095f) &&
+                           hasSplatVelCliffPost(uv, v3d, v3dPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim);
+            if (uiCliff) {
+                hasSlowFlow = false;
+                maybeWipe   = false;
+            }
             needUiFixWave = WaveActiveAnyTrue((hasSlowFlow || maybeWipe) && max3dMismatch > 0.125f);
             hasSlowFlow = hasSlowFlow && (max3dMismatch > 0.095f);
             if (needUiFixWave && maybeWipe && dStatic > 0.075f) {
@@ -5240,7 +5683,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     float3 pAvgSup = 0.5f * (pC0 + pC1);
     float  lAvgSup = dot(pAvgSup, float3(0.299f, 0.587f, 0.114f));
     float  satSup  = max(pAvgSup.r, max(pAvgSup.g, pAvgSup.b)) - min(pAvgSup.r, min(pAvgSup.g, pAvgSup.b));
-    bool   isSupPre = bothSplat && (v3dPx > 4.5f) && (vCPx < min(14.0f * resScale, 0.42f * v3dPx));
+    bool   isSupPre = coherent3d && (v3dPx > 4.5f) && (vCPx < min(14.0f * resScale, 0.42f * v3dPx));
     if (isSupPre && max3dMismatch <= 1e-4f && dStatic < 0.065f) {
         float d0s = percepDiff3(c0, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
         float d1s = percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
@@ -5249,8 +5692,20 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     // Protect dark RT shadows while still allowing static dark translucent UI panels (e.g. minimap) to suppress 3D splat bleed!
     bool   darkPanelOverride = (dStatic < 0.045f) && (vCPx < 1.5f * resScale) && (max3dMismatch > 0.12f);
     bool   darkNeutralSup = (lAvgSup < 0.32f && satSup < 0.26f) && !darkPanelOverride;
-    // Require genuine 3D motion defiance (max3dMismatch > 0.085f) so flat sunlit concrete never erases real 3D floor seams!
+    // Require genuine 3D motion defiance (max3dMismatch > 0.085f) AND protect 3D foreground silhouettes (bright light behind
+    // camera-locked isometric/3rd-person character, e.g. PoE 2 Waypoint) from being overwritten with coarse optical flow!
     bool isSupPx = isSupPre && !darkNeutralSup && (max3dMismatch > 0.085f);
+    if (isSupPx) {
+        bool supFg3d = hasSplatVelCliffWidePost(uv, v3d, v3dPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim);
+        if (!supFg3d && hasDepth) {
+            float zHereSup = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
+                                 sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
+            float zBgSup   = max(sampleLogZ2Post(r_depth1, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x,
+                                 sampleLogZ2Post(r_depth0, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), depthDim, invGenSpan).x);
+            supFg3d = (zBgSup > zHereSup + 0.06f);
+        }
+        if (supFg3d) isSupPx = false;
+    }
     bool needSupWave = WaveActiveAnyTrue(isSupPx);
     float2 vFlowSup = float2(0.0f, 0.0f);
     if (needSupWave) {
@@ -5272,7 +5727,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
             writeMultiOut(i, tid.xy, (float3)hudPack.rgb, writeHudRaw);
             continue;
         }
-        float t = float(i + 1) * invMult;
+        float t = isAdapt ? clamp(getAdaptiveTPost(i), 0.01f, 0.99f) : (float(i + 1) * invMult);
         float3 outC = readMultiOut(i, tid.xy);
         bool modified = false;
 
@@ -5303,7 +5758,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                 float3 spRgb0 = ghostCand ? r_input_rgb0.SampleLevel(g_sampler_linear, uvS0, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
                 float3 spRgb1 = ghostCand ? r_input_rgb1.SampleLevel(g_sampler_linear, uvS1, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
                 float gk0 = 1.0f, gk1 = 1.0f;
-                rejectGhostPost(ghostCand, antiGhost, hasDepth, depthDim, invGenSpan, c0, c1, uvS0, uvS1, spRgb0, spRgb1, v3d, v3dPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, gk0, gk1);
+                rejectGhostPost(ghostCand, antiGhost, hasDepth, depthDim, invGenSpan, splat0Dim, splat1Dim, uv, c0, c1, uvS0, uvS1, spRgb0, spRgb1, v3d, v3dPx, imgDim, invImgDim, flowScale, flowMinU, flowMaxU, gk0, gk1);
                 float dSpPair = percepDiff3(spRgb0, spRgb1);
                 float spDiffThr = antiGhost ? 0.028f : 0.045f;
                 float spFracMax = antiGhost ? 0.95f  : 0.85f;
@@ -5334,12 +5789,15 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                         float  satOG = max(pOutG.r, max(pOutG.g, pOutG.b)) - min(pOutG.r, min(pOutG.g, pOutG.b));
                         bool   darkShadowOut = (lOutG + 0.040f < lBgG) && (satOG < 0.26f);
                         bool   fg3dOut = false;
-                        if (hasDepth && !darkShadowOut) {
-                            float zHereG = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
-                                               sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
-                            float zBgG   = max(sampleLogZ2Post(r_depth0, uvS0, depthDim, invGenSpan).x,
-                                               sampleLogZ2Post(r_depth1, uvS1, depthDim, invGenSpan).x);
-                            fg3dOut = (zBgG > zHereG + 0.55f);
+                        if (!darkShadowOut) {
+                            fg3dOut = hasSplatVelCliffWidePost(uv, v3d, v3dPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim);
+                            if (!fg3dOut && hasDepth) {
+                                float zHereG = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
+                                                   sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
+                                float zBgG   = max(sampleLogZ2Post(r_depth0, uvS0, depthDim, invGenSpan).x,
+                                                   sampleLogZ2Post(r_depth1, uvS1, depthDim, invGenSpan).x);
+                                fg3dOut = (zBgG > zHereG + 0.06f);
+                            }
                         }
                         if (!darkShadowOut && !fg3dOut) {
                             float3 src0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
@@ -6241,6 +6699,27 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto queueAdaptiveSet = [&](bool is8k) {
+        const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
+        const char* pfx       = is8k ? "8k_" : "";
+        auto addJob = [&](const std::string& tag, std::string&& src) {
+            ShaderJob j;
+            j.label      = std::string("pass190_") + pfx + tag;
+            j.symbolName = std::string("k_mfg_pass190_") + pfx + tag;
+            j.entryName  = entryName;
+            j.hlslPath   = g_outDir + "\\pass190_" + pfx + tag + ".hlsl";
+            j.dxbcPath   = g_outDir + "\\pass190_" + pfx + tag + ".dxbc";
+            j.src        = std::move(src);
+            jobs.push_back(std::move(j));
+        };
+        addJob("adapt",        makePass190MultiHlsl(6, is8k, false, true));
+        addJob("clean_adapt",  makePass190MultiCleanHlsl(6, is8k, false, true));
+        addJob("zadapt",       makePass190MultiHlsl(6, is8k, true,  true));
+        addJob("clean_zadapt", makePass190MultiCleanHlsl(6, is8k, true,  true));
+        addJob("dadapt",       makePass190MultiDepthHlsl(6, is8k, true));
+        addJob("clean_dadapt", makePass190MultiCleanDepthHlsl(6, is8k, true));
+    };
+
     // Preserve exact deterministic header layout order
     queueSingleSet(false);
     queueSingleSet(true);
@@ -6256,6 +6735,8 @@ int main(int argc, char** argv) {
     queueMultiDepthSet(true);
     queueMultiCleanDepthSet(false);
     queueMultiCleanDepthSet(true);
+    queueAdaptiveSet(false);
+    queueAdaptiveSet(true);
 
     {
         ShaderJob j;

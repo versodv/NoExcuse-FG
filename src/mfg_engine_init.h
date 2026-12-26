@@ -6,12 +6,13 @@
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.6.0", bool enableTelemetry = true, bool enableGpuTimestamps = true,
-    bool blockInputInMenu = true, bool enablePacingDiag = false)
+    const char* version = "1.7.0", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    bool blockInputInMenu = true, bool enablePacingDiag = false, bool enableDebugPacingLines = false)
 {
     g_mfg.log = logFn;
     g_mfg.iniPath = iniPath;
     g_mfg.pacingDiagEnabled = enablePacingDiag;
+    g_mfg.debugPacingLinesEnabled = enableDebugPacingLines;
     g_mfg.hudFixEnabled = (GetPrivateProfileIntA("Settings", "HudFix", 1, iniPath.c_str()) != 0);
     g_mfg.highPrioPresentQueue = (GetPrivateProfileIntA("Settings", "HighPriorityPresentQueue", 1, iniPath.c_str()) != 0);
     bool migratedThemeToVice = false;
@@ -63,7 +64,7 @@ static void initEngine(
                 if (GetFileAttributesA(bakPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
                     CopyFileA(iniPath.c_str(), bakPath.c_str(), TRUE);
                 }
-                WritePrivateProfileStringA("Settings", "ConfigVersion", "159", iniPath.c_str());
+                WritePrivateProfileStringA("Settings", "ConfigVersion", "160", iniPath.c_str());
                 char tmpCheck[32] = {};
                 if (GetPrivateProfileStringA("Settings", "DepthAwareMfg", "", tmpCheck, sizeof(tmpCheck), iniPath.c_str()) == 0) {
                     WritePrivateProfileStringA("Settings", "DepthAwareMfg", "0", iniPath.c_str());
@@ -96,7 +97,7 @@ static void initEngine(
                 if (GetFileAttributesA(bakPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
                     CopyFileA(iniPath.c_str(), bakPath.c_str(), TRUE);
                 }
-                WritePrivateProfileStringA("Settings", "ConfigVersion", "159", iniPath.c_str());
+                WritePrivateProfileStringA("Settings", "ConfigVersion", "160", iniPath.c_str());
                 char envQc[16] = {};
                 if (GetEnvironmentVariableA("MLFG_QUEUECUT", envQc, sizeof(envQc)) == 0 &&
                     GetEnvironmentVariableA("MLFG_NOEXCUSE_LL", envQc, sizeof(envQc)) == 0) {
@@ -106,6 +107,28 @@ static void initEngine(
                         WritePrivateProfileStringA("Settings", "QueueCut", "Auto", iniPath.c_str());
                         if (g_mfg.log) {
                             g_mfg.log("[RDNA-MLFG] rdna3_mlfg.ini auto-migrated (ConfigVersion %d -> 159, QueueCut=Off -> Auto)\n", iniVer);
+                        }
+                    }
+                }
+            }
+            if (iniVer < 160) {
+                const DWORD attrs = GetFileAttributesA(iniPath.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+                    SetFileAttributesA(iniPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+                }
+                std::string bakPath = iniPath + ".bak";
+                if (GetFileAttributesA(bakPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    CopyFileA(iniPath.c_str(), bakPath.c_str(), TRUE);
+                }
+                WritePrivateProfileStringA("Settings", "ConfigVersion", "160", iniPath.c_str());
+                char envAd[16] = {};
+                if (GetEnvironmentVariableA("MLFG_DFG_ADAPTIVE", envAd, sizeof(envAd)) == 0) {
+                    char adCheck[32] = {};
+                    DWORD adLen = GetPrivateProfileStringA("Settings", "DfgAdaptive", "", adCheck, sizeof(adCheck), iniPath.c_str());
+                    if (adLen == 0) {
+                        WritePrivateProfileStringA("Settings", "DfgAdaptive", "1", iniPath.c_str());
+                        if (g_mfg.log) {
+                            g_mfg.log("[RDNA-MLFG] rdna3_mlfg.ini auto-migrated (ConfigVersion %d -> 160, DfgAdaptive=1)\n", iniVer);
                         }
                     }
                 }
@@ -391,6 +414,7 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.presentQueueFifo.clear();
         g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
+        g_mfg.phaseSkipIsRollback = false;
         g_mfg.phaseInvertStreak = 0;
         g_mfg.lastRealGapG2RMs = -1.0;
         g_mfg.fifoSyncCooldown = 0;
@@ -411,6 +435,16 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.dfgSwitchGraceUntilTick = 0;
         g_mfg.dfgBlockedDownMult = 0;
         g_mfg.dfgProbeFailUtil = 0.0;
+        g_mfg.adaptPhase = 0.0;
+        g_mfg.adaptLastT = 1.0;
+        g_mfg.adaptEmaRatio = 2.0;
+        g_mfg.adaptCeilingLocked = false;
+        g_mfg.adaptSwallowNextCase2 = false;
+        g_mfg.pacerPrevAdaptK = 2;
+        g_mfg.pacerPrevAdaptD1T = -1;
+        g_mfg.pacerPrevAdaptStepT = 0;
+        g_mfg.deferredLastC2DurTicks.store(-1, std::memory_order_release);
+        g_mfg.emaOrigProxyMs.store(0.0f, std::memory_order_relaxed);
         g_mfg.lastSeenDispatchSeq.store(g_mfg.dispatchedFrameSeq.load(std::memory_order_acquire), std::memory_order_release);
     }
 }
@@ -424,6 +458,7 @@ static void onSlowPathFgDispatched() {
         g_mfg.presentQueueFifo.clear();
         g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
+        g_mfg.phaseSkipIsRollback = false;
         g_mfg.phaseInvertStreak = 0;
     }
     while (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated && g_mfg.presentQueueFifo.front().mult <= 1) {
@@ -515,7 +550,7 @@ static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& 
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
         SetFileAttributesA(iniPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
     }
-    WritePrivateProfileStringA("Settings", "ConfigVersion", "159", iniPath.c_str());
+    WritePrivateProfileStringA("Settings", "ConfigVersion", "160", iniPath.c_str());
     char buf[32];
     if (cfg.selectedMode == MODE_DFG) {
         WritePrivateProfileStringA("Settings", "FrameGenMode", "DFG", iniPath.c_str());
@@ -530,6 +565,7 @@ static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& 
     snprintf(buf, sizeof(buf), "%d", cfg.vrrManualHz);
     WritePrivateProfileStringA("Settings", "ManualVrrHz", buf, iniPath.c_str());
     WritePrivateProfileStringA("Settings", "DfgAuto", cfg.dfgAuto ? "1" : "0", iniPath.c_str());
+    WritePrivateProfileStringA("Settings", "DfgAdaptive", cfg.dfgAdaptive ? "1" : "0", iniPath.c_str());
     snprintf(buf, sizeof(buf), "%d", cfg.dfgTargetFps);
     WritePrivateProfileStringA("Settings", "DfgTargetFps", buf, iniPath.c_str());
     WritePrivateProfileStringA("Settings", "OverlayTheme", overlayThemeIniName(cfg.overlayTheme), iniPath.c_str());
@@ -673,9 +709,17 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
         char modeStr[16];
         if (cfg.selectedMode == MODE_DFG) snprintf(modeStr, sizeof(modeStr), "DFG");
         else snprintf(modeStr, sizeof(modeStr), "%dX", cfg.selectedMode);
+        char activeStr[24];
+        if (cfg.selectedMode == MODE_DFG && cfg.dfgAdaptive) {
+            const float lr = g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed);
+            if (lr >= 1.0f) snprintf(activeStr, sizeof(activeStr), "ADAPT:%.2fx", lr);
+            else            snprintf(activeStr, sizeof(activeStr), "ADAPT");
+        } else {
+            snprintf(activeStr, sizeof(activeStr), "%dx", activeMult);
+        }
         g_mfg.tele.setAntiGhost(cfg.antiGhost);
-        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d RDNA2Int8=%d NeuralScale=%d DepthAware=%d FgGuard=%d AntiGhost=%d Theme=%s\n",
-            modeStr, activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps, cfg.rdna2Int8, cfg.neuralScale, cfg.depthAware ? 1 : 0, cfg.fgGuard ? 1 : 0, cfg.antiGhost ? 1 : 0, overlayThemeIniName(cfg.overlayTheme));
+        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%s) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgAdaptive=%d DfgTarget=%d RDNA2Int8=%d NeuralScale=%d DepthAware=%d FgGuard=%d AntiGhost=%d Theme=%s\n",
+            modeStr, activeStr, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgAdaptive ? 1 : 0, cfg.dfgTargetFps, cfg.rdna2Int8, cfg.neuralScale, cfg.depthAware ? 1 : 0, cfg.fgGuard ? 1 : 0, cfg.antiGhost ? 1 : 0, overlayThemeIniName(cfg.overlayTheme));
     }
 }
 
@@ -765,6 +809,7 @@ static void releasePresentGpuResources() {
         g_mfg.presentQueueFifo.clear();
         g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
+        g_mfg.phaseSkipIsRollback = false;
         g_mfg.phaseInvertStreak = 0;
     }
     g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
@@ -776,12 +821,20 @@ static void releasePresentGpuResources() {
     g_mfg.deferredRealSaveH = 0;
     g_mfg.deferredRealSaveFmt = DXGI_FORMAT_UNKNOWN;
     g_mfg.deferredBurst.active = false;
+    g_mfg.adaptSwallowNextCase2 = false;
+    g_mfg.adaptPhase = 0.0;
+    g_mfg.adaptLastT = 1.0;
+    g_mfg.pacerPrevAdaptK = 2;
+    g_mfg.pacerPrevAdaptD1T = -1;
+    g_mfg.pacerPrevAdaptStepT = 0;
+    g_mfg.emaOrigProxyMs.store(0.0f, std::memory_order_relaxed);
     g_mfg.lastDeferredC2DeltaMs = 0.0;
     g_mfg.pacerPrevQpc = 0;
     g_mfg.pacerRingIdx = 0;
     g_mfg.pacerRingCount = 0;
     g_mfg.pacerLastMult = 0;
     g_mfg.pacerPrevWasDeferred = false;
+    g_mfg.lastRealWasDeferred = false;
     g_mfg.deferredAmdDeltaTicks.store(0, std::memory_order_release);
     g_mfg.pacerLastBaseT = 0;
     g_mfg.pacerLastNetPhaseShiftT = 0;
@@ -1796,6 +1849,7 @@ static void finishDestroyContext(void* ctx) {
                     g_mfg.presentQueueFifo.clear();
                     g_mfg.fifoEpoch++;
                     g_mfg.phaseSkipNextGen = false;
+                    g_mfg.phaseSkipIsRollback = false;
                     g_mfg.phaseInvertStreak = 0;
                 }
                 for (int i = 0; i < EngineState::DIRECT_GEN_OUT_CAP; ++i) {
@@ -1869,6 +1923,12 @@ static const Pass190PsoSpec& getPass190PsoSpec(bool is8k, EngineState::Pass190Ps
         { k_mfg_pass190_clean_dm6,   sizeof(k_mfg_pass190_clean_dm6),   true,  "clean_dm6"  },
         { k_mfg_pass190_nohud_post,     sizeof(k_mfg_pass190_nohud_post),     true,  "nohud_post"    },
         { k_mfg_pass190_t50_antighost,  sizeof(k_mfg_pass190_t50_antighost),  false, "t50_antighost" },
+        { k_mfg_pass190_adapt,          sizeof(k_mfg_pass190_adapt),          true,  "adapt"         },
+        { k_mfg_pass190_clean_adapt,    sizeof(k_mfg_pass190_clean_adapt),    true,  "clean_adapt"   },
+        { k_mfg_pass190_zadapt,         sizeof(k_mfg_pass190_zadapt),         true,  "zadapt"        },
+        { k_mfg_pass190_clean_zadapt,   sizeof(k_mfg_pass190_clean_zadapt),   true,  "clean_zadapt"  },
+        { k_mfg_pass190_dadapt,         sizeof(k_mfg_pass190_dadapt),         true,  "dadapt"        },
+        { k_mfg_pass190_clean_dadapt,   sizeof(k_mfg_pass190_clean_dadapt),   true,  "clean_dadapt"  },
     };
     static const Pass190PsoSpec kSpecs8k[EngineState::PSO_COUNT] = {
         { k_mfg_pass190_8k_t17,      sizeof(k_mfg_pass190_8k_t17),      false, "t17"        },
@@ -1906,8 +1966,14 @@ static const Pass190PsoSpec& getPass190PsoSpec(bool is8k, EngineState::Pass190Ps
         { k_mfg_pass190_8k_clean_dm4, sizeof(k_mfg_pass190_8k_clean_dm4), true,  "clean_dm4"  },
         { k_mfg_pass190_8k_clean_dm5, sizeof(k_mfg_pass190_8k_clean_dm5), true,  "clean_dm5"  },
         { k_mfg_pass190_8k_clean_dm6, sizeof(k_mfg_pass190_8k_clean_dm6), true,  "clean_dm6"  },
-        { k_mfg_pass190_nohud_post,     sizeof(k_mfg_pass190_nohud_post),     true,  "nohud_post"    },
-        { k_mfg_pass190_t50_antighost,  sizeof(k_mfg_pass190_t50_antighost),  false, "t50_antighost" },
+        { k_mfg_pass190_nohud_post,       sizeof(k_mfg_pass190_nohud_post),       true,  "nohud_post"    },
+        { k_mfg_pass190_t50_antighost,    sizeof(k_mfg_pass190_t50_antighost),    false, "t50_antighost" },
+        { k_mfg_pass190_8k_adapt,         sizeof(k_mfg_pass190_8k_adapt),         true,  "adapt"         },
+        { k_mfg_pass190_8k_clean_adapt,   sizeof(k_mfg_pass190_8k_clean_adapt),   true,  "clean_adapt"   },
+        { k_mfg_pass190_8k_zadapt,        sizeof(k_mfg_pass190_8k_zadapt),        true,  "zadapt"        },
+        { k_mfg_pass190_8k_clean_zadapt,  sizeof(k_mfg_pass190_8k_clean_zadapt),  true,  "clean_zadapt"  },
+        { k_mfg_pass190_8k_dadapt,        sizeof(k_mfg_pass190_8k_dadapt),        true,  "dadapt"        },
+        { k_mfg_pass190_8k_clean_dadapt,  sizeof(k_mfg_pass190_8k_clean_dadapt),  true,  "clean_dadapt"  },
     };
     return is8k ? kSpecs8k[id] : kSpecs4k[id];
 }
@@ -1918,7 +1984,7 @@ static bool ensureMultiResourcesLocked(EngineState::ContextPsos* cp, bool needGh
     if (!cp->multiRootSig) {
         D3D12_DESCRIPTOR_RANGE uavRange = {};
         uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        uavRange.NumDescriptors = 8; // u0..u7 (u7 = per-wave ghost-candidate bitmask for nohud_post)
+        uavRange.NumDescriptors = 9; // u0..u7 + u8(rw_out5 for 6-frame adaptive)
         uavRange.BaseShaderRegister = 0;
         uavRange.OffsetInDescriptorsFromTableStart = 0;
 
@@ -1942,7 +2008,7 @@ static bool ensureMultiResourcesLocked(EngineState::ContextPsos* cp, bool needGh
         params[3].Descriptor = {1, 0}; // b1
         params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[4].Constants = {2, 0, 1}; // b2: bit0=writeHudRaw, bit1=forceNoHudless, bits8..15=mult
+        params[4].Constants = {2, 0, 8}; // b2: [0]=flags/cfg, [1]=numOutsDyn, [2..7]=tVals0..5
         params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
         D3D12_STATIC_SAMPLER_DESC samp = {};

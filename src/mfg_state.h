@@ -9,7 +9,7 @@ static constexpr uint64_t DESC_SC_FOR_HWND_DX12    = 0x00030006ULL;
 static constexpr uint64_t DESC_SC_NEW_CREATED_DX12 = 0x0003000AULL;
 
 static constexpr int  RING_SLOTS                 = 8;
-static constexpr int  MAX_EXTRA_FRAMES           = 4;  // 3x:1, 4x:2, 5x:3, 6x:4 extra sub-frames per base frame
+static constexpr int  MAX_EXTRA_FRAMES           = 5;  // 3x:1, 4x:2, 5x:3, 6x:4, Adaptive 5x-6x all-interp:5 extra sub-frames per base frame
 static constexpr int  CMD_RING_SLOTS             = 48; // 6x = 6 presents/frame x 8 base frames (zero allocator stall!)
 static constexpr UINT MIN_REAL_SWAPCHAIN_BUFFERS = 12; // 6x = 6 presents/frame x 2 full base frames = 12 buffers (<= DXGI_MAX_SWAP_CHAIN_BUFFERS 16; avoids 4x extra backbuffer VRAM on 8GB GPUs)
 
@@ -40,10 +40,16 @@ struct FfxCreateSwapChainWrapDX12 {
 };
 
 struct PresentQueueEntry {
-    bool isGenerated; // true = AMD Present #1 (outputs[0]), false = AMD Present #2 (Real frame R_n)
-    int  mult;        // 2..6
-    int  ringSlot;    // 0..RING_SLOTS-1 when isGenerated && mult >= 3, else -1
-    int  extraCnt;    // 0 for 2x, 1 for 3x, 2 for 4x, 3 for 5x, 4 for 6x
+    bool    isGenerated = false; // true = AMD Present #1 (outputs[0]), false = AMD Present #2 (Real frame R_n)
+    int     mult        = 2;     // 2..6 (or effective integer tier)
+    int     ringSlot    = -1;    // 0..RING_SLOTS-1 when isGenerated && (mult >= 3 || isAdaptive), else -1
+    int     extraCnt    = 0;     // 0..MAX_EXTRA_FRAMES (fixed: mult-2; adaptive: synthCnt - 1, or 0)
+    bool    isAdaptive  = false; // true = fractional Adaptive FG schedule active
+    bool    lastIsReal  = false; // true = final displayed frame in this interval is real R_n (t >= 0.97 snap or 1.0x)
+    uint8_t totalFrames = 0;     // total displayed frames K in this base interval (1..6)
+    float   tVals[6]    = {};    // exact continuous timestamps t_0..t_{K-1} in (0, 1]
+    float   ratioAtDisp = 0.0f;  // target ratio r = T_base / T_out at dispatch time
+    float   gapFromPrev = 0.0f;  // fractional base-frame gap from previous interval's last displayed frame to t_0
 };
 
 typedef void (*LogFn)(const char* fmt, ...);
@@ -86,6 +92,30 @@ struct EngineState {
 
     // Runtime user-configurable multiplier: 2 (passthrough), 3..6 (3x..6x MFG)
     std::atomic<int> multiplier{2};
+    std::atomic<int> adaptiveActive{0}; // 1 when fractional Adaptive FG is active (32-bit atomic for FlipMeter trampoline)
+    std::atomic<double> adaptiveGoalOutFps{0.0}; // active fractional target output FPS (always >=40 in Adaptive mode)
+    std::atomic<float> liveAdaptiveRatio{0.0f}; // live fractional ratio 1.00..6.00 (0 when inactive)
+    std::atomic<int>   liveAdaptiveTotalK{0};   // live fractional burst K (1..6, 0 when inactive) for QueueCut K-compensation
+    std::atomic<float> emaAdaptR2gExcessMs{0.0f}; // Presenter-side smoothed r2g starvation (> step+1.2ms, <25ms hitch-filtered) for zero-ratchet Adaptive feed-forward
+    std::atomic<bool> al2K1CircuitBroken{false}; // session circuit breaker if AL2=ON + K=1 triggers Delag >35ms stalls
+    int al2K1StallStreak = 0;
+    int pacerPrevAdaptK = 2;
+    int64_t pacerPrevAdaptD1T = -1;   // Exact d1T executed by frame n-1 so prevSpanT = prevD1T + stepT (zero 5x delta amplification!)
+    int64_t pacerPrevAdaptStepT = 0;  // Slew-limited previous adaptive stepT for smooth continuous pacer transitions
+    // Dispatch-time fractional phase accumulator state (protected by dispatchMtx)
+    double adaptPhase = 0.0;
+    double adaptLastT = 1.0;
+    double adaptEmaRatio = 2.0;
+    bool   adaptCeilingLocked = false;
+    bool   curDispatchAdaptive = false;
+    int    curDispatchAdaptSynthCnt = 0;
+    float  curDispatchAdaptT[6] = {};
+    bool   curDispatchAdaptLastIsReal = false;
+    // Presenter-side fractional adaptive clock & K=1 swallow state
+    int64_t adaptLastPresentQpc = 0;
+    double  adaptPhaseErrMs = 0.0;
+    bool    adaptSwallowNextCase2 = false;
+    bool    adaptForceSkipG0ForReal = false;
     std::atomic<int> backendArchGen{0}; // 0=uninitialized, 2=RDNA2-NATIVE, 28=RDNA2-QUALITY(DYN), 29=RDNA2-BALANCED(HYB), 30=RDNA2-FAST(SCALED), 3=RDNA3, 4=RDNA4
     std::atomic<int> activeRdna2Int8{3}; // live loaded RDNA2 profile (0=NATIVE, 1=QUALITY, 2=BALANCED, 3=FAST)
     std::atomic<int> activeNeuralScalePct{0}; // live loaded neural scale (0=auto/100, 75=75%, 50=50%)
@@ -145,6 +175,12 @@ struct EngineState {
         PSO_MULTI_CLEAN_D6,
         PSO_NOHUD_POST,
         PSO_T50_ANTIGHOST,
+        PSO_ADAPT,
+        PSO_ADAPT_CLEAN,
+        PSO_ADAPT_Z,
+        PSO_ADAPT_CLEAN_Z,
+        PSO_ADAPT_D,
+        PSO_ADAPT_CLEAN_D,
         PSO_COUNT
     };
     using PfnDevCreateComputePSO = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
@@ -361,6 +397,9 @@ struct EngineState {
     int64_t           vrrNextProxyQpc = 0;
     double            lastOrigProxyMs = 0.0;
     std::atomic<float> atomicOrigProxyMs{0.0f};
+    std::atomic<float> emaOrigProxyMs{0.0f};
+    std::atomic<float> emaGameEngineMs{0.0f};      // Pure CPU engine time excluding origProxyPresent
+    std::atomic<double> adaptPeakBusyGpu{0.95};    // Self-calibrating peak GPU busy ratio for Adaptive FG [0.85..0.99]
     double            emaUncappedRenderMs = 10.0;
     double            emaVrrWaitMs = 0.0;
     uint64_t          dfgUpSinceTick = 0;
@@ -415,7 +454,9 @@ struct EngineState {
     int               pacerRingCount = 0;
     int               pacerLastMult = 0;
     bool              pacerPrevWasDeferred = false;
+    bool              lastRealWasDeferred  = false;
     std::atomic<int64_t> deferredAmdDeltaTicks{0};
+    std::atomic<int64_t> deferredLastC2DurTicks{-1}; // Exact single-frame (tR_actual - c2Enter) for zero-echo *outDelay0
     int64_t           pacerLastBaseT = 0;
     int64_t           pacerLastNetPhaseShiftT = 0;
     int               pacerDecayStreak = 0;
@@ -430,6 +471,8 @@ struct EngineState {
     std::atomic<uint64_t> pacerPhaseFixCount{0};
     double            lastGenDtR2G0Ms = 0.0;
     double            lastDeferredC2DeltaMs = 0.0;
+    double            lastDeferredC2DurMs = 0.0;
+    double            lastPacerOutDelay0Ms = 0.0;
     double            lastGenRemMs    = 0.0;
     double            lastGenBaseMs   = 0.0;
     double            lastGenSubDtMs  = 0.0;
@@ -439,6 +482,7 @@ struct EngineState {
     int               lastGenMult     = 0;
     int               phaseInvertStreak = 0;
     bool              phaseSkipNextGen  = false;
+    bool              phaseSkipIsRollback = false;
     bool              phaseFixJustApplied = false;
     bool              phaseFixEmptyFollowup = false;
     int               phaseFixVerifyBursts = 0;
@@ -489,6 +533,13 @@ struct EngineState {
         bool      doDiag = false;
         UINT      idx0 = 0;
         size_t    fifoLeft = 0;
+        // Fractional Adaptive FG deferred burst metadata
+        bool      isAdaptive = false;
+        bool      lastIsReal = false;
+        uint8_t   totalFrames = 0;
+        float     tVals[6] = {};
+        float     ratioAtDisp = 0.0f;
+        int64_t   adaptTargetStepT = 0;
     } deferredBurst;
 
     // Live telemetry & diagnostics
@@ -610,8 +661,9 @@ struct EngineState {
     UINT                 hudDescInc = 0;
     int                  hudDescLayers = 0;
 
-    // Deep Pacing/Content/Scanout Diagnostic (active ONLY when EnablePacingStats=1; zero overhead when off!)
+    // Deep Pacing/Content/Scanout Diagnostic (active ONLY when EnablePacingStats=1 / DebugPacingLines=1; zero overhead when off!)
     bool                 pacingDiagEnabled = false;
+    bool                 debugPacingLinesEnabled = false;
     struct DiagGpuEntry {
         uint64_t fenceVal;
         int64_t  cpuQpc;
