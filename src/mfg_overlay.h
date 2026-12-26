@@ -703,10 +703,10 @@ public:
         auto commitTyping = [&](bool& changed) {
             if (!m_isTyping) return;
             if (m_typingDigits > 0) {
-                if (m_selectedRow == 1 && cfg.vrrMode == VRR_MANUAL) {
+                if (m_selectedRow == ROW_VRR_CAP && cfg.vrrMode == VRR_MANUAL) {
                     int clamped = std::clamp(m_typingVal, 30, 600);
                     if (cfg.vrrManualHz != clamped) { cfg.vrrManualHz = clamped; changed = true; }
-                } else if (m_selectedRow == 2 && !cfg.dfgAuto) {
+                } else if (m_selectedRow == ROW_TARGET_FPS && !cfg.dfgAuto) {
                     int clamped = std::clamp(m_typingVal, 40, 600);
                     if (cfg.dfgTargetFps != clamped) { cfg.dfgTargetFps = clamped; changed = true; }
                 }
@@ -779,6 +779,7 @@ public:
         if (trigF10) quickMode = shiftHeld ? 5 : 3;
         if (trigF11) quickMode = shiftHeld ? 6 : 4;
         if (quickMode != cfg.selectedMode) {
+            commitTyping(changed);
             cfg.selectedMode = quickMode;
             changed = true;
             m_toastUntilTick = GetTickCount64() + 2800ULL;
@@ -786,14 +787,40 @@ public:
 
         if (m_menuOpen && !menuJustOpened) {
             probeSrMenu();
-            const int srCount         = getSrMenuRowCount();
-            const int depthRowIdx     = canLiveScale ? 4 : 3;
-            const int fgGuardRowIdx   = canLiveScale ? 5 : 4;
-            const int antiGhostRowIdx = fgGuardRowIdx + 1;
-            const int qcRowIdx        = antiGhostRowIdx + 1;
-            const int srRowBase       = qcRowIdx + 1;
-            const int themeRowIdx     = srRowBase + srCount;
-            const int numRowsNav      = themeRowIdx + 1;
+            const int srCount = getSrMenuRowCount();
+
+            // Build dynamic focusable row order (visual order == keyboard nav order; skips hidden/locked rows)
+            int navRows[24];
+            int navCount = 0;
+            navRows[navCount++] = ROW_MFG;
+            if (cfg.selectedMode == MODE_DFG) {
+                navRows[navCount++] = ROW_TARGET_FPS;
+                navRows[navCount++] = ROW_AUTO_STYLE;
+            }
+            navRows[navCount++] = ROW_VRR_CAP;
+            if (canLiveScale) {
+                navRows[navCount++] = ROW_FG_SCALE;
+            }
+            navRows[navCount++] = ROW_DEPTH;
+            navRows[navCount++] = ROW_HALO_GUARD;
+            navRows[navCount++] = ROW_ANTI_GHOST;
+            if (!al2Detected) {
+                navRows[navCount++] = ROW_QUEUECUT;
+            }
+            for (int r = 0; r < srCount && r < NE_SR_MENU_MAX_ROWS; ++r) {
+                navRows[navCount++] = ROW_SR_BASE + r;
+            }
+            navRows[navCount++] = ROW_THEME;
+            navRows[navCount++] = ROW_THEME_SYNC;
+
+            int curNavIdx = -1;
+            for (int i = 0; i < navCount; ++i) {
+                if (navRows[i] == m_selectedRow) { curNavIdx = i; break; }
+            }
+            if (curNavIdx < 0) {
+                curNavIdx = 0;
+                m_selectedRow = navRows[0];
+            }
 
             // Live mouse hover tracking for generic SR rows, QueueCut row, multiplier EFF/SET badge, and header backend badge
             m_srHoverRow = -1;
@@ -811,37 +838,29 @@ public:
                     const int hitSrCount = std::clamp(m_hitMap.srRowCount, 0, NE_SR_MENU_MAX_ROWS);
                     for (int r = 0; r < hitSrCount && m_srHoverRow < 0; ++r) {
                         const UiHitMap::SrRowHit& rh = m_hitMap.srRows[r];
-                        if (rh.kind == NE_MENU_KIND_SEGMENTS) {
-                            const int oc = std::clamp(rh.optCount, 0, 4);
-                            for (int i = 0; i < oc; ++i) {
-                                if (rh.optPill[i].hit(hlx, hly)) { m_srHoverRow = r; m_srHoverSub = i; break; }
-                            }
-                        } else if (rh.kind == NE_MENU_KIND_STEPPER) {
-                            if (rh.dec.hit(hlx, hly))        { m_srHoverRow = r; m_srHoverSub = 0; }
-                            else if (rh.inc.hit(hlx, hly))   { m_srHoverRow = r; m_srHoverSub = 1; }
-                            else if (rh.reset.hit(hlx, hly)) { m_srHoverRow = r; m_srHoverSub = 2; }
-                            else if (rh.val.hit(hlx, hly))   { m_srHoverRow = r; m_srHoverSub = 3; }
-                        } else if (rh.kind == NE_MENU_KIND_TOGGLE) {
-                            if (rh.toggleRow.hit(hlx, hly))  { m_srHoverRow = r; m_srHoverSub = 0; }
+                        if (rh.kind == NE_MENU_KIND_TOGGLE) {
+                            if (rh.toggleRow.hit(hlx, hly)) { m_srHoverRow = r; m_srHoverSub = 0; }
+                        } else if (rh.sel.row.hit(hlx, hly)) {
+                            m_srHoverRow = r;
+                            m_srHoverSub = rh.sel.prev.hit(hlx, hly) ? 0 : 1;
                         }
                     }
-                    m_qcHover       = m_hitMap.qcRow.hit(hlx, hly);
+                    m_qcHover       = m_hitMap.qcSel.row.hit(hlx, hly);
                     m_multHover     = m_hitMap.multBadge.hit(hlx, hly);
                     m_hdrBadgeHover = m_hitMap.hdrBadge.hit(hlx, hly);
                 }
             }
-            if (m_selectedRow >= numRowsNav) m_selectedRow = 0;
             const bool trigUp   = rising(VK_UP,   m_prevUp);
             const bool trigDown = rising(VK_DOWN, m_prevDown);
-            {
-                if (trigUp) {
-                    commitTyping(changed);
-                    m_selectedRow = (m_selectedRow + numRowsNav - 1) % numRowsNav;
-                }
-                if (trigDown) {
-                    commitTyping(changed);
-                    m_selectedRow = (m_selectedRow + 1) % numRowsNav;
-                }
+            if (trigUp) {
+                commitTyping(changed);
+                curNavIdx = (curNavIdx + navCount - 1) % navCount;
+                m_selectedRow = navRows[curNavIdx];
+            }
+            if (trigDown) {
+                commitTyping(changed);
+                curNavIdx = (curNavIdx + 1) % navCount;
+                m_selectedRow = navRows[curNavIdx];
             }
 
             bool trigLeft   = rising(VK_LEFT,    m_prevLeft);
@@ -871,6 +890,51 @@ public:
                 m_toastUntilTick = std::max(m_toastUntilTick, m_restartToastUntilTick);
             };
 
+            auto cycleMfg = [&](int dir) {
+                static const int kOrder[6] = { MODE_DFG, 2, 3, 4, 5, 6 };
+                int ci = 1;
+                for (int i = 0; i < 6; ++i) if (kOrder[i] == cfg.selectedMode) ci = i;
+                cfg.selectedMode = kOrder[(ci + (dir < 0 ? 5 : 1)) % 6];
+                changed = true;
+            };
+
+            auto cycleVrr = [&](int dir) {
+                // Order: Off (2) <-> Auto (1) <-> Manual (0)
+                static const int kVrrOrder[3] = { VRR_OFF, VRR_AUTO, VRR_MANUAL };
+                int vi = 1;
+                for (int i = 0; i < 3; ++i) if (kVrrOrder[i] == cfg.vrrMode) vi = i;
+                cfg.vrrMode = kVrrOrder[(vi + (dir < 0 ? 2 : 1)) % 3];
+                if (cfg.vrrMode == VRR_MANUAL && cfg.vrrManualHz < 30 && detectedMonHz >= 30) {
+                    cfg.vrrManualHz = detectedMonHz;
+                }
+                m_isTyping = false; m_typingVal = 0; m_typingDigits = 0;
+                changed = true;
+            };
+
+            auto stepTargetFps = [&](int dir) {
+                int step = shiftHeld ? 1 : 5;
+                if (cfg.dfgAuto) {
+                    cfg.dfgAuto = false;
+                    if (cfg.dfgTargetFps < 40 || cfg.dfgTargetFps > 600) cfg.dfgTargetFps = 180;
+                } else if (dir < 0) {
+                    if (cfg.dfgTargetFps - step < 40) cfg.dfgAuto = true;
+                    else cfg.dfgTargetFps -= step;
+                } else {
+                    if (cfg.dfgTargetFps + step > 600) cfg.dfgAuto = true;
+                    else cfg.dfgTargetFps += step;
+                }
+                m_isTyping = false; m_typingDigits = 0;
+                changed = true;
+            };
+
+            auto cycleFgScale = [&](int dir) {
+                const int curEffPct = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : autoFastPct;
+                const int curOpt = isRdna2
+                    ? ((cfg.rdna2Int8 == 3) ? ((curEffPct == 50) ? 2 : 1) : ((cfg.rdna2Int8 == 2) ? 0 : -1))
+                    : ((cfg.neuralScale == 50) ? 2 : ((cfg.neuralScale == 75) ? 1 : 0));
+                applyLiveScaleOpt((curOpt < 0) ? 0 : (curOpt + (dir < 0 ? 2 : 1)) % 3);
+            };
+
             // Direct mouse-click support across BOTH Modern TrueType layouts (exact dynamic hitboxes) AND Classic layout!
             if (trigLClick && gameHwnd) {
                 POINT pt{};
@@ -879,156 +943,106 @@ public:
                     int ly = pt.y - (int)OVERLAY_POS_Y;
                     const int curTh = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
                     if (curTh != THEME_CLASSIC && m_hasModernHitMap) {
-                        static const int kMfgVals[6] = {MODE_DFG, 2, 3, 4, 5, 6};
                         bool handled = false;
-                        for (int i = 0; i < 6; i++) {
-                            if (m_hitMap.mfgPill[i].hit(lx, ly)) {
-                                commitTyping(changed);
-                                m_selectedRow = 0;
-                                if (cfg.selectedMode != kMfgVals[i]) { cfg.selectedMode = kMfgVals[i]; changed = true; }
-                                handled = true; break;
-                            }
-                        }
-                        if (!handled && m_hitMap.vrrRow.hit(lx, ly)) {
+                        if (m_hitMap.mfgSel.row.hit(lx, ly)) {
                             commitTyping(changed);
-                            m_selectedRow = 1;
-                            if (cfg.vrrMode == VRR_AUTO)      cfg.vrrMode = VRR_OFF;
-                            else if (cfg.vrrMode == VRR_OFF)  cfg.vrrMode = VRR_MANUAL;
-                            else                              cfg.vrrMode = VRR_AUTO;
-                            if (cfg.vrrMode == VRR_MANUAL && cfg.vrrManualHz < 30 && detectedMonHz >= 30) cfg.vrrManualHz = detectedMonHz;
-                            changed = true; handled = true;
+                            m_selectedRow = ROW_MFG;
+                            cycleMfg(m_hitMap.mfgSel.prev.hit(lx, ly) ? -1 : +1);
+                            handled = true;
                         }
-                        if (!handled && m_hitMap.dfgModePill.hit(lx, ly)) {
+                        if (!handled && cfg.selectedMode == MODE_DFG && m_hitMap.targetFpsSel.row.hit(lx, ly)) {
                             commitTyping(changed);
-                            m_selectedRow = 2;
+                            m_selectedRow = ROW_TARGET_FPS;
+                            stepTargetFps(m_hitMap.targetFpsSel.prev.hit(lx, ly) ? -1 : +1);
+                            handled = true;
+                        }
+                        if (!handled && cfg.selectedMode == MODE_DFG && m_hitMap.autoStyleSel.row.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = ROW_AUTO_STYLE;
                             cfg.dfgAdaptive = !cfg.dfgAdaptive;
                             changed = true; handled = true;
                         }
-                        if (!handled && m_hitMap.dfgRow.hit(lx, ly)) {
+                        if (!handled && m_hitMap.vrrSel.row.hit(lx, ly)) {
                             commitTyping(changed);
-                            m_selectedRow = 2;
-                            cfg.dfgAuto = !cfg.dfgAuto;
-                            changed = true; handled = true;
+                            m_selectedRow = ROW_VRR_CAP;
+                            cycleVrr(m_hitMap.vrrSel.prev.hit(lx, ly) ? -1 : +1);
+                            handled = true;
                         }
-                        if (!handled && canLiveScale) {
-                            for (int i = 0; i < 3; i++) {
-                                if (m_hitMap.modePill[i].hit(lx, ly)) {
-                                    commitTyping(changed);
-                                    m_selectedRow = 3;
-                                    applyLiveScaleOpt(i);
-                                    handled = true; break;
-                                }
-                            }
+                        if (!handled && canLiveScale && m_hitMap.fgScaleSel.row.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = ROW_FG_SCALE;
+                            cycleFgScale(m_hitMap.fgScaleSel.prev.hit(lx, ly) ? -1 : +1);
+                            handled = true;
                         }
                         if (!handled && m_hitMap.depthRow.hit(lx, ly)) {
                             commitTyping(changed);
-                            m_selectedRow = depthRowIdx;
+                            m_selectedRow = ROW_DEPTH;
                             cfg.depthAware = !cfg.depthAware;
                             changed = true; handled = true;
                         }
                         if (!handled && m_hitMap.fgGuardRow.hit(lx, ly)) {
                             commitTyping(changed);
-                            m_selectedRow = fgGuardRowIdx;
+                            m_selectedRow = ROW_HALO_GUARD;
                             cfg.fgGuard = !cfg.fgGuard;
                             changed = true; handled = true;
                         }
                         if (!handled && m_hitMap.antiGhostRow.hit(lx, ly)) {
                             commitTyping(changed);
-                            m_selectedRow = antiGhostRowIdx;
+                            m_selectedRow = ROW_ANTI_GHOST;
                             cfg.antiGhost = !cfg.antiGhost;
                             changed = true; handled = true;
                         }
-                        if (!handled && m_hitMap.qcRow.hit(lx, ly)) {
+                        if (!handled && !al2Detected && m_hitMap.qcSel.row.hit(lx, ly)) {
                             commitTyping(changed);
-                            m_selectedRow = qcRowIdx;
-                            if (!al2Detected) {
-                                for (int i = 0; i < 4; ++i) {
-                                    if (m_hitMap.qcPill[i].hit(lx, ly)) {
-                                        if (cfg.llMode != i) { cfg.llMode = i; changed = true; }
-                                        break;
-                                    }
-                                }
-                            }
-                            handled = true;
+                            m_selectedRow = ROW_QUEUECUT;
+                            const int curQc = std::clamp(cfg.llMode, 0, 3);
+                            cfg.llMode = (curQc + (m_hitMap.qcSel.prev.hit(lx, ly) ? 3 : 1)) % 4;
+                            changed = true; handled = true;
                         }
                         if (!handled) {
                             const int hitSrCount = std::clamp(m_hitMap.srRowCount, 0, NE_SR_MENU_MAX_ROWS);
                             for (int r = 0; r < hitSrCount && !handled; ++r) {
                                 const UiHitMap::SrRowHit& rh = m_hitMap.srRows[r];
                                 bool wantToast = false;
-                                if (rh.kind == NE_MENU_KIND_SEGMENTS) {
-                                    const int oc = std::clamp(rh.optCount, 0, 4);
-                                    for (int i = 0; i < oc; ++i) {
-                                        if (rh.optPill[i].hit(lx, ly)) {
-                                            commitTyping(changed);
-                                            m_selectedRow = srRowBase + r;
-                                            if (invokeSrMenuAction(r, NE_MENU_ACT_SELECT_OPT, i, &wantToast) && wantToast)
-                                                m_toastUntilTick = GetTickCount64() + 2600ULL;
-                                            handled = true; break;
-                                        }
-                                    }
-                                } else if (rh.kind == NE_MENU_KIND_STEPPER) {
-                                    if (rh.dec.hit(lx, ly)) {
-                                        commitTyping(changed);
-                                        m_selectedRow = srRowBase + r;
-                                        if (invokeSrMenuAction(r, NE_MENU_ACT_LEFT, 0, &wantToast) && wantToast)
-                                            m_toastUntilTick = GetTickCount64() + 2600ULL;
-                                        handled = true;
-                                    } else if (rh.inc.hit(lx, ly)) {
-                                        commitTyping(changed);
-                                        m_selectedRow = srRowBase + r;
-                                        if (invokeSrMenuAction(r, NE_MENU_ACT_RIGHT, 0, &wantToast) && wantToast)
-                                            m_toastUntilTick = GetTickCount64() + 2600ULL;
-                                        handled = true;
-                                    } else if (rh.reset.hit(lx, ly)) {
-                                        commitTyping(changed);
-                                        m_selectedRow = srRowBase + r;
-                                        if (invokeSrMenuAction(r, NE_MENU_ACT_RESET, 0, &wantToast) && wantToast)
-                                            m_toastUntilTick = GetTickCount64() + 2600ULL;
-                                        handled = true;
-                                    } else if (rh.val.hit(lx, ly)) {
-                                        commitTyping(changed);
-                                        m_selectedRow = srRowBase + r;
-                                        if (invokeSrMenuAction(r, NE_MENU_ACT_ENTER, 1, &wantToast) && wantToast)
-                                            m_toastUntilTick = GetTickCount64() + 2600ULL;
-                                        handled = true;
-                                    }
-                                } else if (rh.kind == NE_MENU_KIND_TOGGLE) {
+                                if (rh.kind == NE_MENU_KIND_TOGGLE) {
                                     if (rh.toggleRow.hit(lx, ly)) {
                                         commitTyping(changed);
-                                        m_selectedRow = srRowBase + r;
+                                        m_selectedRow = ROW_SR_BASE + r;
                                         if (invokeSrMenuAction(r, NE_MENU_ACT_ENTER, 1, &wantToast) && wantToast)
                                             m_toastUntilTick = GetTickCount64() + 2600ULL;
                                         handled = true;
                                     }
+                                } else if (rh.sel.row.hit(lx, ly)) {
+                                    commitTyping(changed);
+                                    m_selectedRow = ROW_SR_BASE + r;
+                                    const int act = rh.sel.prev.hit(lx, ly) ? NE_MENU_ACT_LEFT : NE_MENU_ACT_RIGHT;
+                                    if (invokeSrMenuAction(r, act, 0, &wantToast) && wantToast)
+                                        m_toastUntilTick = GetTickCount64() + 2600ULL;
+                                    handled = true;
                                 }
                             }
                         }
-                        if (!handled && m_hitMap.themePrev.hit(lx, ly)) {
+                        if (!handled && m_hitMap.themeSel.row.hit(lx, ly)) {
                             commitTyping(changed);
-                            m_selectedRow = themeRowIdx;
-                            cfg.overlayTheme = (curTh + OVERLAY_THEME_COUNT - 1) % OVERLAY_THEME_COUNT;
+                            m_selectedRow = ROW_THEME;
+                            const int dir = m_hitMap.themeSel.prev.hit(lx, ly) ? (OVERLAY_THEME_COUNT - 1) : 1;
+                            cfg.overlayTheme = (curTh + dir) % OVERLAY_THEME_COUNT;
                             changed = true; handled = true;
                         }
-                        if (!handled && m_hitMap.themeNext.hit(lx, ly)) {
+                        if (!handled && m_hitMap.themeSyncRow.hit(lx, ly)) {
                             commitTyping(changed);
-                            m_selectedRow = themeRowIdx;
-                            cfg.overlayTheme = (curTh + 1) % OVERLAY_THEME_COUNT;
-                            changed = true; handled = true;
-                        }
-                        if (!handled && m_hitMap.themeSyncBtn.hit(lx, ly)) {
-                            commitTyping(changed);
-                            m_selectedRow = themeRowIdx;
+                            m_selectedRow = ROW_THEME_SYNC;
                             cfg.themeSync = !cfg.themeSync;
                             changed = true; handled = true;
                         }
                         if (!handled && canLiveScale && m_hitMap.hdrBadge.hit(lx, ly)) {
                             commitTyping(changed);
-                            m_selectedRow = 3;
+                            m_selectedRow = ROW_FG_SCALE;
                         }
                     } else {
                         const int optY0   = canLiveScale ? 140 : 114;
                         const int themeY0 = canLiveScale ? 166 : 140;
+                        const int helpY0  = canLiveScale ? 302 : 276;
                         if (ly >= 34 && ly < 58) {
                             int mClick = -1;
                             if      (lx >=  82 && lx < 160) mClick = MODE_DFG;
@@ -1039,21 +1053,22 @@ public:
                             else if (lx >= 406 && lx < 460) mClick = 6;
                             if (mClick >= 0) {
                                 commitTyping(changed);
-                                m_selectedRow = 0;
+                                m_selectedRow = ROW_MFG;
                                 if (cfg.selectedMode != mClick) { cfg.selectedMode = mClick; changed = true; }
                             }
                         } else if (ly >= 62 && ly < 86 && lx >= 12 && lx < (int)OVERLAY_MAX_W - 12) {
                             commitTyping(changed);
-                            m_selectedRow = 1;
-                            if (cfg.vrrMode == VRR_AUTO)      cfg.vrrMode = VRR_OFF;
-                            else if (cfg.vrrMode == VRR_OFF)  cfg.vrrMode = VRR_MANUAL;
-                            else                              cfg.vrrMode = VRR_AUTO;
-                            if (cfg.vrrMode == VRR_MANUAL && cfg.vrrManualHz < 30 && detectedMonHz >= 30) cfg.vrrManualHz = detectedMonHz;
-                            changed = true;
-                        } else if (ly >= 88 && ly < 112 && lx >= 12 && lx < (int)OVERLAY_MAX_W - 12) {
+                            m_selectedRow = ROW_VRR_CAP;
+                            cycleVrr(+1);
+                        } else if (cfg.selectedMode == MODE_DFG && ly >= 88 && ly < 112 && lx >= 12 && lx < (int)OVERLAY_MAX_W - 12) {
                             commitTyping(changed);
-                            m_selectedRow = 2;
-                            cfg.dfgAuto = !cfg.dfgAuto;
+                            if (lx >= 370) {
+                                m_selectedRow = ROW_AUTO_STYLE;
+                                cfg.dfgAdaptive = !cfg.dfgAdaptive;
+                            } else {
+                                m_selectedRow = ROW_TARGET_FPS;
+                                cfg.dfgAuto = !cfg.dfgAuto;
+                            }
                             changed = true;
                         } else if (canLiveScale && ly >= 114 && ly < 138) {
                             int rClick = -1;
@@ -1062,46 +1077,57 @@ public:
                             else if (lx >= 238 && lx < 304) rClick = 2;
                             if (rClick >= 0) {
                                 commitTyping(changed);
-                                m_selectedRow = 3;
+                                m_selectedRow = ROW_FG_SCALE;
                                 applyLiveScaleOpt(rClick);
                             }
                         } else if (ly >= optY0 && ly < optY0 + 24) {
                             if (lx >= 82 && lx < 220) {
                                 commitTyping(changed);
-                                m_selectedRow = depthRowIdx;
+                                m_selectedRow = ROW_DEPTH;
                                 cfg.depthAware = !cfg.depthAware;
                                 changed = true;
                             } else if (lx >= 226 && lx < 352) {
                                 commitTyping(changed);
-                                m_selectedRow = fgGuardRowIdx;
+                                m_selectedRow = ROW_HALO_GUARD;
                                 cfg.fgGuard = !cfg.fgGuard;
                                 changed = true;
                             } else if (lx >= 358 && lx < 460) {
                                 commitTyping(changed);
-                                m_selectedRow = antiGhostRowIdx;
+                                m_selectedRow = ROW_ANTI_GHOST;
                                 cfg.antiGhost = !cfg.antiGhost;
                                 changed = true;
                             }
                         } else if (ly >= themeY0 && ly < themeY0 + 24) {
                             if (lx >= 94 && lx < 136) {
                                 commitTyping(changed);
-                                m_selectedRow = themeRowIdx;
+                                m_selectedRow = ROW_THEME;
                                 cfg.overlayTheme = (curTh + OVERLAY_THEME_COUNT - 1) % OVERLAY_THEME_COUNT;
                                 changed = true;
                             } else if (lx >= 140 && lx < 304) {
                                 commitTyping(changed);
-                                m_selectedRow = themeRowIdx;
+                                m_selectedRow = ROW_THEME;
                                 cfg.overlayTheme = (curTh + 1) % OVERLAY_THEME_COUNT;
                                 changed = true;
-                            } else if (lx >= 370 && lx < 448) {
+                            } else if (lx >= 384 && lx < 464) {
                                 commitTyping(changed);
-                                m_selectedRow = themeRowIdx;
+                                m_selectedRow = ROW_THEME_SYNC;
                                 cfg.themeSync = !cfg.themeSync;
                                 changed = true;
                             }
+                        } else if (ly >= helpY0 && ly < helpY0 + 18 && lx >= 12 && lx < (int)OVERLAY_MAX_W - 12) {
+                            if (m_selectedRow == ROW_QUEUECUT && !al2Detected) {
+                                commitTyping(changed);
+                                cfg.llMode = (std::clamp(cfg.llMode, 0, 3) + 1) % 4;
+                                changed = true;
+                            } else if (srCount > 0 && m_selectedRow >= ROW_SR_BASE && m_selectedRow < ROW_SR_BASE + srCount) {
+                                commitTyping(changed);
+                                bool wantToast = false;
+                                if (invokeSrMenuAction(m_selectedRow - ROW_SR_BASE, NE_MENU_ACT_RIGHT, 0, &wantToast) && wantToast)
+                                    m_toastUntilTick = GetTickCount64() + 2600ULL;
+                            }
                         } else if (canLiveScale && lx >= (int)m_lastHeaderPillX0 && lx < (int)m_lastHeaderPillX1 && ly >= 4 && ly < 28) {
                             commitTyping(changed);
-                            m_selectedRow = 3;
+                            m_selectedRow = ROW_FG_SCALE;
                         }
                     }
                 }
@@ -1116,159 +1142,109 @@ public:
                 m_prevDigit[d] = down;
             }
 
-            if (m_selectedRow == 0) {
-                // Row 0: MODE [DFG] [2X] [3X] [4X] [5X] [6X]
-                static const int kOrder[6] = { MODE_DFG, 2, 3, 4, 5, 6 };
-                int curIdx = 1;
-                for (int i = 0; i < 6; i++) if (kOrder[i] == cfg.selectedMode) curIdx = i;
-                if (trigLeft) {
-                    cfg.selectedMode = kOrder[(curIdx + 5) % 6];
-                    changed = true;
-                } else if (trigRight) {
-                    cfg.selectedMode = kOrder[(curIdx + 1) % 6];
-                    changed = true;
-                }
+            if (m_selectedRow == ROW_MFG) {
+                if (trigLeft)       cycleMfg(-1);
+                else if (trigRight) cycleMfg(+1);
                 if (pressedDigit == 1)      { cfg.selectedMode = MODE_DFG; changed = true; }
                 else if (pressedDigit == 2) { cfg.selectedMode = 2; changed = true; }
                 else if (pressedDigit == 3) { cfg.selectedMode = 3; changed = true; }
                 else if (pressedDigit == 4) { cfg.selectedMode = 4; changed = true; }
                 else if (pressedDigit == 5) { cfg.selectedMode = 5; changed = true; }
                 else if (pressedDigit == 6) { cfg.selectedMode = 6; changed = true; }
-            } else if (m_selectedRow == 1) {
-                // Row 1: VRR CAP ([X] AUTO -> [ ] OFF (UNCAPPED) -> [ ] MAN <Hz>)
-                if (trigEnter && !m_isTyping) {
-                    if (cfg.vrrMode == VRR_AUTO)        cfg.vrrMode = VRR_OFF;
-                    else if (cfg.vrrMode == VRR_OFF)    cfg.vrrMode = VRR_MANUAL;
-                    else                                cfg.vrrMode = VRR_AUTO;
-                    if (cfg.vrrMode == VRR_MANUAL && cfg.vrrManualHz < 30 && detectedMonHz >= 30) {
-                        cfg.vrrManualHz = detectedMonHz;
-                    }
-                    m_isTyping = false; m_typingVal = 0; m_typingDigits = 0;
-                    changed = true;
-                } else if (trigEnter && m_isTyping) {
-                    commitTyping(changed);
-                } else if (cfg.vrrMode == VRR_MANUAL) {
-                    int step = shiftHeld ? 10 : 1;
-                    if (trigLeft) {
-                        m_isTyping = false; m_typingDigits = 0;
-                        cfg.vrrManualHz = std::clamp(cfg.vrrManualHz - step, 30, 600);
-                        changed = true;
-                    } else if (trigRight) {
-                        m_isTyping = false; m_typingDigits = 0;
-                        cfg.vrrManualHz = std::clamp(cfg.vrrManualHz + step, 30, 600);
-                        changed = true;
-                    }
-                    if (pressedDigit >= 0) {
-                        if (!m_isTyping) { m_isTyping = true; m_typingVal = 0; m_typingDigits = 0; }
-                        if (m_typingDigits < 3) {
-                            m_typingVal = m_typingVal * 10 + pressedDigit;
-                            m_typingDigits++;
-                            if (m_typingVal >= 30 && m_typingVal <= 600) {
-                                cfg.vrrManualHz = m_typingVal;
-                                changed = true;
-                            }
-                        }
-                    } else if (trigBksp && m_isTyping) {
-                        m_typingVal /= 10;
-                        if (m_typingDigits > 0) m_typingDigits--;
-                        if (m_typingDigits == 0) m_isTyping = false;
-                        else if (m_typingVal >= 30 && m_typingVal <= 600) {
-                            cfg.vrrManualHz = m_typingVal;
-                            changed = true;
-                        }
-                    }
-                }
-            } else if (m_selectedRow == 2) {
-                // Row 2: DFG TARGET ([X] AUTO FILL VRR vs [ ] TGT <FPS>; Left/Right when dfgAuto toggles Adapt <-> Tier)
+            } else if (m_selectedRow == ROW_TARGET_FPS) {
                 if (trigEnter && !m_isTyping) {
                     cfg.dfgAuto = !cfg.dfgAuto;
                     m_isTyping = false; m_typingVal = 0; m_typingDigits = 0;
                     changed = true;
                 } else if (trigEnter && m_isTyping) {
                     commitTyping(changed);
-                } else if (cfg.dfgAuto && (trigLeft || trigRight)) {
-                    cfg.dfgAdaptive = !cfg.dfgAdaptive;
-                    changed = true;
-                } else if (!cfg.dfgAuto) {
-                    int step = shiftHeld ? 1 : 5;
-                    if (trigLeft) {
-                        m_isTyping = false; m_typingDigits = 0;
-                        cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps - step, 40, 600);
-                        changed = true;
-                    } else if (trigRight) {
-                        m_isTyping = false; m_typingDigits = 0;
-                        cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps + step, 40, 600);
-                        changed = true;
-                    }
-                    if (pressedDigit >= 0) {
-                        if (!m_isTyping) { m_isTyping = true; m_typingVal = 0; m_typingDigits = 0; }
-                        if (m_typingDigits < 3) {
-                            m_typingVal = m_typingVal * 10 + pressedDigit;
-                            m_typingDigits++;
-                            if (m_typingVal >= 40 && m_typingVal <= 600) {
-                                cfg.dfgTargetFps = m_typingVal;
-                                changed = true;
-                            }
-                        }
-                    } else if (trigBksp && m_isTyping) {
-                        m_typingVal /= 10;
-                        if (m_typingDigits > 0) m_typingDigits--;
-                        if (m_typingDigits == 0) m_isTyping = false;
-                        else if (m_typingVal >= 40 && m_typingVal <= 600) {
+                } else if (trigLeft) {
+                    stepTargetFps(-1);
+                } else if (trigRight) {
+                    stepTargetFps(+1);
+                } else if (pressedDigit >= 0) {
+                    cfg.dfgAuto = false;
+                    if (!m_isTyping) { m_isTyping = true; m_typingVal = 0; m_typingDigits = 0; }
+                    if (m_typingDigits < 3) {
+                        m_typingVal = m_typingVal * 10 + pressedDigit;
+                        m_typingDigits++;
+                        if (m_typingVal >= 40 && m_typingVal <= 600) {
                             cfg.dfgTargetFps = m_typingVal;
                             changed = true;
                         }
                     }
+                } else if (trigBksp && m_isTyping) {
+                    m_typingVal /= 10;
+                    if (m_typingDigits > 0) m_typingDigits--;
+                    if (m_typingDigits == 0) m_isTyping = false;
+                    else if (m_typingVal >= 40 && m_typingVal <= 600) {
+                        cfg.dfgTargetFps = m_typingVal;
+                        changed = true;
+                    }
                 }
-            } else if (canLiveScale && m_selectedRow == 3) {
-                // Row 3 (RDNA 3 & RDNA 2): Dedicated live Neural Resolution switcher: [100%] / [75%] / [50%]
-                const int curEffPct = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : autoFastPct;
-                const int curOpt = isRdna2
-                    ? ((cfg.rdna2Int8 == 3) ? ((curEffPct == 50) ? 2 : 1) : ((cfg.rdna2Int8 == 2) ? 0 : -1))
-                    : ((cfg.neuralScale == 50) ? 2 : ((cfg.neuralScale == 75) ? 1 : 0));
-                if (trigLeft) {
-                    applyLiveScaleOpt((curOpt < 0) ? 0 : (curOpt + 2) % 3);
-                } else if (trigRight || trigEnter) {
-                    applyLiveScaleOpt((curOpt < 0) ? 0 : (curOpt + 1) % 3);
-                } else if (pressedDigit == 1) {
-                    applyLiveScaleOpt(0);
-                } else if (pressedDigit == 2) {
-                    applyLiveScaleOpt(1);
-                } else if (pressedDigit == 3) {
-                    applyLiveScaleOpt(2);
+            } else if (m_selectedRow == ROW_AUTO_STYLE) {
+                if (trigLeft || trigRight || trigEnter) {
+                    cfg.dfgAdaptive = !cfg.dfgAdaptive;
+                    changed = true;
                 }
-            } else if (m_selectedRow == depthRowIdx) {
-                // Dedicated live Depth-Aware Z-Occ toggle (OFF=v1.5.6 default, ON=Z-Occ Lite)
+            } else if (m_selectedRow == ROW_VRR_CAP) {
+                if (trigEnter && m_isTyping) {
+                    commitTyping(changed);
+                } else if (trigEnter) {
+                    cycleVrr(+1);
+                } else if (cfg.vrrMode == VRR_MANUAL && shiftHeld && (trigLeft || trigRight)) {
+                    m_isTyping = false; m_typingDigits = 0;
+                    cfg.vrrManualHz = std::clamp(cfg.vrrManualHz + (trigRight ? 5 : -5), 30, 600);
+                    changed = true;
+                } else if (trigLeft) {
+                    cycleVrr(-1);
+                } else if (trigRight) {
+                    cycleVrr(+1);
+                } else if (pressedDigit >= 0) {
+                    if (cfg.vrrMode != VRR_MANUAL) cfg.vrrMode = VRR_MANUAL;
+                    if (!m_isTyping) { m_isTyping = true; m_typingVal = 0; m_typingDigits = 0; }
+                    if (m_typingDigits < 3) {
+                        m_typingVal = m_typingVal * 10 + pressedDigit;
+                        m_typingDigits++;
+                        if (m_typingVal >= 30 && m_typingVal <= 600) {
+                            cfg.vrrManualHz = m_typingVal;
+                            changed = true;
+                        }
+                    }
+                } else if (trigBksp && m_isTyping) {
+                    m_typingVal /= 10;
+                    if (m_typingDigits > 0) m_typingDigits--;
+                    if (m_typingDigits == 0) m_isTyping = false;
+                    else if (m_typingVal >= 30 && m_typingVal <= 600) {
+                        cfg.vrrManualHz = m_typingVal;
+                        changed = true;
+                    }
+                }
+            } else if (canLiveScale && m_selectedRow == ROW_FG_SCALE) {
+                if (trigLeft)                cycleFgScale(-1);
+                else if (trigRight || trigEnter) cycleFgScale(+1);
+                else if (pressedDigit == 1)  applyLiveScaleOpt(0);
+                else if (pressedDigit == 2)  applyLiveScaleOpt(1);
+                else if (pressedDigit == 3)  applyLiveScaleOpt(2);
+            } else if (m_selectedRow == ROW_DEPTH) {
                 if (trigLeft || trigRight || trigEnter) {
                     cfg.depthAware = !cfg.depthAware;
                     changed = true;
-                } else if (pressedDigit == 0) {
-                    if (cfg.depthAware) { cfg.depthAware = false; changed = true; }
-                } else if (pressedDigit == 1) {
-                    if (!cfg.depthAware) { cfg.depthAware = true; changed = true; }
-                }
-            } else if (m_selectedRow == fgGuardRowIdx) {
-                // Dedicated live FG Guard / Head Protection toggle (OFF=v1.5.6 default, ON=Head + Whip Guard)
+                } else if (pressedDigit == 0 && cfg.depthAware)  { cfg.depthAware = false; changed = true; }
+                else if (pressedDigit == 1 && !cfg.depthAware)   { cfg.depthAware = true;  changed = true; }
+            } else if (m_selectedRow == ROW_HALO_GUARD) {
                 if (trigLeft || trigRight || trigEnter) {
                     cfg.fgGuard = !cfg.fgGuard;
                     changed = true;
-                } else if (pressedDigit == 0) {
-                    if (cfg.fgGuard) { cfg.fgGuard = false; changed = true; }
-                } else if (pressedDigit == 1) {
-                    if (!cfg.fgGuard) { cfg.fgGuard = true; changed = true; }
-                }
-            } else if (m_selectedRow == antiGhostRowIdx) {
-                // Dedicated live Anti-Ghost toggle (OFF=0.00ms default, ON=2X-6X Rotor/Hair Anti-Ghosting)
+                } else if (pressedDigit == 0 && cfg.fgGuard)  { cfg.fgGuard = false; changed = true; }
+                else if (pressedDigit == 1 && !cfg.fgGuard)   { cfg.fgGuard = true;  changed = true; }
+            } else if (m_selectedRow == ROW_ANTI_GHOST) {
                 if (trigLeft || trigRight || trigEnter) {
                     cfg.antiGhost = !cfg.antiGhost;
                     changed = true;
-                } else if (pressedDigit == 0) {
-                    if (cfg.antiGhost) { cfg.antiGhost = false; changed = true; }
-                } else if (pressedDigit == 1) {
-                    if (!cfg.antiGhost) { cfg.antiGhost = true; changed = true; }
-                }
-            } else if (m_selectedRow == qcRowIdx) {
-                // Dedicated live QueueCut selector (STRICTLY locked Off & unmodifiable while Anti-Lag 2 is active!)
+                } else if (pressedDigit == 0 && cfg.antiGhost)  { cfg.antiGhost = false; changed = true; }
+                else if (pressedDigit == 1 && !cfg.antiGhost)   { cfg.antiGhost = true;  changed = true; }
+            } else if (m_selectedRow == ROW_QUEUECUT) {
                 if (!al2Detected) {
                     const int curQc = std::clamp(cfg.llMode, 0, 3);
                     if (trigLeft) {
@@ -1281,19 +1257,18 @@ public:
                         if (cfg.llMode != pressedDigit) { cfg.llMode = pressedDigit; changed = true; }
                     }
                 }
-            } else if (srCount > 0 && m_selectedRow >= srRowBase && m_selectedRow < srRowBase + srCount) {
-                const int rIdx = m_selectedRow - srRowBase;
+            } else if (srCount > 0 && m_selectedRow >= ROW_SR_BASE && m_selectedRow < ROW_SR_BASE + srCount) {
+                const int rIdx = m_selectedRow - ROW_SR_BASE;
                 bool wantToast = false;
                 bool didChange = false;
-                if (trigLeft)              didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_LEFT,  0, &wantToast);
-                else if (trigRight)        didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_RIGHT, 0, &wantToast);
-                else if (trigEnter)        didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_ENTER, 0, &wantToast);
+                if (trigLeft)               didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_LEFT,  0, &wantToast);
+                else if (trigRight)         didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_RIGHT, 0, &wantToast);
+                else if (trigEnter)         didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_ENTER, 0, &wantToast);
                 else if (pressedDigit >= 0) didChange = invokeSrMenuAction(rIdx, NE_MENU_ACT_DIGIT, pressedDigit, &wantToast);
                 if (didChange && wantToast) {
                     m_toastUntilTick = GetTickCount64() + 2600ULL;
                 }
-            } else if (m_selectedRow == themeRowIdx) {
-                // Dedicated live Overlay Theme selector (all GPUs, 0.0ms instant apply + saved to INI)
+            } else if (m_selectedRow == ROW_THEME) {
                 int curTh = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
                 if (trigLeft) {
                     cfg.overlayTheme = (curTh + OVERLAY_THEME_COUNT - 1) % OVERLAY_THEME_COUNT;
@@ -1301,9 +1276,14 @@ public:
                 } else if (trigRight || trigEnter) {
                     cfg.overlayTheme = (curTh + 1) % OVERLAY_THEME_COUNT;
                     changed = true;
-                } else if (pressedDigit >= 1 && pressedDigit <= OVERLAY_THEME_COUNT) {
+                } else if (pressedDigit >= 1 && pressedDigit <= 9) {
                     int nextTh = pressedDigit - 1;
-                    if (cfg.overlayTheme != nextTh) { cfg.overlayTheme = nextTh; changed = true; }
+                    if (nextTh < OVERLAY_THEME_COUNT && cfg.overlayTheme != nextTh) { cfg.overlayTheme = nextTh; changed = true; }
+                }
+            } else if (m_selectedRow == ROW_THEME_SYNC) {
+                if (trigLeft || trigRight || trigEnter) {
+                    cfg.themeSync = !cfg.themeSync;
+                    changed = true;
                 }
             }
         }
@@ -1605,7 +1585,9 @@ public:
                     snprintf(line, sizeof(line), "REC %02d:%02d | OFF %3.0f FPS", sec / 60, sec % 60, baseFps);
                 }
             } else if (fgActive) {
-                if (cfg.selectedMode == MODE_DFG) {
+                if (cfg.selectedMode == MODE_DFG && cfg.dfgAdaptive && adaptiveRatio >= 1.0f) {
+                    snprintf(line, sizeof(line), "ADAPT %.2fX | %3.0f->%3.0f | %s", adaptiveRatio, baseFps, outFps, msBuf);
+                } else if (cfg.selectedMode == MODE_DFG) {
                     snprintf(line, sizeof(line), "AUTO %dX | %3.0f->%3.0f FPS | MLFG %s", activeMult, baseFps, outFps, msBuf);
                 } else {
                     snprintf(line, sizeof(line), "%dX | %3.0f->%3.0f FPS | MLFG %s", activeMult, baseFps, outFps, msBuf);
@@ -1659,24 +1641,26 @@ public:
                 snprintf(line, sizeof(line), "VRR : [X] AUTO %3dHZ (%3d FPS)", effHz, vrrOutInt);
             } else if (cfg.vrrMode == VRR_OFF) {
                 snprintf(line, sizeof(line), "VRR : [ ] OFF  (UNCAPPED MAX)");
-            } else if (m_isTyping && m_selectedRow == 1) {
+            } else if (m_isTyping && m_selectedRow == ROW_VRR_CAP) {
                 snprintf(line, sizeof(line), "VRR : [ ] MAN  [%d_] HZ", m_typingVal);
             } else {
                 snprintf(line, sizeof(line), "VRR : [ ] MAN <%3dHZ> (%3d FPS)", cfg.vrrManualHz, vrrOutInt);
             }
             writeRow(cb, 2, line);
 
-            if (cfg.dfgAuto) {
-                if (cfg.vrrMode == VRR_OFF) {
-                    int autoOutInt = (int)(((detectedMonHz >= 30 ? (double)detectedMonHz : (double)effHz) * 0.965) + 0.5);
-                    snprintf(line, sizeof(line), "AUTO: [X] MATCH HZ  %3d FPS", autoOutInt);
-                } else {
-                    snprintf(line, sizeof(line), "AUTO: [X] FILL VRR  %3d FPS", vrrOutInt);
-                }
-            } else if (m_isTyping && m_selectedRow == 2) {
-                snprintf(line, sizeof(line), "AUTO: [ ] TGT  [%d_] FPS", m_typingVal);
+            const int autoOutInt = (cfg.vrrMode == VRR_OFF)
+                ? (int)(((detectedMonHz >= 30 ? (double)detectedMonHz : (double)effHz) * 0.965) + 0.5)
+                : vrrOutInt;
+            const char* autoStyleTag = cfg.dfgAdaptive ? "ADAPT" : "STEP";
+            if (cfg.selectedMode != MODE_DFG) {
+                snprintf(line, sizeof(line), "AUTO: (FIXED %dX ACTIVE)", cfg.selectedMode);
+            } else if (cfg.dfgAuto) {
+                snprintf(line, sizeof(line), "AUTO: [X] %s %3d [%s]",
+                         (cfg.vrrMode == VRR_OFF) ? "MATCH HZ" : "FILL VRR", autoOutInt, autoStyleTag);
+            } else if (m_isTyping && m_selectedRow == ROW_TARGET_FPS) {
+                snprintf(line, sizeof(line), "AUTO: [ ] TGT [%d_] FPS [%s]", m_typingVal, autoStyleTag);
             } else {
-                snprintf(line, sizeof(line), "AUTO: [ ] TGT <%3d FPS>", cfg.dfgTargetFps);
+                snprintf(line, sizeof(line), "AUTO: [ ] TGT <%3d FPS> [%s]", cfg.dfgTargetFps, autoStyleTag);
             }
             writeRow(cb, 3, line);
 
@@ -1700,8 +1684,8 @@ public:
                 cfg.depthAware ? "ON" : "OFF", cfg.fgGuard ? "ON" : "OFF", cfg.antiGhost ? "ON" : "OFF");
             writeRow(cb, 4u + rOff, line);
 
-            // Live Overlay Theme switcher (all GPUs — 0=CLASSIC saved, 1..7 modern TrueType layouts)
-            snprintf(line, sizeof(line), "THEME: [<] %9s [>]  %d/%d [%s]",
+            // Live Overlay Theme switcher (fixed width for 12/12 + aligned [SYNC] pill at x=384..460)
+            snprintf(line, sizeof(line), "THEME: [<] %-9s [>] %2d/%2d [%s]",
                 overlayThemeDisplay9(themeIdx), themeIdx + 1, OVERLAY_THEME_COUNT, cfg.themeSync ? "SYNC" : "FREE");
             writeRow(cb, 5u + rOff, line);
 
@@ -1710,7 +1694,11 @@ public:
                 const char* hudTag = (hudStatus == 1) ? "OK" : (hudStatus == 2 ? "FBCK" : (hudStatus == 4 ? "FIX" : (hudStatus == 3 ? "CHK" : "OFF")));
                 snprintf(line, sizeof(line), "BASE: %5.1f FPS   |  %5.1f MS", baseFps, baseMs);
                 writeRow(cb, 6u + rOff, line);
-                snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %.2fX [%dX]  %4.1fMS", outFps, realMult, activeMult, outMs);
+                if (cfg.selectedMode == MODE_DFG && cfg.dfgAdaptive && adaptiveRatio >= 1.0f) {
+                    snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %.2fX ADAPT %4.1fMS", outFps, adaptiveRatio, outMs);
+                } else {
+                    snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %.2fX [%dX]  %4.1fMS", outFps, realMult, activeMult, outMs);
+                }
                 writeRow(cb, 7u + rOff, line);
                 snprintf(line, sizeof(line), "MLFG JIT: %5.2fMS |  GPU : %3.0f%%", jitterMs, gpuUtilPct);
                 writeRow(cb, 8u + rOff, line);
@@ -1724,7 +1712,7 @@ public:
                 snprintf(line, sizeof(line), "STAT: FG OFF      |  %5.1f FPS", baseFps);
                 writeRow(cb, 6u + rOff, line);
                 if (cfg.selectedMode == MODE_DFG) {
-                    snprintf(line, sizeof(line), "NEXT: AUTO        |  %3d FPS", cfg.dfgAuto ? vrrOutInt : cfg.dfgTargetFps);
+                    snprintf(line, sizeof(line), "NEXT: AUTO %-5s  |  %3d FPS", autoStyleTag, cfg.dfgAuto ? autoOutInt : cfg.dfgTargetFps);
                 } else {
                     snprintf(line, sizeof(line), "NEXT: FIXED %dX    |  FRAME GEN", cfg.selectedMode);
                 }
@@ -1740,22 +1728,31 @@ public:
                 writeRow(cb, 9u + rOff, line);
             }
 
-            if (canLiveScale && m_selectedRow == 3) {
+            if (canLiveScale && m_selectedRow == ROW_FG_SCALE) {
                 if (isRdna3) {
-                    writeRow(cb, 10u + rOff, "[L/R/1-3] RDNA3 MODE: [100%] NATIVE  [75%] BALANCED  [50%] FAST");
+                    writeRow(cb, 10u + rOff, "[L/R/1-3] FG SCALE: [100%] NATIVE  [75%] BALANCED  [50%] FAST");
                 } else {
-                    writeRow(cb, 10u + rOff, "[L/R/1-3] RDNA2 MODE: [100%] BALANCED  [75%] FAST 75%  [50%] FAST 50%");
+                    writeRow(cb, 10u + rOff, "[L/R/1-3] FG SCALE: [100%] BALANCED  [75%] FAST 75%  [50%] FAST 50%");
                 }
-            } else if (m_selectedRow == depthRowIdx) {
-                snprintf(line, sizeof(line), "[L/R/ENTER] DEPTH AWARE: [%s]  (Z-BUFFER OCCLUSION)", cfg.depthAware ? "ON" : "OFF");
+            } else if (m_selectedRow == ROW_TARGET_FPS) {
+                writeRow(cb, 10u + rOff, "[L/R/ENTER] TARGET FPS: FILL VRR / CUSTOM (TYPE DIGITS OR SHIFT)");
+            } else if (m_selectedRow == ROW_AUTO_STYLE) {
+                snprintf(line, sizeof(line), "[L/R/ENTER] AUTO STYLE: [%s]  (ADAPTIVE FRACTIONAL VS STEP 2X-6X)", autoStyleTag);
                 writeRow(cb, 10u + rOff, line);
-            } else if (m_selectedRow == fgGuardRowIdx) {
-                snprintf(line, sizeof(line), "[L/R/ENTER] HALO GUARD: [%s]  (HEAD + WHIP PROTECTION)", cfg.fgGuard ? "ON" : "OFF");
+            } else if (m_selectedRow == ROW_VRR_CAP) {
+                writeRow(cb, 10u + rOff, "[L/R/ENTER] VRR CAP: OFF / AUTO / MANUAL (TYPE HZ OR SHIFT+L/R)");
+            } else if (m_selectedRow == ROW_DEPTH) {
+                snprintf(line, sizeof(line), "[L/R/ENTER] DEPTH AWARE: [%s]%s  (Z-BUFFER OCCLUSION)",
+                         cfg.depthAware ? "ON" : "OFF", (cfg.depthAware && activeMult <= 2) ? " (3X-6X ONLY)" : "");
                 writeRow(cb, 10u + rOff, line);
-            } else if (m_selectedRow == antiGhostRowIdx) {
+            } else if (m_selectedRow == ROW_HALO_GUARD) {
+                snprintf(line, sizeof(line), "[L/R/ENTER] HALO GUARD: [%s]%s  (HEAD + WHIP PROTECTION)",
+                         cfg.fgGuard ? "ON" : "OFF", (cfg.fgGuard && activeMult <= 2) ? " (3X-6X ONLY)" : "");
+                writeRow(cb, 10u + rOff, line);
+            } else if (m_selectedRow == ROW_ANTI_GHOST) {
                 snprintf(line, sizeof(line), "[L/R/ENTER] ANTI-GHOST: [%s]  (2X-6X ROTOR + HAIR)", cfg.antiGhost ? "ON" : "OFF");
                 writeRow(cb, 10u + rOff, line);
-            } else if (m_selectedRow == qcRowIdx) {
+            } else if (m_selectedRow == ROW_QUEUECUT) {
                 if (al2Detected) {
                     writeRow(cb, 10u + rOff, "QUEUECUT: [OFF]  (AL2 ACTIVE - LOCKED)");
                 } else {
@@ -1764,9 +1761,9 @@ public:
                     snprintf(line, sizeof(line), "[L/R/0-3] QUEUECUT: [%s]  (0:OFF 1:AUTO 2:CONS 3:AGGR)", qcLbl);
                     writeRow(cb, 10u + rOff, line);
                 }
-            } else if (srCount > 0 && m_selectedRow >= srRowBase && m_selectedRow < srRowBase + srCount) {
+            } else if (srCount > 0 && m_selectedRow >= ROW_SR_BASE && m_selectedRow < ROW_SR_BASE + srCount) {
                 NoExcuseMenuRowV1 srRow{};
-                if (getSrMenuRow(m_selectedRow - srRowBase, -1, srRow)) {
+                if (getSrMenuRow(m_selectedRow - ROW_SR_BASE, -1, srRow)) {
                     if (srRow.kind == NE_MENU_KIND_SEGMENTS && srRow.optCount > 0) {
                         int ai = std::clamp(srRow.activeOpt, 0, srRow.optCount - 1);
                         snprintf(line, sizeof(line), "[L/R/ENTER] SR %s: [%s]  %s", srRow.label, srRow.optLabels[ai], srRow.tooltip);
@@ -1775,8 +1772,13 @@ public:
                     }
                     writeRow(cb, 10u + rOff, line);
                 }
-            } else if (m_selectedRow == themeRowIdx) {
-                writeRow(cb, 10u + rOff, "[L/R/1-8] THEME: 1:CLS 2:FLU 3:TAC 4:MIN 5:CMP 6:VICE 7:CRIM 8:LGT");
+            } else if (m_selectedRow == ROW_THEME) {
+                snprintf(line, sizeof(line), "[L/R] THEME (%d/%d): %s  (12 THEMES AVAILABLE)",
+                         themeIdx + 1, OVERLAY_THEME_COUNT, overlayThemeDisplay9(themeIdx));
+                writeRow(cb, 10u + rOff, line);
+            } else if (m_selectedRow == ROW_THEME_SYNC) {
+                snprintf(line, sizeof(line), "[L/R/ENTER] LAUNCHER THEME SYNC: [%s]", cfg.themeSync ? "ON" : "OFF");
+                writeRow(cb, 10u + rOff, line);
             } else if (srCount > 0) {
                 NoExcuseMenuRowV1 srRow{};
                 if (getSrMenuRow(0, -1, srRow)) {

@@ -216,7 +216,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.6.1-preview.2";
+    std::string versionStr = "1.7.0";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -501,7 +501,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.6.1-preview.2", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.7.0", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);

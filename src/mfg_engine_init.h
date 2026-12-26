@@ -6,7 +6,7 @@
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.6.1-preview.2", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.7.0", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false, bool enableDebugPacingLines = false)
 {
     g_mfg.log = logFn;
@@ -414,6 +414,7 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.presentQueueFifo.clear();
         g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
+        g_mfg.phaseSkipIsRollback = false;
         g_mfg.phaseInvertStreak = 0;
         g_mfg.lastRealGapG2RMs = -1.0;
         g_mfg.fifoSyncCooldown = 0;
@@ -457,6 +458,7 @@ static void onSlowPathFgDispatched() {
         g_mfg.presentQueueFifo.clear();
         g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
+        g_mfg.phaseSkipIsRollback = false;
         g_mfg.phaseInvertStreak = 0;
     }
     while (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated && g_mfg.presentQueueFifo.front().mult <= 1) {
@@ -807,6 +809,7 @@ static void releasePresentGpuResources() {
         g_mfg.presentQueueFifo.clear();
         g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
+        g_mfg.phaseSkipIsRollback = false;
         g_mfg.phaseInvertStreak = 0;
     }
     g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
@@ -1846,6 +1849,7 @@ static void finishDestroyContext(void* ctx) {
                     g_mfg.presentQueueFifo.clear();
                     g_mfg.fifoEpoch++;
                     g_mfg.phaseSkipNextGen = false;
+                    g_mfg.phaseSkipIsRollback = false;
                     g_mfg.phaseInvertStreak = 0;
                 }
                 for (int i = 0; i < EngineState::DIRECT_GEN_OUT_CAP; ++i) {

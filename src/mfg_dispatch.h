@@ -363,6 +363,7 @@ static uint32_t dispatchFrameGenMfg(
             g_mfg.presentQueueFifo.clear();
             g_mfg.fifoEpoch++;
             g_mfg.phaseSkipNextGen = false;
+            g_mfg.phaseSkipIsRollback = false;
             g_mfg.phaseInvertStreak = 0;
         }
         // Strip any stale FG=OFF/warmup {false, 1} entries at the front so extraRing[slot] stays 1:1 locked to realSC->Present()!
@@ -649,6 +650,7 @@ static uint32_t dispatchFrameGenMfg(
             g_mfg.adaptPhase = std::clamp((1.0 - g_mfg.adaptLastT) * effR, 0.0, 0.9999);
         }
         adaptExtraCnt = std::max(0, adaptSynthCnt - 1);
+        g_mfg.liveAdaptiveTotalK.store(adaptTotalK, std::memory_order_release);
         effMult = std::clamp((int)std::lround(effR), 2, 6);
     } else if (isResetFrame) {
         g_mfg.adaptPhase = 0.0;

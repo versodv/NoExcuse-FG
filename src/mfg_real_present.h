@@ -77,6 +77,7 @@ static HRESULT handleRealPresent(
                 g_mfg.presentQueueFifo.clear();
                 g_mfg.fifoEpoch++;
                 g_mfg.phaseSkipNextGen = false;
+                g_mfg.phaseSkipIsRollback = false;
                 g_mfg.phaseInvertStreak = 0;
                 g_mfg.phaseFixJustApplied = false;
                 g_mfg.phaseFixEmptyFollowup = false;
@@ -149,10 +150,12 @@ static HRESULT handleRealPresent(
                 // empties the FIFO to 0 so the immediately-following G0(k+1) hits an empty queue, runs CASE 2,
                 // and immediately re-inverts the stream (and trips phaseFixEmptyFollowup!). Leaving the single
                 // {true, false} pair intact lets R(k) run CASE 2 and G0(k+1) immediately pop {true} in-phase!
+                const bool isRollback = g_mfg.phaseSkipIsRollback;
                 g_mfg.phaseSkipNextGen = false;
-                g_mfg.phaseFixJustApplied = true;
+                g_mfg.phaseSkipIsRollback = false;
+                g_mfg.phaseFixJustApplied = !isRollback;
                 g_mfg.phaseFixEmptyFollowup = false;
-                g_mfg.phaseFixVerifyBursts = 8;
+                g_mfg.phaseFixVerifyBursts = isRollback ? 0 : 8;
                 g_mfg.lastRealGapG2RMs = -1.0;
                 if (g_mfg.presentQueueFifo.size() >= 4) {
                     g_mfg.presentQueueFifo.pop_front();
@@ -287,6 +290,8 @@ static HRESULT handleRealPresent(
         }
         const int64_t k1PresQpc = (g_mfg.deferredBurst.tG0Qpc > 0) ? g_mfg.deferredBurst.tG0Qpc : enterQpc.QuadPart;
         g_mfg.lastRealFramePresentQpc.store(k1PresQpc, std::memory_order_release);
+        g_mfg.lastGenLastPresentQpc = k1PresQpc;
+        g_mfg.lastRealGapG2RMs      = -1.0;
         g_mfg.lastRealWasDeferred = true;
         return S_OK;
     }
@@ -1010,6 +1015,10 @@ static HRESULT handleRealPresent(
                     origMidMaxMs = callMs;
                 }
             }
+            if (midCnt == 0 && db.tG0Qpc > 0) {
+                // K=2 deferred burst has no middle sub-frames: G0 is the last synthetic frame before final Present!
+                g_mfg.lastGenLastPresentQpc = db.tG0Qpc;
+            }
 
             // Step 3: Blit final frame (saved R_n OR adaptive extraRing[midCnt]) onto final backbuffer, then pace cleanly to tG0 + effD1!
             if (canContinueSub()) {
@@ -1353,12 +1362,15 @@ static HRESULT handleRealPresent(
             ? std::max(0.0, g_mfg.lastGenDtR2G0Ms - (double)vrrWaitNow)
             : g_mfg.lastGenDtR2G0Ms;
         const double refStepMs = (g_mfg.lastGenAmdStepMs > 0.0) ? g_mfg.lastGenAmdStepMs : g_mfg.lastGenSubDtMs;
-        // Deferred Case-2 (*outDelay0 = baseT - delta, *outDelay1 = 0) has the OPPOSITE inversion signature
-        // from legacy Case-1 (*outDelay0 = stepT, *outDelay1 = rem):
-        //   - When inverted in Deferred Case-2, CASE 1 runs on esi=1 (delay=0 -> small r2g) and CASE 2 runs on
-        //     esi=0 (full baseT wait -> c2Delta >= 0.68 * rem) before dumping G1..G_{N-2}+R_n in <0.90ms!
-        //   - Checking legacy effDtR2G0Ms >= 0.72*rem on Deferred Case-2 false-triggers on game loading stalls
-        //     and actively INVERTS healthy gameplay!
+        // Zero-lag Deferred Case-2 (*outDelay0 = 0, *outDelay1 = 0) still shares the same
+        // inverted-phase signature (c2D >= 0.68*rem, small dtR2G0, gapG2R < 0.90ms) if AMD's Presenter
+        // ever skips a G0 on a reset/loading cut. However, a transient 1-4 burst GPU CompositionFence_R
+        // delay (lateC2Entry) produces the exact same single-burst signature while in-phase!
+        //   - Require 6 consecutive bursts on Deferred Case-2 before flipping (legacy Case-1 keeps 2).
+        //   - Inside the post-flip verify window (8 bursts), require only 2 consecutive inverted bursts
+        //     to detect a false-positive flip, perform a 1x parity ROLLBACK flip to restore in-phase
+        //     parity immediately (instead of locking inverted for 120 bursts!), and THEN engage a
+        //     150-burst cooldown to prevent oscillation.
         const bool invertedSig = didDeferredBurst
             ? ((g_mfg.lastGenMult >= 3) && (refStepMs >= 1.8) &&
                (g_mfg.lastGenRemMs >= 5.0) && (g_mfg.lastGenBaseMs >= 8.0) &&
@@ -1373,24 +1385,35 @@ static HRESULT handleRealPresent(
             g_mfg.phaseHealthyStreak = 0;
             if (g_mfg.phaseInvertSuppressBursts > 0) {
                 g_mfg.phaseInvertStreak = 0;
-            } else if (++g_mfg.phaseInvertStreak >= 2) {
-                if (g_mfg.phaseFixVerifyBursts > 0 || g_mfg.phaseFixEmptyFollowup) {
-                    g_mfg.phaseInvertSuppressBursts = 120;
-                    g_mfg.phaseFixVerifyBursts = 0;
-                    g_mfg.phaseFixEmptyFollowup = false;
+            } else {
+                const bool inVerify = (g_mfg.phaseFixVerifyBursts > 0 || g_mfg.phaseFixEmptyFollowup);
+                const int needStreak = inVerify ? 2 : (didDeferredBurst ? 6 : 2);
+                if (++g_mfg.phaseInvertStreak >= needStreak) {
                     g_mfg.phaseInvertStreak = 0;
-                    if (g_mfg.log) {
-                        g_mfg.log("[RDNA-MLFG] MFG: Suppressed false-positive inverted-phase loop (def=%d c2D=%.1fms dtR2G0=%.1fms vrrWait=%.1fms rem=%.1fms gapG2R=%.2fms)\n",
-                            didDeferredBurst ? 1 : 0, g_mfg.lastDeferredC2DeltaMs, g_mfg.lastGenDtR2G0Ms, (double)vrrWaitNow, g_mfg.lastGenRemMs, gapLastToRealMs);
-                    }
-                } else {
-                    g_mfg.phaseSkipNextGen = true;
-                    g_mfg.phaseInvertStreak = 0;
-                    g_mfg.deferredAmdDeltaTicks.store(0, std::memory_order_release);
-                    g_mfg.requestPacerReset.store(2, std::memory_order_release);
-                    if (g_mfg.log) {
-                        g_mfg.log("[RDNA-MLFG] MFG: Detected inverted G0/R phase (def=%d c2D=%.1fms dtR2G0=%.1fms rem=%.1fms gapG2R=%.2fms) -> self-healing in 1 frame!\n",
-                            didDeferredBurst ? 1 : 0, g_mfg.lastDeferredC2DeltaMs, g_mfg.lastGenDtR2G0Ms, g_mfg.lastGenRemMs, gapLastToRealMs);
+                    if (inVerify) {
+                        const bool needParityFlip = !g_mfg.phaseFixEmptyFollowup;
+                        g_mfg.phaseInvertSuppressBursts = 150;
+                        g_mfg.phaseFixVerifyBursts = 0;
+                        g_mfg.phaseFixEmptyFollowup = false;
+                        if (needParityFlip) {
+                            g_mfg.phaseSkipNextGen = true;
+                            g_mfg.phaseSkipIsRollback = true;
+                        }
+                        if (g_mfg.log) {
+                            g_mfg.log("[RDNA-MLFG] MFG: Rolled back false-positive inverted-phase flip + cooldown (def=%d rb=%d c2D=%.1fms dtR2G0=%.1fms vrrWait=%.1fms rem=%.1fms gapG2R=%.2fms)\n",
+                                didDeferredBurst ? 1 : 0, needParityFlip ? 1 : 0, g_mfg.lastDeferredC2DeltaMs, g_mfg.lastGenDtR2G0Ms, (double)vrrWaitNow, g_mfg.lastGenRemMs, gapLastToRealMs);
+                        }
+                    } else {
+                        g_mfg.phaseSkipNextGen = true;
+                        g_mfg.phaseSkipIsRollback = false;
+                        g_mfg.deferredAmdDeltaTicks.store(0, std::memory_order_release);
+                        if (!didDeferredBurst) {
+                            g_mfg.requestPacerReset.store(2, std::memory_order_release);
+                        }
+                        if (g_mfg.log) {
+                            g_mfg.log("[RDNA-MLFG] MFG: Detected inverted G0/R phase (def=%d c2D=%.1fms dtR2G0=%.1fms rem=%.1fms gapG2R=%.2fms) -> self-healing in 1 frame!\n",
+                                didDeferredBurst ? 1 : 0, g_mfg.lastDeferredC2DeltaMs, g_mfg.lastGenDtR2G0Ms, g_mfg.lastGenRemMs, gapLastToRealMs);
+                        }
                     }
                 }
             }

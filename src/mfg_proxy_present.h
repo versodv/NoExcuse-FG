@@ -650,6 +650,7 @@ static HRESULT handleProxyPresent(
         g_mfg.presentQueueFifo.clear();
         g_mfg.fifoEpoch++;
         g_mfg.phaseSkipNextGen = false;
+        g_mfg.phaseSkipIsRollback = false;
         g_mfg.phaseInvertStreak = 0;
     }
 
@@ -665,7 +666,8 @@ static HRESULT handleProxyPresent(
             origProxyMs,
             gameEngineMs,
             dtMs,
-            g_mfg.atomicVrrWaitMs.load(std::memory_order_relaxed));
+            g_mfg.atomicVrrWaitMs.load(std::memory_order_relaxed),
+            adaptModeOn ? g_mfg.liveAdaptiveTotalK.load(std::memory_order_acquire) : 0);
         LARGE_INTEGER pExit{};
         QueryPerformanceCounter(&pExit);
         g_mfg.lastProxyExitQpc = pExit.QuadPart;

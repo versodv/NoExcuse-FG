@@ -164,6 +164,7 @@ public:
         m_pxyAutoTightenScore = 0;
         m_pxyStableFrames = 0;
         m_pxyUnderflowStreak = 0;
+        clearAdaptPxyState();
         if (m == QC_MODE_CONSERVATIVE) {
             m_targetBacklogMs = 1.40;
             m_pxyAutoBaseMs = 2.10;
@@ -241,7 +242,10 @@ public:
         if (prevFg != fgActive) {
             m_pxyStableFrames = 0;
             m_pxyUnderflowStreak = 0;
-            if (!fgActive) m_pxySleepMs = 0.0;
+            if (!fgActive) {
+                m_pxySleepMs = 0.0;
+                clearAdaptPxyState();
+            }
         }
 
         const int curMode = mode.load(std::memory_order_acquire);
@@ -519,7 +523,8 @@ public:
         double origProxyMs,
         double gameEngineMs,
         double baseDtMs,
-        float vrrWaitMs)
+        float vrrWaitMs,
+        int adaptK = 0)
     {
         const int curMode = mode.load(std::memory_order_acquire);
         if (curMode == QC_MODE_OFF) {
@@ -550,6 +555,7 @@ public:
                 m_pxySleepMs *= 0.50;
                 m_pxyStableFrames = 0;
                 m_pxyAutoTightenScore = 0;
+                clearAdaptPxyState();
             }
             m_pxyLastMult = multNow;
 
@@ -593,6 +599,43 @@ public:
             const bool  validSample = (origProxyMs >= 0.0 && origProxyMs <= 45.0) &&
                                       (baseDtMs <= 0.0 || baseDtMs <= 80.0);
 
+            // Fractional Adaptive MFG (K=2..6) zero-mean per-K pxy baseline compensation:
+            // Alternating K (e.g. K=2 ~4.47ms vs K=3 ~2.68ms) creates a natural structural pxy step.
+            // Center each K around the recency-weighted mean of recently active K values (<=24 frames;
+            // linear recency decay smoothly fades out stale K values when staying on a single K) so
+            // K=2<->K=3 alternation cancels without dragging average effProxyMs below targetPxyMs.
+            const bool isAdaptK = (adaptK >= 2 && adaptK <= 6);
+            double effProxyMs = origProxyMs;
+            if (isAdaptK && validSample) {
+                const uint64_t tick = ++m_pxyAdaptTick;
+                if (m_pxyAdaptSeenTick[adaptK] == 0 || (tick - m_pxyAdaptSeenTick[adaptK]) > 60ULL) {
+                    m_pxyAdaptEmaByK[adaptK] = origProxyMs;
+                } else {
+                    m_pxyAdaptEmaByK[adaptK] = m_pxyAdaptEmaByK[adaptK] * 0.85 + origProxyMs * 0.15;
+                }
+                m_pxyAdaptSeenTick[adaptK] = tick;
+
+                double weightedSumK = 0.0;
+                double weightTotal  = 0.0;
+                int activeKCount = 0;
+                for (int k = 2; k <= 6; ++k) {
+                    if (m_pxyAdaptSeenTick[k] != 0) {
+                        const uint64_t age = tick - m_pxyAdaptSeenTick[k];
+                        if (age <= 24ULL) {
+                            const double w = (double)(25ULL - age) / 25.0;
+                            weightedSumK += m_pxyAdaptEmaByK[k] * w;
+                            weightTotal  += w;
+                            activeKCount++;
+                        }
+                    }
+                }
+                if (activeKCount >= 2 && weightTotal > 0.0) {
+                    const double meanActiveK = weightedSumK / weightTotal;
+                    const double kDeltaMs = std::clamp(m_pxyAdaptEmaByK[adaptK] - meanActiveK, -1.50, 1.50);
+                    effProxyMs = std::clamp(origProxyMs - kDeltaMs, 0.0, 45.0);
+                }
+            }
+
             if (curMode == QC_MODE_CONSERVATIVE) {
                 // Active across 2x-6x (where baseline pxy is often 2.2-4.1ms) while capping sleep fraction
                 // tightly so GPU% and 1% Low stay virtually identical to Off.
@@ -603,13 +646,14 @@ public:
                 autoEffectiveProfile.store(QC_MODE_AGGRESSIVE, std::memory_order_relaxed);
             } else {
                 // QC_MODE_AUTO: starts at 2.20ms, gently tightens toward 1.75ms after 24 healthy GPU-bound frames,
-                // immediately relaxes up to 3.50ms on any underflow (origProxyMs < 1.00ms) or GPU starvation!
+                // immediately relaxes up to 3.50ms on any underflow or GPU starvation!
+                const bool autoUnderflow = isAdaptK ? (origProxyMs < 0.50 || m_pxyUnderflowStreak >= 2) : (origProxyMs < 1.00);
                 if (!validSample) {
                     m_pxyAutoTightenScore = 0;
-                } else if (origProxyMs < 1.00 || gpuStarving) {
+                } else if (autoUnderflow || gpuStarving) {
                     m_pxyAutoTightenScore = 0;
                     m_pxyAutoBaseMs = std::min(3.50, m_pxyAutoBaseMs + 0.35);
-                } else if (!gpuHasRoom && origProxyMs >= m_pxyAutoBaseMs + 0.30 && origProxyMs <= 45.0) {
+                } else if (!gpuHasRoom && effProxyMs >= m_pxyAutoBaseMs + 0.30 && origProxyMs <= 45.0) {
                     if (m_pxyAutoTightenScore < 60) m_pxyAutoTightenScore++;
                     if (m_pxyAutoTightenScore >= 24) {
                         m_pxyAutoBaseMs = std::max(1.75, m_pxyAutoBaseMs - 0.025);
@@ -632,7 +676,7 @@ public:
                 if (m_pxyStableFrames < 30) m_pxyStableFrames++;
                 const bool warmupDone = (curMode != QC_MODE_AUTO) || (m_pxyStableFrames >= 6);
                 const double deadband = (curMode == QC_MODE_AUTO) ? 0.20 : 0.15;
-                const double errMs = origProxyMs - targetPxyMs;
+                const double errMs = effProxyMs - targetPxyMs;
 
                 if (origProxyMs < 0.50) {
                     if (m_pxyUnderflowStreak < 10) m_pxyUnderflowStreak++;
@@ -653,7 +697,7 @@ public:
                         starveCount.fetch_add(1, std::memory_order_relaxed);
                     }
                     m_pxySleepMs = std::max(0.0, m_pxySleepMs * 0.50 - 1.50);
-                } else if (origProxyMs < 0.85) {
+                } else if ((!isAdaptK && origProxyMs < 0.85) || (isAdaptK && origProxyMs < 0.50)) {
                     // Underflow / Presenter or GPU queue nearly drained -> immediate fast backoff!
                     if (m_pxySleepMs > 0.50) {
                         starveCount.fetch_add(1, std::memory_order_relaxed);
@@ -707,6 +751,7 @@ public:
         // FG=OFF path: reset Pxy state; if AL2 is NOT active, run GPU-fence controller here
         m_pxySleepMs = 0.0;
         m_pxyStableFrames = 0;
+        clearAdaptPxyState();
         if (gameAl2Enabled.load(std::memory_order_acquire) || yieldedToNativeAl2.load(std::memory_order_acquire)) {
             liveActive.store(false, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
@@ -821,6 +866,17 @@ private:
     int                   m_pxyStableFrames = 0;
     int                   m_pxyUnderflowStreak = 0;
     int                   m_pxyLastMult = 0;
+    double                m_pxyAdaptEmaByK[7]{};
+    uint64_t              m_pxyAdaptSeenTick[7]{};
+    uint64_t              m_pxyAdaptTick = 0;
+
+    void clearAdaptPxyState() {
+        for (int k = 0; k < 7; ++k) {
+            m_pxyAdaptEmaByK[k] = 0.0;
+            m_pxyAdaptSeenTick[k] = 0;
+        }
+        m_pxyAdaptTick = 0;
+    }
 
     void syncAl2StateAndContext() {
         const bool al2On = m_al2PrivDataActive.load(std::memory_order_acquire) ||
@@ -865,6 +921,7 @@ private:
         m_pxyStableFrames = 0;
         m_pxyUnderflowStreak = 0;
         m_pxyLastMult = 0;
+        clearAdaptPxyState();
         const int curMode = mode.load(std::memory_order_relaxed);
         m_targetBacklogMs = (curMode == QC_MODE_AGGRESSIVE) ? 0.25
                           : (curMode == QC_MODE_CONSERVATIVE ? 1.40 : 1.20);

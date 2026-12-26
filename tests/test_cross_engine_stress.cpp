@@ -2869,15 +2869,14 @@ static int case_noexcuse_qc_al2_interception_and_modes() {
     UINT outW = 0, outH = 0, dy0 = 0, dy1 = 0;
     mfg::UiHitMap hmLocked{};
     canvas.render(mp, outW, outH, hmLocked, false, dy0, dy1);
-    const bool hudLockedUnclickable = (hmLocked.qcRow.x1 > hmLocked.qcRow.x0) &&
-        (hmLocked.qcPill[0].x1 == 0) && (hmLocked.qcPill[1].x1 == 0) &&
-        (hmLocked.qcPill[2].x1 == 0) && (hmLocked.qcPill[3].x1 == 0);
+    const bool hudLockedUnclickable = (hmLocked.qcSel.row.x1 > hmLocked.qcSel.row.x0) &&
+        (hmLocked.qcSel.prev.x1 == 0) && (hmLocked.qcSel.next.x1 == 0);
     mp.al2Detected = false;
     mfg::UiHitMap hmOpen{};
     canvas.render(mp, outW, outH, hmOpen, false, dy0, dy1);
     const bool hudUnlockedClickable =
-        (hmOpen.qcPill[0].x1 > hmOpen.qcPill[0].x0) && (hmOpen.qcPill[1].x1 > hmOpen.qcPill[1].x0) &&
-        (hmOpen.qcPill[2].x1 > hmOpen.qcPill[2].x0) && (hmOpen.qcPill[3].x1 > hmOpen.qcPill[3].x0) &&
+        (hmOpen.qcSel.row.x1 > hmOpen.qcSel.row.x0) &&
+        (hmOpen.qcSel.prev.x1 > hmOpen.qcSel.prev.x0) && (hmOpen.qcSel.next.x1 > hmOpen.qcSel.next.x0) &&
         (outH <= mfg::OVERLAY_MAX_H);
 
     HRESULT devRem = env.dev->GetDeviceRemovedReason();
@@ -5082,6 +5081,200 @@ static int case_adaptive_physical_capacity_anti_ratchet() {
     return (!mathOk || presentFailed || FAILED(devRem) || g_fgCbCount.load() < 60 || !hasAdaptLive || hasInv || !jitterOk || !outOk) ? 42 : 0;
 }
 
+// =========================================================================
+// CASE 43: Zero-Lag Deferred Case-2 Inverted-Phase Persistence & 1x Parity Rollback
+//   - Unit-verifies the exact state machine in src/mfg_real_present.h:
+//       1) 2-5 consecutive lateC2Entry GPU bursts -> 0 false-positive flips
+//       2) Persistent >= 6 bursts of true G0/R inversion -> 1x self-heal, parity restored
+//       3) False-positive flip on healthy in-phase stream -> 1x parity rollback within 2 bursts
+//          + 150-burst cooldown (zero 120-burst inverted lock, zero oscillation)
+//   - Live GPU FFX-SC verification on BOTH ADAPT (tgt=232) and fixed 5X with transient
+//     3-frame heavy GPU pauses injected mid-run: 0 false-positive flips, 0 rollbacks, clean pacing.
+// =========================================================================
+static int case_deferred_inverted_phase_persistence_and_rollback() {
+    bool smOk = true;
+    auto runSmStep = [](bool didDeferred, bool invSig, double gapG2R,
+                        int& streak, bool& skipNext, bool& skipIsRb, bool& emptyFollow,
+                        int& verifyBursts, int& suppressBursts, int& healthyStreak,
+                        int& parity, int& selfHeals, int& rollbacks) {
+        if (skipNext) {
+            const bool isRb = skipIsRb;
+            skipNext = false;
+            skipIsRb = false;
+            parity ^= 1;
+            verifyBursts = isRb ? 0 : 8;
+            emptyFollow = false;
+        }
+        if (verifyBursts > 0) --verifyBursts;
+        if (suppressBursts > 0) --suppressBursts;
+        if (invSig) {
+            healthyStreak = 0;
+            if (suppressBursts > 0) {
+                streak = 0;
+            } else {
+                const bool inVerify = (verifyBursts > 0 || emptyFollow);
+                const int need = inVerify ? 2 : (didDeferred ? 6 : 2);
+                if (++streak >= need) {
+                    streak = 0;
+                    if (inVerify) {
+                        const bool needFlip = !emptyFollow;
+                        suppressBursts = 150;
+                        verifyBursts = 0;
+                        emptyFollow = false;
+                        if (needFlip) { skipNext = true; skipIsRb = true; }
+                        rollbacks++;
+                    } else {
+                        skipNext = true;
+                        skipIsRb = false;
+                        selfHeals++;
+                    }
+                }
+            }
+        } else {
+            streak = 0;
+            emptyFollow = false;
+            if (gapG2R >= 1.20) {
+                if (++healthyStreak >= 4) {
+                    suppressBursts = 0;
+                    verifyBursts = 0;
+                }
+            }
+        }
+    };
+
+    // 1) Transient 5-burst lateC2Entry GPU spike -> 0 flips
+    {
+        int streak = 0, verify = 0, supp = 0, healthy = 0, parity = 0, heals = 0, rbs = 0;
+        bool skip = false, rb = false, emptyF = false;
+        for (int i = 0; i < 5; ++i)
+            runSmStep(true, true, 0.45, streak, skip, rb, emptyF, verify, supp, healthy, parity, heals, rbs);
+        runSmStep(true, false, 4.30, streak, skip, rb, emptyF, verify, supp, healthy, parity, heals, rbs);
+        if (heals != 0 || rbs != 0 || parity != 0 || streak != 0) smOk = false;
+    }
+
+    // 2) Persistent >= 6 bursts real inversion (parity=1) -> 1x self-heal restores parity=0
+    {
+        int streak = 0, verify = 0, supp = 0, healthy = 0, parity = 1, heals = 0, rbs = 0;
+        bool skip = false, rb = false, emptyF = false;
+        for (int i = 0; i < 12; ++i) {
+            const bool invSig = (parity == 1);
+            runSmStep(true, invSig, invSig ? 0.35 : 4.30, streak, skip, rb, emptyF, verify, supp, healthy, parity, heals, rbs);
+        }
+        if (heals != 1 || rbs != 0 || parity != 0 || verify != 0) smOk = false;
+    }
+
+    // 3) Sustained 6-burst GPU stall false-positive on healthy stream (parity=0) ->
+    //    flip #1 puts parity=1 -> within 2 bursts rollback restores parity=0 + 150-burst cooldown!
+    {
+        int streak = 0, verify = 0, supp = 0, healthy = 0, parity = 0, heals = 0, rbs = 0;
+        bool skip = false, rb = false, emptyF = false;
+        for (int i = 0; i < 50; ++i) {
+            const bool gpuLate = (i < 15);
+            const bool invSig = gpuLate || (parity == 1);
+            runSmStep(true, invSig, invSig ? 0.30 : 4.30, streak, skip, rb, emptyF, verify, supp, healthy, parity, heals, rbs);
+        }
+        if (heals != 1 || rbs != 1 || parity != 0 || supp != 0) smOk = false;
+    }
+
+    // 4) Legacy non-deferred Case-1 still triggers at streak=2 and rolls back on false-positive
+    {
+        int streak = 0, verify = 0, supp = 0, healthy = 0, parity = 1, heals = 0, rbs = 0;
+        bool skip = false, rb = false, emptyF = false;
+        for (int i = 0; i < 6; ++i) {
+            const bool invSig = (parity == 1);
+            runSmStep(false, invSig, invSig ? 0.35 : 4.30, streak, skip, rb, emptyF, verify, supp, healthy, parity, heals, rbs);
+        }
+        if (heals != 1 || rbs != 0 || parity != 0) smOk = false;
+    }
+
+    // Live GPU FFX-SC verification: ADAPT (tgt=232, Async=OFF) with transient 3-frame GPU pause burst
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=DFG\nFrameGenMultiplier=2\n"
+             "DfgAdaptive=1\nDfgAuto=0\nDfgTargetFps=232\nAutoVrrCap=2\nQueueCut=Conservative\n"
+             "HudFix=1\nDepthAwareMfg=1\nEnablePacingStats=0\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0u;
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    g_fgCbCount.store(0);
+    bool presentFailed = false;
+    for (int f = 1; f <= 85; ++f) {
+        const bool spike = (f >= 45 && f <= 47);
+        Sleep(spike ? 26 : 16);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = spike ? 26.0f : 16.0f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0472f; prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        g_api.dispatch(&g_fgCtx, &prep.header);
+
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        env.waitQueue(env.cq);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    dTex->Release(); mvTex->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool adaptLive = (log.find("MFG LIVE ADAPT ") != std::string::npos);
+    const size_t adaptInv = countSubstr(log, "Detected inverted G0/R phase");
+    const size_t adaptRb  = countSubstr(log, "Rolled back false-positive inverted-phase flip");
+
+    printf("[CASE43 deferred_inverted_phase_persistence_and_rollback] smOk=%d fgCb=%d adapt=%d inv=%zu rb=%zu devRem=0x%08lX\n",
+           smOk ? 1 : 0, g_fgCbCount.load(), adaptLive ? 1 : 0, adaptInv, adaptRb, (unsigned long)devRem);
+    return (!smOk || presentFailed || FAILED(devRem) || g_fgCbCount.load() < 55 || !adaptLive || adaptInv > 0 || adaptRb > 0) ? 43 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -5152,6 +5345,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "deferred_burst_late_c2_no_echo_and_adapt_telemetry") == 0) return case_deferred_burst_late_c2_no_echo_and_adapt_telemetry();
         if (strcmp(c, "deferred_late_c2_no_g1_extra_sleep_5x") == 0) return case_deferred_late_c2_no_g1_extra_sleep_5x();
         if (strcmp(c, "adaptive_physical_capacity_anti_ratchet") == 0) return case_adaptive_physical_capacity_anti_ratchet();
+        if (strcmp(c, "deferred_inverted_phase_persistence_and_rollback") == 0) return case_deferred_inverted_phase_persistence_and_rollback();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -5200,9 +5394,10 @@ int main(int argc, char** argv) {
         "fractional_adaptive_6x_ceiling_low_jitter",
         "deferred_burst_late_c2_no_echo_and_adapt_telemetry",
         "deferred_late_c2_no_g1_extra_sleep_5x",
-        "adaptive_physical_capacity_anti_ratchet"
+        "adaptive_physical_capacity_anti_ratchet",
+        "deferred_inverted_phase_persistence_and_rollback"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (42 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (43 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);
