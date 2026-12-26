@@ -41,7 +41,7 @@ Every entry links directly to its public GitHub issue and preserves the reporter
 - **Environment:** ASRock Challenger `RX 9060 XT 16 GB`, Windows 11, Adrenalin `26.12.1` WHQL, `NoExcuse-FG v1.5.9.4`.
 - **Active Backend:** `RDNA4 NATIVE [FP8]` (`DeviceRemoved=0x0`).
 - **Verified Result:** **`47 → 283 FPS` at `6×`** with `~2.54 ms` FG processing time.
-- **Field Note:** On RDNA 4 GPUs, `NoExcuse-SR v2.2.2+` automatically engages **Native FP8 passthrough** (skipping RDNA 2/3 INT8 shader patching), making it safe to install alongside `NoExcuse-FG` for Monolithic FSR 3.1 → FSR 4.1.2 upgrades and live RCAS sharpening. *(Older `NoExcuse-SR <= v2.2.1` builds should not be installed on RDNA 4.)*
+- **Field Note:** On RDNA 4 (`RX 9000`) GPUs, **do not** install `NoExcuse-SR` alongside `NoExcuse-FG` — RX 9000 already has native hardware FSR 4 via AMD Adrenalin, and users have reported issues with `NoExcuse-SR` on RDNA 4. Use only `NoExcuse-FG` with the stock game upscaler.
 
 ---
 
