@@ -470,9 +470,10 @@ static uint32_t dispatchFrameGenMfg(
                                   !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                   !hasPostHudComposite();
     const bool needAntiGhost2x  = (mult <= 2) && isAntiGhostWanted();
+    const bool needDepthGuard2x = (mult <= 2) && (isDepthAwareWanted() || isFgGuardWanted());
     const bool needDiag         = g_mfg.pacingDiagEnabled;
 
-    if ((!wantAdaptiveNow && mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needHudGuard && !needNoHudless2x && !needAntiGhost2x && !needDiag) ||
+    if ((!wantAdaptiveNow && mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needHudGuard && !needNoHudless2x && !needAntiGhost2x && !needDepthGuard2x && !needDiag) ||
         (isResetFrame && !needPsoSwap && !needNeuralScale) || !contextPtr || !cl || !out0 ||
         g_mfg.scShuttingDown.load(std::memory_order_seq_cst) ||
         g_mfg.scResizing.load(std::memory_order_seq_cst)) {
@@ -702,7 +703,9 @@ static uint32_t dispatchFrameGenMfg(
                                      !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                      !hasPostHudComposite();
         const bool wantAntiGhost2x = !adaptActiveFrame && (mult <= 2) && isAntiGhostWanted();
-        if (wantMfg || wantScale || wantPsoOv || wantGuard || wantNoHudless2x || wantAntiGhost2x || g_mfg.pacingDiagEnabled) {
+        const bool wantFused2x     = !adaptActiveFrame && (mult <= 2) &&
+                                     (isDepthAwareWanted() || isFgGuardWanted() || (wantNoHudless2x && isAntiGhostWanted()));
+        if (wantMfg || wantScale || wantPsoOv || wantGuard || wantNoHudless2x || wantAntiGhost2x || wantFused2x || g_mfg.pacingDiagEnabled) {
             if (!adaptActiveFrame) effMult = wantMfg ? mult : 2;
             slot = wantMfg ? (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS) : -1;
             if (wantMfg && slot >= 0 && ((adaptActiveFrame && adaptExtraCnt > 0) || !adaptActiveFrame) && hudFixWanted() && ensureHudRawTextures(fgDev)) {
@@ -710,7 +713,7 @@ static uint32_t dispatchFrameGenMfg(
             }
             g_mfg.activeDispatchCtx = cp;
             clHooked = ensureClVtableHookedLocked(cl);
-            if (wantMfg) ensureDevCopyHookedLocked(fgDev);
+            if (wantMfg || wantFused2x) ensureDevCopyHookedLocked(fgDev);
             readyHook = true;
         }
     }

@@ -1222,8 +1222,6 @@ static void launchDepthPrewarmAsync(ID3D12Device* dev) {
 
 static void onPrepareDispatchDepth(const void* prepDesc) {
     if (!prepDesc || !isDepthAwareWanted() || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return;
-    if (g_mfg.multiplier.load(std::memory_order_relaxed) <= 2 &&
-        g_mfg.adaptiveActive.load(std::memory_order_relaxed) == 0) return;
 
     const uint8_t* pr = (const uint8_t*)prepDesc;
     const uint64_t prepFrameId = *(const uint64_t*)(pr + 16);

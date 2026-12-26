@@ -492,12 +492,17 @@ static bool runDiagPass190Inspector(
                 const bool hasActiveMotionNow    = (seq >= 14ULL  && std::isfinite(maxFlow) && maxFlow > 0.0050f);
                 const bool corruptVal        = (badValCnt >= 1u);
                 const bool exactZeroBroken   = (rgb1Any == 0u && uiLit >= 4u);
-                // Only treat hi/mid grid diff as broken when HUDLess itself is dim/empty (rgb1Lit < 6);
+                // Only treat moderate hi/mid grid diff as broken when HUDLess itself is dim/empty (rgb1Lit < 6);
                 // a live, illuminated, frame-updating 3D HUDLess under a full-screen 2D menu/pause/map/vignette
                 // (e.g. Cyberpunk 2077 FSR 3.1 -> MLFG 4.0.2 with rgb1Lit=25/25, staleSame=3/25) must NEVER false-trip!
+                // However, if active gameplay motion (hasRealGameplayMotion && staleSame < 18) STILL yields hiCnt >= 20/25
+                // and midCnt >= 22/25 with meanAbsDiff >= 0.045, HUDLess is from an incompatible tonemap/post-process stage
+                // (e.g. OptiScaler Extended HUDFix in PoE 2: hiCnt=25/25, meanDiff=0.098), which causes pass190 earlyBypass
+                // to copy hudUi on 100% of pixels (duplicate frames / zero interpolation) -> detach it!
                 const bool mismatchBroken    = (rgb1Lit < 6u && uiLit >= 6u && (hiCnt >= 14u || midCnt >= 18u || (midCnt >= 14u && meanAbsDiff > 0.06f)));
+                const bool tonemapMismatch   = (hasRealGameplayMotion && uiLit >= 8u && staleSameCnt < 18u && hiCnt >= 20u && midCnt >= 22u && meanAbsDiff >= 0.045f);
                 const bool staleFrozenBroken = (std::isfinite(maxFlow) && maxFlow > 0.008f && uiLit >= 8u && staleSameCnt >= 23u);
-                const bool brokenHudless     = corruptVal || exactZeroBroken || mismatchBroken || staleFrozenBroken;
+                const bool brokenHudless     = corruptVal || exactZeroBroken || mismatchBroken || tonemapMismatch || staleFrozenBroken;
                 // Static/low-flow persistent exact-zero HUDLess (e.g. Cyberpunk 2077 native FSR4 where black HUDLess
                 // yields maxFlow=0.0020 while standing still or after startup): allow detaching once past the initial
                 // loading-screen grace window (seq >= 210) when presentColor is clearly illuminated (uiLit >= 10 and
@@ -512,7 +517,7 @@ static bool runDiagPass190Inspector(
                 }
                 const bool cleanHealthyHudless = hasRealGameplayMotion && !isReset &&
                                                  (rgb1Any >= 1u && uiLit >= 8u && badValCnt == 0u && staleSameCnt < 23u &&
-                                                  ((hiCnt <= 8u && midCnt <= 12u) || (rgb1Lit >= 12u && staleSameCnt < 16u)));
+                                                  ((hiCnt <= 10u && midCnt <= 14u) || (rgb1Lit >= 12u && staleSameCnt < 16u && hiCnt <= 14u)));
                 const bool motionConfirmed = (hasRealGameplayMotion || hasActiveMotionNow);
                 if (cleanHealthyHudless) {
                     // Require 3 consecutive clean samples DURING active gameplay motion (seq>=180 && maxFlow>0.0032f)
@@ -539,7 +544,8 @@ static bool runDiagPass190Inspector(
                         }
                         const char* reasonStr = exactZeroBroken ? (motionConfirmed ? "exact-zero" : "static exact-zero")
                             : (corruptVal ? "corrupt-NaN"
-                            : (staleFrozenBroken ? "stale-frozen" : "non-zero mismatch"));
+                            : (staleFrozenBroken ? "stale-frozen"
+                            : (tonemapMismatch ? "tonemap/post-process mismatch (full-screen bypass)" : "non-zero mismatch")));
                         if (g_mfg.log) {
                             g_mfg.log("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Detached broken %s HUDLess texture (rgb1Any=%u/25 uiLit=%u/25 hiCnt=%u/25 midCnt=%u/25 staleSame=%u/25 badVal=%u meanDiff=%.3f maxFlow=%.4f seq=%llu) -> switching to presentColor fallback for true MLFG interpolation!\n",
                                 reasonStr, rgb1Any, uiLit, hiCnt, midCnt, staleSameCnt, badValCnt, meanAbsDiff, maxFlow, (unsigned long long)seq);
@@ -670,18 +676,24 @@ static bool tryFusedMultiDispatch(
     EngineState::PfnClDispatch dispFn,
     EngineState::PfnClSetPSO psoFn)
 {
-    if (!cp || !ps || !cp->fgDevice || cp->multiDescInc == 0) return false;
-    if (!g_mfg.extraUavCapable || !g_mfg.curDispatchOut) return false;
+    if (!cp || !ps || !cp->fgDevice) return false;
+    if (cp->multiDescInc == 0) {
+        cp->multiDescInc = cp->fgDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    if (cp->multiDescInc == 0 || !g_mfg.curDispatchOut) return false;
     if (g_mfg.curAmdHeapCount == 0 || g_mfg.curAmdHeapCpu == 0 || g_mfg.curAmdHeapGpu == 0 || !g_mfg.curAmdRootSig) return false;
     if (g_mfg.curAmdRootTbl[0] < g_mfg.curAmdHeapGpu || g_mfg.curAmdRootTbl[1] < g_mfg.curAmdHeapGpu) return false;
     if (g_mfg.curAmdCbv[2] == 0 || g_mfg.curAmdCbv[3] == 0) return false;
 
-    const bool isAdapt = g_mfg.curDispatchAdaptive;
-    const int mult     = g_mfg.curDispatchMult;
-    const int s        = g_mfg.curDispatchSlot;
-    const int synthCnt = isAdapt ? std::clamp(g_mfg.curDispatchAdaptSynthCnt, 1, 6) : (mult - 1);
-    const int extraCnt = isAdapt ? (synthCnt - 1) : (mult - 2);
-    if ((!isAdapt && extraCnt < 1) || extraCnt < 0 || extraCnt > MAX_EXTRA_FRAMES) return false;
+    const bool isAdapt        = g_mfg.curDispatchAdaptive;
+    const int  mult           = g_mfg.curDispatchMult;
+    const bool isFused2x      = (!isAdapt && mult <= 2);
+    const bool useAdaptLayout = isAdapt || isFused2x;
+    const int  s              = g_mfg.curDispatchSlot;
+    const int  synthCnt       = isAdapt ? std::clamp(g_mfg.curDispatchAdaptSynthCnt, 1, 6) : (isFused2x ? 1 : (mult - 1));
+    const int  extraCnt       = useAdaptLayout ? (synthCnt - 1) : (mult - 2);
+    if (extraCnt > 0 && !g_mfg.extraUavCapable) return false;
+    if ((!useAdaptLayout && extraCnt < 1) || extraCnt < 0 || extraCnt > MAX_EXTRA_FRAMES) return false;
     if (extraCnt > 0 && (s < 0 || s >= RING_SLOTS)) return false;
     for (int e = 0; e < extraCnt; ++e) {
         if (!g_mfg.extraRing[s][e]) return false;
@@ -733,7 +745,7 @@ static bool tryFusedMultiDispatch(
 
     const bool wantDepth   = isDepthAwareWanted();
     const bool wantFgGuard = isFgGuardWanted();
-    const EngineState::Pass190PsoId multiId = isAdapt
+    const EngineState::Pass190PsoId multiId = useAdaptLayout
         ? (wantFgGuard ? EngineState::PSO_ADAPT_D : (wantDepth ? EngineState::PSO_ADAPT_Z : EngineState::PSO_ADAPT))
         : (wantFgGuard
             ? ((mult == 3) ? EngineState::PSO_MULTI_D3
@@ -746,7 +758,7 @@ static bool tryFusedMultiDispatch(
                 : ((mult == 3) ? EngineState::PSO_MULTI3
                  : (mult == 4) ? EngineState::PSO_MULTI4
                  : (mult == 5) ? EngineState::PSO_MULTI5 : EngineState::PSO_MULTI6)));
-    const EngineState::Pass190PsoId cleanId = isAdapt
+    const EngineState::Pass190PsoId cleanId = useAdaptLayout
         ? (wantFgGuard ? EngineState::PSO_ADAPT_CLEAN_D : (wantDepth ? EngineState::PSO_ADAPT_CLEAN_Z : EngineState::PSO_ADAPT_CLEAN))
         : (wantFgGuard
             ? ((mult == 3) ? EngineState::PSO_MULTI_CLEAN_D3
@@ -891,11 +903,11 @@ static bool tryFusedMultiDispatch(
     // 4. Bind fused pass190_multi / pass190_adaptive pipeline & execute ONE SINGLE DISPATCH!
     //    b2[0]: bit 0=writeHudRaw, bit 1=forceNoHudless, bit 2=depthValid, bit 3=antiGhost, bit 4=isAdaptive
     //    b2[1]: numOutsDyn (1..6), b2[2..7]: float t[0..5]
-    const uint32_t multiFlags = (fuseHudRaw ? 1u : 0u) | (noHudlessNow ? 2u : 0u) | (depthReady ? 4u : 0u) | (isAntiGhostWanted() ? 8u : 0u) | (isAdapt ? 16u : 0u);
+    const uint32_t multiFlags = (fuseHudRaw ? 1u : 0u) | (noHudlessNow ? 2u : 0u) | (depthReady ? 4u : 0u) | (isAntiGhostWanted() ? 8u : 0u) | (useAdaptLayout ? 16u : 0u);
     uint32_t multiConsts[8] = { multiFlags, (uint32_t)synthCnt, 0u, 0u, 0u, 0u, 0u, 0u };
-    if (isAdapt) {
+    if (useAdaptLayout) {
         for (int k = 0; k < 6; ++k) {
-            float tv = (k < synthCnt) ? std::clamp(g_mfg.curDispatchAdaptT[k], 0.01f, 0.99f) : 0.5f;
+            float tv = (isAdapt && k < synthCnt) ? std::clamp(g_mfg.curDispatchAdaptT[k], 0.01f, 0.99f) : 0.5f;
             memcpy(&multiConsts[2 + k], &tv, sizeof(float));
         }
     }
@@ -959,9 +971,9 @@ static bool tryFusedMultiDispatch(
     if (!g_mfg.multiDispatchLogged && g_mfg.log) {
         g_mfg.multiDispatchLogged = true;
         g_mfg.log("[RDNA-MLFG] MFG: Fused 1-dispatch pass190_multi ACTIVE (%dX -> %d frames, ZERO CopyResource, clean=%d, hudRawFused=%d, t7=%d)\n",
-            mult, mult - 1, useCleanPso ? 1 : 0, fuseHudRaw ? 1 : 0, hasT7 ? 1 : 0);
+            mult, synthCnt, useCleanPso ? 1 : 0, fuseHudRaw ? 1 : 0, hasT7 ? 1 : 0);
     }
-    g_mfg.dispatchedExtra = true;
+    if (!isFused2x) g_mfg.dispatchedExtra = true;
     return true;
 }
 
@@ -991,22 +1003,29 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
                                       !hasPostHudComposite();
             auto psoFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetPSO.load(std::memory_order_acquire)
                                           : g_mfg.origSetPSO.load(std::memory_order_relaxed);
+            ID3D12PipelineState* psoBase2x = (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled)
+                ? cp->hotSwap.psoPass190Scaled : ps->psoStock190;
+            // Route 2X through fused 1-dispatch adaptive pipeline (synthCnt=1, extraCnt=0, ZERO extraRing/VRAM)
+            // whenever Depth-Aware, Halo Guard (FgGuard), or HUDLess=NO + Anti-Ghost is enabled!
+            const bool wantFused2x = isDepthAwareWanted() || isFgGuardWanted() || (noHudlessNow && isAntiGhostWanted());
+            if (wantFused2x && tryFusedMultiDispatch(cl, cp, ps, psoBase2x, gx, gy, gz, matchedOv, dispFn, psoFn)) {
+                return;
+            }
             ID3D12PipelineState* psoT50 = nullptr;
             if (noHudlessNow) {
                 psoT50 = getOrCreatePso(cp, ps, EngineState::PSO_T50_CUSTOM);
-                if (!psoT50) psoT50 = (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled)
-                    ? cp->hotSwap.psoPass190Scaled : ps->psoStock190;
+                if (!psoT50) psoT50 = psoBase2x;
             } else if (isAntiGhostWanted()) {
                 psoT50 = getOrCreatePso(cp, ps, EngineState::PSO_T50_ANTIGHOST);
-                if (!psoT50) psoT50 = (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled)
-                    ? cp->hotSwap.psoPass190Scaled : ps->psoStock190;
-            } else if (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled) {
-                psoT50 = cp->hotSwap.psoPass190Scaled;
+                if (!psoT50) psoT50 = psoBase2x;
             } else {
-                psoT50 = ps->psoStock190;
+                psoT50 = psoBase2x;
             }
             if (psoT50 && psoT50 != g_mfg.curClPso) {
                 psoFn(cl, psoT50);
+            }
+            if (cp && cp->fgDevice && cp->multiDescInc == 0) {
+                cp->multiDescInc = cp->fgDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
             if ((g_mfg.pacingDiagEnabled || (!g_mfg.hudlessGuardChecked && g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                              !g_mfg.autoDisableHudless.load(std::memory_order_relaxed))) &&
