@@ -192,6 +192,7 @@ struct UiHitMap {
     UiRect   mfgPill[6];   // 0=DFG, 1=2X, 2=3X, 3=4X, 4=5X, 5=6X
     UiRect   vrrRow;
     UiRect   dfgRow;
+    UiRect   dfgModePill;  // Right-side Adapt / Tier toggle pill on Auto row
     UiRect   modePill[3];  // 0=100%, 1=75%, 2=50%
     UiRect   depthRow;     // Depth-Aware Z-Occ toggle (cheap)
     UiRect   fgGuardRow;   // FG Guard / Head Protection toggle
@@ -242,6 +243,8 @@ struct ModernRenderParams {
     int   vrrOutInt = 139;
     bool  dfgAuto = true;
     int   dfgTargetFps = 180;
+    bool  dfgAdaptive = true;
+    float adaptiveRatio = 0.0f;
     bool  depthAware = false;   // false=v1.5.6 default, true=Z-buffer depth occlusion (cheap)
     bool  fgGuard = false;      // false=v1.5.6 default, true=bidirectional head/whip protection
     bool  antiGhost = false;    // false=off (0.00ms), true=opt-in 2X-6X rotor/hair anti-ghosting
@@ -1041,19 +1044,21 @@ public:
                 float dAlpha = mfgAutoActive ? 1.0f : ((p.selectedRow == 2) ? 0.72f : 0.48f);
                 drawText(fBody, ctrlX + 42, ry + 6, dTxt, dCol, dAlpha);
 
-                // Compact state pill on right side of Auto row: bright "AUTO" when MFG=Auto, muted "Manual" when fixed 2x-6x
-                const char* stLbl = mfgAutoActive ? "Auto" : "Off";
+                // Compact clickable mode pill on right side of Auto row: "Adapt" (fractional) <-> "Tier" (2x-6x) when MFG=Auto, "Off" when fixed
+                const char* stLbl = mfgAutoActive ? (p.dfgAdaptive ? "Adapt" : "Tier") : "Off";
                 const int stW = fMicro.measureWidth(stLbl) + 14;
                 const int stX1 = ctrlRight - 2;
                 const int stX0 = stX1 - stW;
                 const int stY0 = ry + 6;
                 const int stY1 = ry + rowH - 6;
                 if (mfgAutoActive) {
-                    UiColor stFill = UiColor::lerp(pillBg, autoAcc, 0.32f);
+                    hitMap.dfgModePill = {stX0 - 4, ry, stX1 + 2, ry + rowH};
+                    UiColor stFill = UiColor::lerp(pillBg, autoAcc, p.dfgAdaptive ? 0.36f : 0.22f);
                     fillRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 5.0f, stFill, stFill.mul(0.84f), 0.96f);
                     strokeRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 5.0f, 1.0f, autoAcc, autoAcc.mul(0.72f), 0.90f);
                     drawText(fMicro, stX0 + 7, stY0 + 2, stLbl, txtMain, 1.0f);
                 } else {
+                    hitMap.dfgModePill = {};
                     fillRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 5.0f, trackBg, trackBg, 0.65f);
                     strokeRoundedRect((float)stX0, (float)stY0, (float)stX1, (float)stY1, 5.0f, 1.0f, cardRim, cardRim, 0.45f);
                     drawText(fMicro, stX0 + 7, stY0 + 2, stLbl, txtDim, 0.65f);
@@ -1518,8 +1523,9 @@ public:
         }
 
         // Dynamic live telemetry overlay (drawn cleanly on top of the static telemetry containers!)
+        const bool isAdaptLive = (p.fgActive && p.selectedMode == 0 && p.dfgAdaptive && p.adaptiveRatio >= 1.0f);
         const float realMult = (p.fgActive && p.baseFps > 1.0f && p.outFps > 1.0f) ? (p.outFps / p.baseFps) : 0.0f;
-        const bool multDegraded = (p.fgActive && p.activeMult >= 2 && p.baseFps > 5.0f && realMult < ((float)p.activeMult * 0.80f));
+        const bool multDegraded = (!isAdaptLive && p.fgActive && p.activeMult >= 2 && p.baseFps > 5.0f && realMult < ((float)p.activeMult * 0.80f));
         const UiColor multCol = multDegraded ? UiColor::rgb(252, 108, 92) : acc;
         const char* hudTxt = hudStatusShort(p.hudStatus);
         const UiColor hudCol = hudStatusColor(p.hudStatus, txtDim, ta);
@@ -1540,7 +1546,8 @@ public:
             hitMap.multBadge = {};
             if (p.fgActive) {
                 char multBadge[24];
-                if (realMult > 0.05f) snprintf(multBadge, sizeof(multBadge), "%.2f\x02 / %d\x02", realMult, p.activeMult);
+                if (isAdaptLive)       snprintf(multBadge, sizeof(multBadge), "%.2f\x02", p.adaptiveRatio);
+                else if (realMult > 0.05f) snprintf(multBadge, sizeof(multBadge), "%.2f\x02 / %d\x02", realMult, p.activeMult);
                 else                  snprintf(multBadge, sizeof(multBadge), "%d\x02", p.activeMult);
                 int mw = fBold.measureWidth(multBadge) + 18;
                 // Multiplier pill stays 100% synced to the active theme accent (warning red only if degraded)!
@@ -1552,8 +1559,8 @@ public:
                 fillRoundedRect((float)(badgeR - mw), (float)badgeY0, (float)badgeR, (float)badgeY1, 6.5f, bTop, bBot, 0.98f);
                 strokeRoundedRect((float)(badgeR - mw), (float)badgeY0, (float)badgeR, (float)badgeY1, 6.5f, 1.0f, UiColor::lerp(acc, UiColor::rgb(255,255,255), 0.40f), acc, 0.85f);
                 drawText(fBold, badgeR - mw + 9, badgeY0 + 2, multBadge, UiColor::rgb(255, 255, 255), 1.0f);
-                if (realMult > 0.05f) {
-                    const char* effCap = "EFF / SET";
+                if (isAdaptLive || realMult > 0.05f) {
+                    const char* effCap = isAdaptLive ? "ADAPTIVE" : "EFF / SET";
                     int cw = fMicro.measureWidth(effCap);
                     int capX = badgeR - mw + (mw - cw) / 2;
                     int capY = badgeY1 + 1;
@@ -2418,10 +2425,12 @@ private:
             if (p.fgActive) snprintf(mainTxt, sizeof(mainTxt), "%d\x02  \x03  %.0f \x01 %.0f FPS  \x03  %s", p.activeMult, p.baseFps, p.outFps, msBuf);
             else            snprintf(mainTxt, sizeof(mainTxt), "FG OFF  \x03  %.0f FPS", p.baseFps);
         } else if (p.fgActive) {
+            const bool isAdaptPill = (p.selectedMode == 0 && p.dfgAdaptive && p.adaptiveRatio >= 1.0f);
             const float rMult = (p.baseFps > 1.0f && p.outFps > 1.0f) ? (p.outFps / p.baseFps) : 0.0f;
-            const bool mWarn = (p.activeMult >= 2 && p.baseFps > 5.0f && rMult < ((float)p.activeMult * 0.80f));
+            const bool mWarn = (!isAdaptPill && p.activeMult >= 2 && p.baseFps > 5.0f && rMult < ((float)p.activeMult * 0.80f));
             if (mWarn) badgeFill = UiColor::rgb(196, 48, 48);
-            if (p.selectedMode == 0) snprintf(badge, sizeof(badge), "Auto %d\x02", p.activeMult);
+            if (isAdaptPill)         snprintf(badge, sizeof(badge), "Adapt %.2f\x02", p.adaptiveRatio);
+            else if (p.selectedMode == 0) snprintf(badge, sizeof(badge), "Auto %d\x02", p.activeMult);
             else                     snprintf(badge, sizeof(badge), "%d\x02", p.activeMult);
             if (rMult > 0.05f)
                 snprintf(mainTxt, sizeof(mainTxt), "%.0f \x01 %.0f (%.2f\x02)  \x03  %s  \x03  %s", p.baseFps, p.outFps, rMult, msBuf, hudStatusShort(p.hudStatus));

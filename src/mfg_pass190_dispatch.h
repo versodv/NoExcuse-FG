@@ -372,7 +372,8 @@ static DWORD WINAPI pass190PrewarmProc(LPVOID param) {
     const int curM = g_mfg.multiplier.load(std::memory_order_acquire);
     const bool curDepth = isDepthAwareWanted();
     const bool curGuard = isFgGuardWanted();
-    EngineState::Pass190PsoId order[11] = {
+    EngineState::Pass190PsoId order[13] = {
+        EngineState::PSO_ADAPT_CLEAN,  EngineState::PSO_ADAPT,
         EngineState::PSO_MULTI_CLEAN6, EngineState::PSO_MULTI_CLEAN5,
         EngineState::PSO_MULTI_CLEAN4, EngineState::PSO_MULTI_CLEAN3,
         EngineState::PSO_MULTI6,       EngineState::PSO_MULTI5,
@@ -420,7 +421,9 @@ static DWORD WINAPI pass190PrewarmProc(LPVOID param) {
     // Gently precompile Depth-Aware (Z) and FG Guard (D) variants in the background so toggling them live
     // in the HUD menu never triggers a 100-190 ms synchronous UMD compile hitch on the render thread.
     if (!sleepCancelable(150)) return 0;
-    EngineState::Pass190PsoId optOrder[16] = {
+    EngineState::Pass190PsoId optOrder[20] = {
+        EngineState::PSO_ADAPT_CLEAN_Z,  EngineState::PSO_ADAPT_Z,
+        EngineState::PSO_ADAPT_CLEAN_D,  EngineState::PSO_ADAPT_D,
         EngineState::PSO_MULTI_CLEAN_Z3, EngineState::PSO_MULTI_CLEAN_Z4,
         EngineState::PSO_MULTI_CLEAN_Z5, EngineState::PSO_MULTI_CLEAN_Z6,
         EngineState::PSO_MULTI_Z3,       EngineState::PSO_MULTI_Z4,
@@ -664,10 +667,13 @@ static bool tryFusedMultiDispatch(
     if (g_mfg.curAmdRootTbl[0] < g_mfg.curAmdHeapGpu || g_mfg.curAmdRootTbl[1] < g_mfg.curAmdHeapGpu) return false;
     if (g_mfg.curAmdCbv[2] == 0 || g_mfg.curAmdCbv[3] == 0) return false;
 
-    const int mult = g_mfg.curDispatchMult;
-    const int s    = g_mfg.curDispatchSlot;
-    const int extraCnt = mult - 2;
-    if (extraCnt < 1 || extraCnt > MAX_EXTRA_FRAMES || s < 0 || s >= RING_SLOTS) return false;
+    const bool isAdapt = g_mfg.curDispatchAdaptive;
+    const int mult     = g_mfg.curDispatchMult;
+    const int s        = g_mfg.curDispatchSlot;
+    const int synthCnt = isAdapt ? std::clamp(g_mfg.curDispatchAdaptSynthCnt, 1, 6) : (mult - 1);
+    const int extraCnt = isAdapt ? (synthCnt - 1) : (mult - 2);
+    if ((!isAdapt && extraCnt < 1) || extraCnt < 0 || extraCnt > MAX_EXTRA_FRAMES) return false;
+    if (extraCnt > 0 && (s < 0 || s >= RING_SLOTS)) return false;
     for (int e = 0; e < extraCnt; ++e) {
         if (!g_mfg.extraRing[s][e]) return false;
     }
@@ -718,28 +724,32 @@ static bool tryFusedMultiDispatch(
 
     const bool wantDepth   = isDepthAwareWanted();
     const bool wantFgGuard = isFgGuardWanted();
-    const EngineState::Pass190PsoId multiId = wantFgGuard
-        ? ((mult == 3) ? EngineState::PSO_MULTI_D3
-         : (mult == 4) ? EngineState::PSO_MULTI_D4
-         : (mult == 5) ? EngineState::PSO_MULTI_D5 : EngineState::PSO_MULTI_D6)
-        : (wantDepth
-            ? ((mult == 3) ? EngineState::PSO_MULTI_Z3
-             : (mult == 4) ? EngineState::PSO_MULTI_Z4
-             : (mult == 5) ? EngineState::PSO_MULTI_Z5 : EngineState::PSO_MULTI_Z6)
-            : ((mult == 3) ? EngineState::PSO_MULTI3
-             : (mult == 4) ? EngineState::PSO_MULTI4
-             : (mult == 5) ? EngineState::PSO_MULTI5 : EngineState::PSO_MULTI6));
-    const EngineState::Pass190PsoId cleanId = wantFgGuard
-        ? ((mult == 3) ? EngineState::PSO_MULTI_CLEAN_D3
-         : (mult == 4) ? EngineState::PSO_MULTI_CLEAN_D4
-         : (mult == 5) ? EngineState::PSO_MULTI_CLEAN_D5 : EngineState::PSO_MULTI_CLEAN_D6)
-        : (wantDepth
-            ? ((mult == 3) ? EngineState::PSO_MULTI_CLEAN_Z3
-             : (mult == 4) ? EngineState::PSO_MULTI_CLEAN_Z4
-             : (mult == 5) ? EngineState::PSO_MULTI_CLEAN_Z5 : EngineState::PSO_MULTI_CLEAN_Z6)
-            : ((mult == 3) ? EngineState::PSO_MULTI_CLEAN3
-             : (mult == 4) ? EngineState::PSO_MULTI_CLEAN4
-             : (mult == 5) ? EngineState::PSO_MULTI_CLEAN5 : EngineState::PSO_MULTI_CLEAN6));
+    const EngineState::Pass190PsoId multiId = isAdapt
+        ? (wantFgGuard ? EngineState::PSO_ADAPT_D : (wantDepth ? EngineState::PSO_ADAPT_Z : EngineState::PSO_ADAPT))
+        : (wantFgGuard
+            ? ((mult == 3) ? EngineState::PSO_MULTI_D3
+             : (mult == 4) ? EngineState::PSO_MULTI_D4
+             : (mult == 5) ? EngineState::PSO_MULTI_D5 : EngineState::PSO_MULTI_D6)
+            : (wantDepth
+                ? ((mult == 3) ? EngineState::PSO_MULTI_Z3
+                 : (mult == 4) ? EngineState::PSO_MULTI_Z4
+                 : (mult == 5) ? EngineState::PSO_MULTI_Z5 : EngineState::PSO_MULTI_Z6)
+                : ((mult == 3) ? EngineState::PSO_MULTI3
+                 : (mult == 4) ? EngineState::PSO_MULTI4
+                 : (mult == 5) ? EngineState::PSO_MULTI5 : EngineState::PSO_MULTI6)));
+    const EngineState::Pass190PsoId cleanId = isAdapt
+        ? (wantFgGuard ? EngineState::PSO_ADAPT_CLEAN_D : (wantDepth ? EngineState::PSO_ADAPT_CLEAN_Z : EngineState::PSO_ADAPT_CLEAN))
+        : (wantFgGuard
+            ? ((mult == 3) ? EngineState::PSO_MULTI_CLEAN_D3
+             : (mult == 4) ? EngineState::PSO_MULTI_CLEAN_D4
+             : (mult == 5) ? EngineState::PSO_MULTI_CLEAN_D5 : EngineState::PSO_MULTI_CLEAN_D6)
+            : (wantDepth
+                ? ((mult == 3) ? EngineState::PSO_MULTI_CLEAN_Z3
+                 : (mult == 4) ? EngineState::PSO_MULTI_CLEAN_Z4
+                 : (mult == 5) ? EngineState::PSO_MULTI_CLEAN_Z5 : EngineState::PSO_MULTI_CLEAN_Z6)
+                : ((mult == 3) ? EngineState::PSO_MULTI_CLEAN3
+                 : (mult == 4) ? EngineState::PSO_MULTI_CLEAN4
+                 : (mult == 5) ? EngineState::PSO_MULTI_CLEAN5 : EngineState::PSO_MULTI_CLEAN6)));
     ID3D12PipelineState* activeMultiPso = nullptr;
     bool useCleanPso = false;
     if (!noHudlessNow) {
@@ -757,9 +767,10 @@ static bool tryFusedMultiDispatch(
     const UINT64 sliceGpu = cp->multiHeap->GetGPUDescriptorHandleForHeapStart().ptr + (UINT64)(sliceIdx * 20u) * inc;
 
     // 1. Copy u0 (ScratchBuffer) & t1..t7 directly from AMD's non-shader-visible CPU heap into our shader-visible slice!
+    //    Slice layout (20 descriptors): [0..8] = u0..u8, [9..15] = t1..t7, [16..17] = t8..t9
     copyFn(cp->fgDevice, 1, {sliceCpu + 0u * inc}, {capU0}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     for (int k = 0; k < 7; ++k) {
-        copyFn(cp->fgDevice, 1, {sliceCpu + (SIZE_T)(8 + k) * inc}, {capT[k]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        copyFn(cp->fgDevice, 1, {sliceCpu + (SIZE_T)(9 + k) * inc}, {capT[k]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
 
     // 1b. Bind t8 (depth0 = Frame 0 log2(z)) & t9 (depth1 = Frame 1 log2(z)) when Depth-Aware Z-buffer is ready!
@@ -799,8 +810,8 @@ static bool tryFusedMultiDispatch(
             dsv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             dsv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             dsv.Texture2D.MipLevels = 1;
-            cp->fgDevice->CreateShaderResourceView(g_mfg.depthRing[s0], &dsv, {sliceCpu + 15u * inc});
-            cp->fgDevice->CreateShaderResourceView(g_mfg.depthRing[s1], &dsv, {sliceCpu + 16u * inc});
+            cp->fgDevice->CreateShaderResourceView(g_mfg.depthRing[s0], &dsv, {sliceCpu + 16u * inc});
+            cp->fgDevice->CreateShaderResourceView(g_mfg.depthRing[s1], &dsv, {sliceCpu + 17u * inc});
             depthReady = true;
             if (!g_mfg.depthMultiLogged && g_mfg.log) {
                 g_mfg.depthMultiLogged = true;
@@ -809,11 +820,11 @@ static bool tryFusedMultiDispatch(
         }
     }
     if (!depthReady) {
-        copyFn(cp->fgDevice, 1, {sliceCpu + 15u * inc}, {capT[1]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         copyFn(cp->fgDevice, 1, {sliceCpu + 16u * inc}, {capT[1]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        copyFn(cp->fgDevice, 1, {sliceCpu + 17u * inc}, {capT[1]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
 
-    // 2. Create UAVs u1 (out0), u2..u5 (extraRing[s][0..3]), u6 (curHudRaw or dummy out0), u7 (ghostMaskBuf)
+    // 2. Create UAVs u1 (out0), u2..u5 (extraRing[s][0..3]), u6 (curHudRaw or dummy out0), u7 (ghostMaskBuf), u8 (extraRing[s][4] or dummy out0)
     D3D12_UNORDERED_ACCESS_VIEW_DESC uavOut = {};
     uavOut.Format = hudFixStripSrgb(g_mfg.curDispatchOut->GetDesc().Format);
     uavOut.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -822,9 +833,9 @@ static bool tryFusedMultiDispatch(
     D3D12_UNORDERED_ACCESS_VIEW_DESC uavEx = {};
     uavEx.Format = hudFixStripSrgb(g_mfg.extraFmt);
     uavEx.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    for (int e = 0; e < MAX_EXTRA_FRAMES; ++e) {
-        ID3D12Resource* res = (e < extraCnt) ? g_mfg.extraRing[s][e] : g_mfg.curDispatchOut;
-        const D3D12_UNORDERED_ACCESS_VIEW_DESC* vd = (e < extraCnt) ? &uavEx : &uavOut;
+    for (int e = 0; e < 4; ++e) {
+        ID3D12Resource* res = (e < extraCnt && s >= 0) ? g_mfg.extraRing[s][e] : g_mfg.curDispatchOut;
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* vd = (e < extraCnt && s >= 0) ? &uavEx : &uavOut;
         cp->fgDevice->CreateUnorderedAccessView(res, nullptr, vd, {sliceCpu + (SIZE_T)(2 + e) * inc});
     }
     const bool fuseHudRaw = (g_mfg.curHudRaw != nullptr && g_mfg.hudRawUavCapable);
@@ -841,6 +852,11 @@ static bool tryFusedMultiDispatch(
         cp->fgDevice->CreateUnorderedAccessView(cp->ghostMaskBuf, nullptr, &uavGm, {sliceCpu + 7u * inc});
     } else {
         copyFn(cp->fgDevice, 1, {sliceCpu + 7u * inc}, {capU0}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    {
+        ID3D12Resource* res5 = (extraCnt >= 5 && s >= 0 && g_mfg.extraRing[s][4]) ? g_mfg.extraRing[s][4] : g_mfg.curDispatchOut;
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* vd5 = (extraCnt >= 5 && s >= 0 && g_mfg.extraRing[s][4]) ? &uavEx : &uavOut;
+        cp->fgDevice->CreateUnorderedAccessView(res5, nullptr, vd5, {sliceCpu + 8u * inc});
     }
 
     auto setHeapsFn   = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetHeaps.load(std::memory_order_acquire)   : g_mfg.origSetHeaps.load(std::memory_order_relaxed);
@@ -861,20 +877,28 @@ static bool tryFusedMultiDispatch(
         bIn[nB++].Transition = {g_mfg.curHudRaw, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
     }
-    cl->ResourceBarrier(nB, bIn);
+    if (nB > 0) cl->ResourceBarrier(nB, bIn);
 
-    // 4. Bind fused pass190_multi pipeline & execute ONE SINGLE DISPATCH for all N-1 frames!
-    //    b2 bit 0 = writeHudRaw, bit 1 = forceNoHudless, bit 2 = depthValid (t8/t9 linear log2(z)), bit 3 = antiGhost
-    const uint32_t multiFlags = (fuseHudRaw ? 1u : 0u) | (noHudlessNow ? 2u : 0u) | (depthReady ? 4u : 0u) | (isAntiGhostWanted() ? 8u : 0u);
+    // 4. Bind fused pass190_multi / pass190_adaptive pipeline & execute ONE SINGLE DISPATCH!
+    //    b2[0]: bit 0=writeHudRaw, bit 1=forceNoHudless, bit 2=depthValid, bit 3=antiGhost, bit 4=isAdaptive
+    //    b2[1]: numOutsDyn (1..6), b2[2..7]: float t[0..5]
+    const uint32_t multiFlags = (fuseHudRaw ? 1u : 0u) | (noHudlessNow ? 2u : 0u) | (depthReady ? 4u : 0u) | (isAntiGhostWanted() ? 8u : 0u) | (isAdapt ? 16u : 0u);
+    uint32_t multiConsts[8] = { multiFlags, (uint32_t)synthCnt, 0u, 0u, 0u, 0u, 0u, 0u };
+    if (isAdapt) {
+        for (int k = 0; k < 6; ++k) {
+            float tv = (k < synthCnt) ? std::clamp(g_mfg.curDispatchAdaptT[k], 0.01f, 0.99f) : 0.5f;
+            memcpy(&multiConsts[2 + k], &tv, sizeof(float));
+        }
+    }
     ID3D12DescriptorHeap* myHeaps[1] = { cp->multiHeap };
     setHeapsFn(cl, 1, myHeaps);
     setRootSigFn(cl, cp->multiRootSig);
     psoFn(cl, activeMultiPso);
     setRootTblFn(cl, 0, {sliceGpu});
-    setRootTblFn(cl, 1, {sliceGpu + 8ULL * inc});
+    setRootTblFn(cl, 1, {sliceGpu + 9ULL * inc});
     cbvFn(cl, 2, g_mfg.curAmdCbv[2]);
     cbvFn(cl, 3, g_mfg.curAmdCbv[3]);
-    cl->SetComputeRoot32BitConstant(4, multiFlags, 0);
+    cl->SetComputeRoot32BitConstants(4, 8, multiConsts, 0);
     dispFn(cl, gx, gy, gz);
 
     // 4b. Dedicated No-HUDLess UI/Ghost/Dialogue/Wipe post-pass: runs ONLY when HUDLess=NO AND presentCallback=NO
@@ -886,24 +910,29 @@ static bool tryFusedMultiDispatch(
             uavBar.UAV.pResource = nullptr;
             cl->ResourceBarrier(1, &uavBar);
             psoFn(cl, noHudPostPso);
-            cl->SetComputeRoot32BitConstant(4, multiFlags | (uint32_t(mult) << 8u), 0);
+            uint32_t postConsts[8];
+            memcpy(postConsts, multiConsts, sizeof(postConsts));
+            postConsts[0] = multiFlags | (uint32_t(std::clamp(mult, 3, 6)) << 8u);
+            cl->SetComputeRoot32BitConstants(4, 8, postConsts, 0);
             dispFn(cl, gx, gy, gz);
         }
     }
 
     if (g_mfg.pacingDiagEnabled || (!g_mfg.hudlessGuardChecked && hasT7 && !g_mfg.autoDisableHudless.load(std::memory_order_relaxed))) {
-        runDiagPass190Inspector(cp->fgDevice, cl, {sliceGpu + 8ULL * inc}, g_mfg.curAmdCbv[2],
+        runDiagPass190Inspector(cp->fgDevice, cl, {sliceGpu + 9ULL * inc}, g_mfg.curAmdCbv[2],
             setRootSigFn, psoFn, setRootTblFn, cbvFn, dispFn);
     }
 
     // 5. Batch transition extraRing (+ curHudRaw if fused): UNORDERED_ACCESS -> COMMON
-    D3D12_RESOURCE_BARRIER bOut[MAX_EXTRA_FRAMES + 1] = {};
-    for (UINT i = 0; i < nB; ++i) {
-        bOut[i] = bIn[i];
-        bOut[i].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        bOut[i].Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+    if (nB > 0) {
+        D3D12_RESOURCE_BARRIER bOut[MAX_EXTRA_FRAMES + 1] = {};
+        for (UINT i = 0; i < nB; ++i) {
+            bOut[i] = bIn[i];
+            bOut[i].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            bOut[i].Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+        }
+        cl->ResourceBarrier(nB, bOut);
     }
-    cl->ResourceBarrier(nB, bOut);
 
     if (g_mfg.curHudRaw && !fuseHudRaw) {
         copyOutToExtra(cl, g_mfg.curHudRaw);
@@ -948,7 +977,7 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
         EngineState::Pass190Set* ps = nullptr;
         if (cp && cp->set4k.psoStock190 && g_mfg.curClPso == cp->set4k.psoStock190)      ps = &cp->set4k;
         else if (cp && cp->set8k.psoStock190 && g_mfg.curClPso == cp->set8k.psoStock190) ps = &cp->set8k;
-        if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult <= 2) {
+        if (ps && g_mfg.curDispatchOut && !g_mfg.curDispatchAdaptive && g_mfg.curDispatchMult <= 2) {
             const bool noHudlessNow = !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                       !g_mfg.hasPresentCb.load(std::memory_order_acquire) &&
                                       !g_mfg.larpPostHudActive;
@@ -994,7 +1023,7 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
             dispFn(cl, gx, gy, gz);
             return;
         }
-        if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult >= 3) {
+        if (ps && g_mfg.curDispatchOut && (g_mfg.curDispatchMult >= 3 || (g_mfg.curDispatchAdaptive && g_mfg.curDispatchAdaptSynthCnt >= 1))) {
             auto psoFn = (matchedOv >= 0)
                 ? g_mfg.clVtOverrides[matchedOv].origSetPSO.load(std::memory_order_acquire)
                 : g_mfg.origSetPSO.load(std::memory_order_relaxed);

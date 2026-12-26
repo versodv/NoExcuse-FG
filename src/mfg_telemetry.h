@@ -795,12 +795,17 @@ public:
     void recordBaseFrame(
         bool fgOn, int selectedMode, int activeMult,
         float baseDtMs, float cpuMs, float gpuUtilPct, float vrrWaitMs, UINT syncInterval,
-        int qcMode = 0, int qcPath = 0, bool qcActive = false, float qcSleepMs = 0.0f, float qcPxyMs = -1.0f)
+        int qcMode = 0, int qcPath = 0, bool qcActive = false, float qcSleepMs = 0.0f, float qcPxyMs = -1.0f,
+        float liveAdaptRatio = 0.0f)
     {
         if (!telemetryEnabled.load(std::memory_order_relaxed)) return;
         drainOutRing();
         const uint64_t nowTick = GetTickCount64();
         pollVram(nowTick, false);
+
+        const bool useAdaptRatio = fgOn && (selectedMode == 0) && (liveAdaptRatio >= 1.0f);
+        const float effRatio     = useAdaptRatio ? std::clamp(liveAdaptRatio, 1.0f, 6.0f) : (float)std::max(1, activeMult);
+        const int   effMultInt   = useAdaptRatio ? std::clamp((int)std::lround(effRatio), 1, 6) : activeMult;
 
         const int bucket = resolveBucket(fgOn, selectedMode, activeMult);
         const float mlfgMs = fgOn ? gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed) : 0.0f;
@@ -818,7 +823,7 @@ public:
                                            qcMode, qcPath, qcActive, qcSleepMs, qcPxyMs);
 
             if (baseDtMs > 0.25f && baseDtMs < 500.0f) {
-                recentBase.push_back({ nowTick, bucket, fgOn ? activeMult : 1, baseDtMs, cpuMs, mlfgMs, gpuUtilPct, vramMB });
+                recentBase.push_back({ nowTick, bucket, fgOn ? effMultInt : 1, baseDtMs, cpuMs, mlfgMs, gpuUtilPct, vramMB });
                 while (recentBase.size() > 3600 || (!recentBase.empty() && (nowTick - recentBase.front().tickMs) > 30000ULL)) {
                     recentBase.pop_front();
                 }
@@ -834,9 +839,9 @@ public:
                     double elMs = (qpcFreq > 0) ? (1000.0 * double(nowQ.QuadPart - benchStartQpc) / double(qpcFreq)) : 0.0;
                     float gpuEst = (gpuUtilPct > 1.0f) ? (baseDtMs * (gpuUtilPct * 0.01f)) : 0.0f;
                     manualRows.push_back({
-                        elMs, bucket, fgOn ? activeMult : 1,
+                        elMs, bucket, fgOn ? effMultInt : 1,
                         (bucket == BUCKET_FG_OFF) ? 100 : scalePctVal(sc),
-                        baseDtMs, fgOn ? (baseDtMs / (float)std::max(1, activeMult)) : baseDtMs,
+                        baseDtMs, fgOn ? (baseDtMs / effRatio) : baseDtMs,
                         cpuMs, gpuEst, mlfgMs, gpuUtilPct, vramMB, budgetMB,
                         prof.renderW, prof.renderH, prof.displayW, prof.displayH,
                         qcMode, qcActive ? 1 : 0, qcSleepMs, (qcPxyMs >= 0.0f) ? qcPxyMs : 0.0f
@@ -1041,7 +1046,7 @@ public:
     bool triggerCollectLogSnapshot(
         int selectedMode, int activeMult, bool fgActive,
         int vrrMode, int effHz, int manualHz, bool dfgAuto, int dfgTargetFps,
-        const CollectDiagSnapshot& diag)
+        const CollectDiagSnapshot& diag, float liveAdaptRatio = 0.0f, bool dfgAdaptive = false)
     {
         if (!telemetryEnabled.load(std::memory_order_relaxed)) return false;
         bool expected = false;
@@ -1064,24 +1069,28 @@ public:
             int                 effHz = 144;
             int                 manualHz = 144;
             bool                dfgAuto = true;
+            bool                dfgAdaptive = false;
             int                 dfgTargetFps = 180;
+            float               liveAdaptRatio = 0.0f;
             uint64_t            snapTick = 0;
             std::vector<RecentBaseSample> baseSamples;
             std::vector<RecentOutSample>  outSamples;
         };
 
         CollectPayload* pl = new CollectPayload();
-        pl->engine       = this;
-        pl->diag         = diag;
-        pl->selectedMode = selectedMode;
-        pl->activeMult   = activeMult;
-        pl->fgActive     = fgActive;
-        pl->vrrMode      = vrrMode;
-        pl->effHz        = effHz;
-        pl->manualHz     = manualHz;
-        pl->dfgAuto      = dfgAuto;
-        pl->dfgTargetFps = dfgTargetFps;
-        pl->snapTick     = GetTickCount64();
+        pl->engine         = this;
+        pl->diag           = diag;
+        pl->selectedMode   = selectedMode;
+        pl->activeMult     = activeMult;
+        pl->fgActive       = fgActive;
+        pl->vrrMode        = vrrMode;
+        pl->effHz          = effHz;
+        pl->manualHz       = manualHz;
+        pl->dfgAuto        = dfgAuto;
+        pl->dfgAdaptive    = dfgAdaptive;
+        pl->dfgTargetFps   = dfgTargetFps;
+        pl->liveAdaptRatio = liveAdaptRatio;
+        pl->snapTick       = GetTickCount64();
 
         {
             std::lock_guard<std::mutex> lk(mtx);
@@ -1259,10 +1268,15 @@ public:
             snprintf(buf, sizeof(buf), "  System          : %s (%uT) | RAM %.1f GB | %s\n",
                 p->prof.cpuName.empty() ? "Unknown" : p->prof.cpuName.c_str(),
                 p->prof.cpuThreads, (double)p->prof.ramTotalMB / 1024.0, p->prof.osVersion.c_str()); doc += buf;
-            snprintf(buf, sizeof(buf), "  Active Mode     : %s (liveMult=%dx, fgActive=%s)\n",
-                modeLabel, p->activeMult, p->fgActive ? "ON" : "OFF"); doc += buf;
-            snprintf(buf, sizeof(buf), "  VRR / DFG Config: VRR=%s (eff=%dHz, man=%dHz, cap=%.1f FPS) | DfgAuto=%d DfgTarget=%d\n",
-                vrrLabel, p->effHz, p->manualHz, vrrCeil, p->dfgAuto ? 1 : 0, p->dfgTargetFps); doc += buf;
+            if (p->selectedMode == 0 && p->dfgAdaptive && p->liveAdaptRatio >= 1.0f) {
+                snprintf(buf, sizeof(buf), "  Active Mode     : DFG-ADAPT (ratio=%.2fx, K=%d, fgActive=%s)\n",
+                    p->liveAdaptRatio, std::clamp((int)std::lround(p->liveAdaptRatio), 1, 6), p->fgActive ? "ON" : "OFF"); doc += buf;
+            } else {
+                snprintf(buf, sizeof(buf), "  Active Mode     : %s (liveMult=%dx, fgActive=%s)\n",
+                    modeLabel, p->activeMult, p->fgActive ? "ON" : "OFF"); doc += buf;
+            }
+            snprintf(buf, sizeof(buf), "  VRR / DFG Config: VRR=%s (eff=%dHz, man=%dHz, cap=%.1f FPS) | DfgAuto=%d DfgAdaptive=%d DfgTarget=%d\n",
+                vrrLabel, p->effHz, p->manualHz, vrrCeil, p->dfgAuto ? 1 : 0, p->dfgAdaptive ? 1 : 0, p->dfgTargetFps); doc += buf;
             snprintf(buf, sizeof(buf), "  Resolution      : Render=%ux%u -> Display=%ux%u @ %dHz (%s, %s)\n",
                 p->prof.renderW, p->prof.renderH, p->prof.displayW, p->prof.displayH, p->prof.monitorHz,
                 formatName(p->prof.backBufferFmt, p->prof.transferFunc), hdrStr); doc += buf;

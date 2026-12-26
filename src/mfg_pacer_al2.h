@@ -349,7 +349,10 @@ static uint32_t handleAmdPacerHookImpl(
         g_mfg.pacerRingIdx = 0;
         g_mfg.pacerRingCount = 0;
         g_mfg.pacerPrevWasDeferred = false;
+        g_mfg.pacerPrevAdaptD1T = -1;
+        g_mfg.pacerPrevAdaptStepT = 0;
         g_mfg.deferredAmdDeltaTicks.store(0, std::memory_order_release);
+        g_mfg.deferredLastC2DurTicks.store(-1, std::memory_order_release);
         g_mfg.pacerLastBaseT = 0;
         g_mfg.pacerLastNetPhaseShiftT = 0;
         g_mfg.pacerDecayStreak = 0;
@@ -357,6 +360,7 @@ static uint32_t handleAmdPacerHookImpl(
         g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
         g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
         g_mfg.ema2xG0LateMs.store(0.0f, std::memory_order_relaxed);
+        g_mfg.emaAdaptR2gExcessMs.store(0.0f, std::memory_order_relaxed);
         *outDelay0 = 0;
         *outDelay1 = 0;
         g_mfg.amdBaseTicks.store(0, std::memory_order_release);
@@ -369,28 +373,39 @@ static uint32_t handleAmdPacerHookImpl(
 
     // Lock-step exact per-frame multiplier from FIFO + live FIFO depth for GPU-phase headroom check
     int mult = g_mfg.multiplier.load(std::memory_order_acquire);
+    bool isAdaptEntry = false;
+    int  adaptTotalK  = 2;
     size_t pacerFifoSize = 0;
     {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         pacerFifoSize = g_mfg.presentQueueFifo.size();
         for (const auto& e : g_mfg.presentQueueFifo) {
-            if (e.isGenerated && e.mult >= 2 && e.mult <= 6) {
-                mult = e.mult;
+            if (e.isGenerated) {
+                if (e.isAdaptive && e.totalFrames >= 1 && e.totalFrames <= 6) {
+                    isAdaptEntry = true;
+                    adaptTotalK  = (int)e.totalFrames;
+                }
+                if (e.mult >= 2 && e.mult <= 6) {
+                    mult = e.mult;
+                }
                 break;
             }
         }
     }
 
     const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
-    const double targetOut = g_mfg.activeTargetOutFps.load(std::memory_order_relaxed);
-    const bool vrrCapped = (targetOut >= 30.0);
+    const double targetOut = isAdaptEntry
+        ? g_mfg.adaptiveGoalOutFps.load(std::memory_order_relaxed)
+        : g_mfg.activeTargetOutFps.load(std::memory_order_relaxed);
+    const bool vrrCapped = !isAdaptEntry && (targetOut >= 30.0);
     const double vrrFloorMs = vrrCapped ? std::clamp((1000.0 * (double)mult) / targetOut, 3.0, 120.0) : 0.0;
     const int64_t vrrFloorTicks = (int64_t)(vrrFloorMs * qpcMs);
     const int64_t loTicks = (int64_t)(3.0 * qpcMs);
     const int64_t hiTicks = (int64_t)(125.0 * qpcMs);
 
+    const int pacerModeKey = isAdaptEntry ? 100 : mult;
     uint32_t didAmdReset = 0;
-    if (req == 1 || g_mfg.pacerLastMult != mult) {
+    if (req == 1 || g_mfg.pacerLastMult != pacerModeKey) {
         g_mfg.pacerRingIdx = 0;
         g_mfg.pacerRingCount = 0;
         g_mfg.pacerPrevQpc = 0;
@@ -398,12 +413,17 @@ static uint32_t handleAmdPacerHookImpl(
         g_mfg.pacerLastNetPhaseShiftT = 0;
         g_mfg.pacerDecayStreak = 0;
         g_mfg.pacerHitchStreak = 0;
-        g_mfg.pacerLastMult = mult;
+        g_mfg.pacerLastMult = pacerModeKey;
+        g_mfg.pacerPrevAdaptK = adaptTotalK;
+        g_mfg.pacerPrevAdaptD1T = -1;
+        g_mfg.pacerPrevAdaptStepT = 0;
         g_mfg.pacerPrevWasDeferred = false;
         g_mfg.deferredAmdDeltaTicks.store(0, std::memory_order_release);
+        g_mfg.deferredLastC2DurTicks.store(-1, std::memory_order_release);
         g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
         g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
         g_mfg.ema2xG0LateMs.store(0.0f, std::memory_order_relaxed);
+        g_mfg.emaAdaptR2gExcessMs.store(0.0f, std::memory_order_relaxed);
         if (req == 1 && halfDelta > slowHalfThresh) {
             if (pRingAndCnt) {
                 pRingAndCnt[0] = 0;
@@ -538,7 +558,95 @@ static uint32_t handleAmdPacerHookImpl(
     baseT = std::clamp(baseT, std::max(loTicks, vrrFloorTicks), hiTicks);
     g_mfg.pacerLastBaseT = baseT;
 
-    if (mult >= 2 && mult <= 6) {
+    if (isAdaptEntry && targetOut >= 30.0 && qpcMs > 0.0) {
+        // Fractional Adaptive FG: Constant T_out = 1000/targetOut clock with smooth slew-limited pacing!
+        // Smoothly slips to 6.0x uniform cadence when base FPS < targetOut / 6.0.
+        const int64_t effBaseT = (baseT * 990LL) / 1000LL;
+        const int64_t goalStepT = std::max<int64_t>(1, (int64_t)((1000.0 / targetOut) * qpcMs));
+        int64_t rawStepT = (effBaseT > goalStepT * 6LL)
+            ? std::max<int64_t>(1, effBaseT / 6LL)
+            : goalStepT;
+
+        const bool isDirectMode = g_mfg.directSwapChainMode.load(std::memory_order_relaxed);
+        const float origProxyCur = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
+        const float qcPxySlpCur  = (g_mfg.qc.activePath.load(std::memory_order_relaxed) == QC_PATH_PXY)
+            ? g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed) : 0.0f;
+        const float effProxyCur  = origProxyCur + qcPxySlpCur;
+        const float emaPxyAdapt  = isDirectMode ? 0.0f : g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed);
+        const float gpuCurAdapt  = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
+        const bool  haveGpuAdapt = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed) && (gpuCurAdapt > 1.0f);
+
+        // Gentle GPU-Phase Alignment (same safety guard as fixed 3x..6x): nudge G0 out of persistent GPU lag
+        // only when Presenter FIFO has room and origProxyPresent is non-blocking (<3.5ms).
+        int64_t phaseAddT = 0;
+        if (adaptTotalK >= 3 && !isDirectMode && pacerFifoSize <= 2u && effProxyCur < 3.5f) {
+            const double g0Lag = (double)g_mfg.emaG0GpuLagMs.load(std::memory_order_relaxed);
+            const double g1Lag = (double)g_mfg.emaG1GpuLagMs.load(std::memory_order_relaxed);
+            const double refLag = (adaptTotalK >= 4 && g1Lag > 0.05) ? std::clamp(g1Lag, 0.30, 1.00) : 0.65;
+            const double excessLag = std::max(0.0, g0Lag - refLag);
+            if (excessLag > 0.35) {
+                const double baseMsNow = (double)baseT / qpcMs;
+                const double addMs = std::min(excessLag * 0.25, std::min(0.60, baseMsNow * 0.04));
+                phaseAddT = (int64_t)(addMs * qpcMs);
+                rawStepT += phaseAddT / (int64_t)adaptTotalK;
+            }
+        }
+
+        // VRR-safe backlog guard:
+        // Backpressure at/above targetOut/6 is drained cleanly via effR/K in mfg_dispatch.h so stepT NEVER
+        // speeds past goalStepT (preserving VRR ceiling, e.g. 231.6 FPS @ 240Hz), except on emergency FIFO>=4.
+        // In the <targetOut/6 slip zone (rawStepT > goalStepT), unwind rawStepT back toward goalStepT using
+        // physical gpuUtil / adaptPeakBusyGpu whenever Presenter is throttling an underutilized GPU.
+        const float peakGpuPct = (float)(std::clamp(g_mfg.adaptPeakBusyGpu.load(std::memory_order_relaxed), 0.85, 0.99) * 100.0);
+        if (pacerFifoSize >= 4u) {
+            rawStepT = std::max<int64_t>(1, (rawStepT * 960LL) / 1000LL);
+        } else if (rawStepT > goalStepT && !isDirectMode && haveGpuAdapt && emaPxyAdapt > 8.0f && gpuCurAdapt < peakGpuPct * 0.96f) {
+            const double utilRatio = std::clamp((double)gpuCurAdapt / std::max(1.0, (double)peakGpuPct), 0.50, 1.0);
+            rawStepT = std::max(goalStepT, (int64_t)((double)rawStepT * utilRatio));
+        }
+
+        // Asymmetric per-frame slew-rate limiter (+1.5% slowdown / -4.0% speedup per frame):
+        // resists single-frame upward spikes while unwinding promptly when scene load drops.
+        int64_t stepT = rawStepT;
+        if (g_mfg.pacerPrevAdaptStepT > 0) {
+            const int64_t maxUpDelta   = std::max<int64_t>(1, (g_mfg.pacerPrevAdaptStepT * 15LL) / 1000LL);
+            const int64_t maxDownDelta = std::max<int64_t>(1, (g_mfg.pacerPrevAdaptStepT * 40LL) / 1000LL);
+            stepT = std::clamp(rawStepT, g_mfg.pacerPrevAdaptStepT - maxDownDelta, g_mfg.pacerPrevAdaptStepT + maxUpDelta);
+        }
+        g_mfg.pacerPrevAdaptStepT = stepT;
+
+        const int64_t d1T = (adaptTotalK >= 2) ? ((int64_t)(adaptTotalK - 1) * stepT) : 0LL;
+        const int prevK   = std::clamp(g_mfg.pacerPrevAdaptK, 1, 6);
+        // Anchor G0_n to frame (n-1)'s ACTUAL executed d1T + 1*stepT_n (never prevK * stepT_n, which amplified
+        // every stepT change by (prevK - 1)x = up to 5x directly into the R -> G0 gap!).
+        const int64_t prevD1T = (g_mfg.pacerPrevAdaptD1T >= 0)
+            ? g_mfg.pacerPrevAdaptD1T
+            : ((prevK >= 2) ? ((int64_t)(prevK - 1) * stepT) : 0LL);
+        g_mfg.pacerPrevAdaptK   = adaptTotalK;
+        g_mfg.pacerPrevAdaptD1T = d1T;
+        const int64_t prevSpanT = prevD1T + stepT;
+        g_mfg.pacerLastNetPhaseShiftT = std::max<int64_t>(0, (effBaseT + phaseAddT) - baseT);
+        g_mfg.amdBaseTicks.store(effBaseT, std::memory_order_release);
+        g_mfg.amdStepTicks.store(stepT, std::memory_order_release);
+        const int64_t oldD1 = g_mfg.amdDelay1Ticks.exchange(d1T, std::memory_order_acq_rel);
+        g_mfg.prevAmdDelay1Ticks.store(oldD1 > 0 ? oldD1 : d1T, std::memory_order_release);
+        const bool deferBurst = !isDirectMode;
+        g_mfg.pacerPrevWasDeferred = deferBurst;
+        g_mfg.deferredLastC2DurTicks.store(-1, std::memory_order_release);
+        if (deferBurst) {
+            // Zero-lag CASE 1 pacing: AMD's pacer hook runs BEFORE CASE 2(n) finishes, so any *outDelay0
+            // computed here is structurally 1 burst stale (causing T2-ECHO on late CompositionFence_R and
+            // 2*step spikes / <2ms crushes whenever Adaptive K alternates). Set *outDelay0 = 0 & *outDelay1 = 0
+            // so AMD immediately invokes CASE 1 (G0_{n+1}), which sleeps to exact lastRealFramePresentQpc + stepT!
+            *outDelay0 = 0;
+            *outDelay1 = 0;
+        } else {
+            g_mfg.deferredAmdDeltaTicks.store(0, std::memory_order_release);
+            *outDelay0 = stepT;
+            *outDelay1 = d1T;
+        }
+        g_mfg.lastPacerOutDelay0Ms = (double)(*outDelay0) / qpcMs;
+    } else if (mult >= 2 && mult <= 6) {
         // Drive AMD's native delay[0] & delay[1] sleeps OUTSIDE the R_n lock for ALL FG modes (2x..6x):
         //   - At VRR ceiling: 99.2% leaves ~0.14 ms margin so R_n always frees proxy buffer before next VRR tick.
         //   - Above VRR ceiling / VRR OFF / 360Hz GPU-bound: 99.0% minimizes systematic dtR2G0 undershoot on 5x/6x
@@ -615,22 +723,19 @@ static uint32_t handleAmdPacerHookImpl(
         const int64_t oldD1 = g_mfg.amdDelay1Ticks.exchange(d1T, std::memory_order_acq_rel);
         g_mfg.prevAmdDelay1Ticks.store(oldD1 > 0 ? oldD1 : d1T, std::memory_order_release);
         const bool deferBurst = (mult >= 3) && !g_mfg.directSwapChainMode.load(std::memory_order_acquire);
-        const bool prevDeferred = g_mfg.pacerPrevWasDeferred;
         g_mfg.pacerPrevWasDeferred = deferBurst;
-        const int64_t amdDeltaT = prevDeferred
-            ? std::clamp<int64_t>(g_mfg.deferredAmdDeltaTicks.load(std::memory_order_acquire), 0LL, d1T)
-            : 0LL;
+        g_mfg.deferredLastC2DurTicks.store(-1, std::memory_order_release);
         if (deferBurst) {
-            // AMD records m_lastPresentQpc AFTER WaitForFence(CompositionFence_R) and right BEFORE calling CASE 2
-            // (at tG0 + amdDeltaT), while CASE 2 finishes R_n at tG0 + d1T. Subtracting amdDeltaT from pacedBaseT
-            // wakes G0_{n+1} at (tG0 + amdDeltaT) + (pacedBaseT - amdDeltaT) == tG0 + pacedBaseT == tR_n + stepT!
-            *outDelay0 = prevDeferred ? std::max(stepT, pacedBaseT - amdDeltaT) : stepT;
+            // Zero-lag CASE 1 pacing for 3x..6x FFX-SC: *outDelay0 = 0 & *outDelay1 = 0 eliminates 1-burst-stale
+            // T2-ECHO after late CompositionFence_R stalls; CASE 1 paces G0_{n+1} directly to prevR + stepT!
+            *outDelay0 = 0;
             *outDelay1 = 0;
         } else {
             g_mfg.deferredAmdDeltaTicks.store(0, std::memory_order_release);
-            *outDelay0 = prevDeferred ? std::max(stepT, pacedBaseT - amdDeltaT) : stepT;
+            *outDelay0 = stepT;
             *outDelay1 = d1T;
         }
+        g_mfg.lastPacerOutDelay0Ms = (qpcMs > 0.0) ? ((double)(*outDelay0) / qpcMs) : 0.0;
     } else {
         // Fallback for non-FG / unexpected multiplier
         g_mfg.pacerPrevWasDeferred = false;
@@ -751,11 +856,16 @@ static bool installAmdPacerHook(HMODULE origDll) {
         };
         auto emitU64 = [&](uint64_t v) { memcpy(p, &v, 8); p += 8; };
 
-        const uint64_t multAddr = (uint64_t)(uintptr_t)&g_mfg.multiplier;
-        const uint64_t contAddr = (uint64_t)(uintptr_t)((uint8_t*)origDll + 0x103E2Au);
-        const uint64_t skipAddr = (uint64_t)(uintptr_t)((uint8_t*)origDll + 0x103F0Du);
+        const uint64_t multAddr  = (uint64_t)(uintptr_t)&g_mfg.multiplier;
+        const uint64_t adaptAddr = (uint64_t)(uintptr_t)&g_mfg.adaptiveActive;
+        const uint64_t contAddr  = (uint64_t)(uintptr_t)((uint8_t*)origDll + 0x103E2Au);
+        const uint64_t skipAddr  = (uint64_t)(uintptr_t)((uint8_t*)origDll + 0x103F0Du);
 
         emitBytes({0xBB, 0x05, 0x40, 0x00, 0x80});             // mov ebx, 0x80004005 (E_FAIL)
+        emitBytes({0x48, 0xB8}); emitU64(adaptAddr);           // mov rax, &g_mfg.adaptiveActive
+        emitBytes({0x83, 0x38, 0x00});                         // cmp dword ptr [rax], 0
+        uint8_t* jneAdaptOff = p + 1;
+        emitBytes({0x75, 0x00});                               // jne .skip_fm (rel8 patched below)
         emitBytes({0x48, 0xB8}); emitU64(multAddr);            // mov rax, &g_mfg.multiplier
         emitBytes({0x83, 0x38, 0x03});                         // cmp dword ptr [rax], 3
         uint8_t* jgeOff = p + 1;
@@ -766,6 +876,7 @@ static bool installAmdPacerHook(HMODULE origDll) {
         emitBytes({0x48, 0xB8}); emitU64(contAddr);            // mov rax, origDll + 0x103E2A
         emitBytes({0xFF, 0xE0});                               // jmp rax
         // .skip_fm:
+        *jneAdaptOff = (uint8_t)(p - (jneAdaptOff + 1));
         *jgeOff = (uint8_t)(p - (jgeOff + 1));
         *jeOff  = (uint8_t)(p - (jeOff + 1));
         emitBytes({0x48, 0xB8}); emitU64(skipAddr);            // mov rax, origDll + 0x103F0D

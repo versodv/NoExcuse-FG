@@ -410,6 +410,7 @@ struct OverlaySettings {
     int  vrrManualHz  = 144;           // manual monitor Hz (30..600)
     bool dfgAuto      = true;          // true = fill VRR cap with 0.00ms jitter, false = manual target FPS
     int  dfgTargetFps = 180;           // manual DFG target output FPS (40..600)
+    bool dfgAdaptive  = true;          // true = fractional Adaptive FG (1.0x-6.0x), false = classic integer Tier DFG (2x-6x)
     int  rdna2Int8    = 3;             // RDNA 2 profile: 0=NATIVE (FP16), 1=QUALITY (INT8 DYN), 2=BALANCED (INT8 HYB), 3=FAST (SCALED INT8, default)
     int  neuralScale  = 0;             // FAST neural scale: 0=Auto (75% <=1440p, 50% 4K), 75=75%, 50=50%
     int  overlayTheme = THEME_VICE;    // 0=CLASSIC, 1=FLUENT, 2=TACTICAL, 3=MINIMAL, 4=COMPACT, 5=VICE, 6=CRIMSON, 7=LIGHT
@@ -897,6 +898,12 @@ public:
                             if (cfg.vrrMode == VRR_MANUAL && cfg.vrrManualHz < 30 && detectedMonHz >= 30) cfg.vrrManualHz = detectedMonHz;
                             changed = true; handled = true;
                         }
+                        if (!handled && m_hitMap.dfgModePill.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = 2;
+                            cfg.dfgAdaptive = !cfg.dfgAdaptive;
+                            changed = true; handled = true;
+                        }
                         if (!handled && m_hitMap.dfgRow.hit(lx, ly)) {
                             commitTyping(changed);
                             m_selectedRow = 2;
@@ -1172,13 +1179,16 @@ public:
                     }
                 }
             } else if (m_selectedRow == 2) {
-                // Row 2: DFG TARGET ([X] AUTO FILL VRR vs [ ] TGT <FPS>)
+                // Row 2: DFG TARGET ([X] AUTO FILL VRR vs [ ] TGT <FPS>; Left/Right when dfgAuto toggles Adapt <-> Tier)
                 if (trigEnter && !m_isTyping) {
                     cfg.dfgAuto = !cfg.dfgAuto;
                     m_isTyping = false; m_typingVal = 0; m_typingDigits = 0;
                     changed = true;
                 } else if (trigEnter && m_isTyping) {
                     commitTyping(changed);
+                } else if (cfg.dfgAuto && (trigLeft || trigRight)) {
+                    cfg.dfgAdaptive = !cfg.dfgAdaptive;
+                    changed = true;
                 } else if (!cfg.dfgAuto) {
                     int step = shiftHeld ? 1 : 5;
                     if (trigLeft) {
@@ -1341,7 +1351,8 @@ public:
         bool llYieldedNative = false,
         int llPath = 0,
         float llSleepMs = 0.0f,
-        bool al2Detected = false)
+        bool al2Detected = false,
+        float adaptiveRatio = 0.0f)
     {
         auto restoreBbIfEarlyExit = [&]() {
             if (cl && backBuffer && bbEntryState != D3D12_RESOURCE_STATE_PRESENT) {
@@ -1462,6 +1473,8 @@ public:
             mp.vrrOutInt = vrrOutInt;
             mp.dfgAuto = cfg.dfgAuto;
             mp.dfgTargetFps = cfg.dfgTargetFps;
+            mp.dfgAdaptive = cfg.dfgAdaptive;
+            mp.adaptiveRatio = adaptiveRatio;
             mp.depthAware = cfg.depthAware;
             mp.fgGuard = cfg.fgGuard;
             mp.antiGhost = cfg.antiGhost;
@@ -2198,7 +2211,7 @@ private:
         mix((uint64_t)p.effHz);
         mix((uint64_t)p.dispMonHz);
         mix((uint64_t)p.vrrOutInt);
-        mix((uint64_t)p.dfgTargetFps);
+        mix((uint64_t)p.dfgTargetFps | ((uint64_t)(p.dfgAdaptive ? 1 : 0) << 16));
         mix((uint64_t)p.typingVal);
         mix((uint64_t)p.liveScaleOpt);
         mix((uint64_t)p.selRdna2Int8);

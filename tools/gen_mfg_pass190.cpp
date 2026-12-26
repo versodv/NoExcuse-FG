@@ -1407,15 +1407,15 @@ float3 applyNoHudlessUiFix(
 // - Parallel 4-corner ScratchBuffer mask read (zero dependent WaveActiveAllTrue stall, zero alloca!)
 // - NO maxVelSq cap: smooth fast camera pans stay on Path A (eliminates +0.50ms Path-A/B cliff & 6X pan jitter!)
 // - Ultra-lean 1-tap foreground-first edge reprojection in Path B (16x fewer fetches & ~2x higher RDNA 3 occupancy!)
-static std::string makePass190MultiHlsl(int mult, bool is8k, bool withDepthLite = false) {
-    const int numOuts = mult - 1; // 2, 3, 4, 5
+static std::string makePass190MultiHlsl(int mult, bool is8k, bool withDepthLite = false, bool isAdaptive = false) {
+    const int numOuts = isAdaptive ? 6 : (mult - 1); // 2..5 fixed, or 1..6 adaptive
     const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
     const uint32_t maskRowStride = is8k ? 23064u : 11544u;
     char invMBuf[64];
     snprintf(invMBuf, sizeof(invMBuf), "%.8ff", 1.0 / double(mult));
 
     std::string s;
-    s += "// Auto-generated FAR-OVERSHOOT-SAFE ZERO-PATHB FUSED 1-dispatch MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + std::to_string(mult) + "X, HUDLess=NO)\n";
+    s += "// Auto-generated FAR-OVERSHOOT-SAFE ZERO-PATHB FUSED 1-dispatch MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + (isAdaptive ? std::string("ADAPT") : (std::to_string(mult) + "X")) + ", HUDLess=NO)\n";
     s += "cbuffer CsFrameInterpolationConstants : register(b0) {\n";
     s += "    uint2  renderSize;\n";
     s += "    uint2  displaySize;\n";
@@ -1435,6 +1435,15 @@ static std::string makePass190MultiHlsl(int mult, bool is8k, bool withDepthLite 
     s += "};\n";
     s += "cbuffer CsMfgMulti : register(b2) {\n";
     s += "    uint writeHudRaw;\n";
+    if (isAdaptive) {
+        s += "    uint  numOutsDyn;\n";
+        s += "    float tVals0;\n";
+        s += "    float tVals1;\n";
+        s += "    float tVals2;\n";
+        s += "    float tVals3;\n";
+        s += "    float tVals4;\n";
+        s += "    float tVals5;\n";
+    }
     s += "};\n";
     s += "SamplerState g_sampler_linear : register(s0);\n";
     s += "Texture2D<float4> r_input_rgb0                 : register(t1);\n";
@@ -1455,11 +1464,23 @@ static std::string makePass190MultiHlsl(int mult, bool is8k, bool withDepthLite 
     if (numOuts >= 4) s += "RWTexture2D<float4> rw_out3                    : register(u4);\n";
     if (numOuts >= 5) s += "RWTexture2D<float4> rw_out4                    : register(u5);\n";
     s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n";
-    s += "RWByteAddressBuffer rw_ghostMask               : register(u7);\n\n";
+    s += "RWByteAddressBuffer rw_ghostMask               : register(u7);\n";
+    if (numOuts >= 6) s += "RWTexture2D<float4> rw_out5                    : register(u8);\n";
+    s += "\n";
 
     s += "static const int   NUM_OUTS = " + std::to_string(numOuts) + ";\n";
     s += "static const float INV_MULT = " + std::string(invMBuf) + ";\n";
     s += "static const uint  MASK_ROW_STRIDE = " + std::to_string(maskRowStride) + "u;\n\n";
+    if (isAdaptive) {
+        s += "float getAdaptiveT(int idx) {\n";
+        s += "    if (idx == 0) return tVals0;\n";
+        s += "    if (idx == 1) return tVals1;\n";
+        s += "    if (idx == 2) return tVals2;\n";
+        s += "    if (idx == 3) return tVals3;\n";
+        s += "    if (idx == 4) return tVals4;\n";
+        s += "    return tVals5;\n";
+        s += "}\n\n";
+    }
 
     s += R"HLSL(
 float3 toPerceptual3M(float3 c) {
@@ -1670,6 +1691,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     if (numOuts >= 3) s += "    else if (idx == 2) rw_out2[xy] = v;\n";
     if (numOuts >= 4) s += "    else if (idx == 3) rw_out3[xy] = v;\n";
     if (numOuts >= 5) s += "    else if (idx == 4) rw_out4[xy] = v;\n";
+    if (numOuts >= 6) s += "    else if (idx == 5) rw_out5[xy] = v;\n";
     s += "}\n\n";
 
     s += "[WaveSize(32)]\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {\n";
@@ -1709,11 +1731,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         if (noHud && WaveIsFirstLane()) {
             uint baseAddr = (gid.y * 1024u + gid.x) * 8u;
@@ -1839,9 +1870,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     }
 
     uint ghostBits = 0u;
-    [loop]
-    for (int i = 0; i < NUM_OUTS; ++i) {
-        float t  = float(i + 1) * INV_MULT;
+)HLSL";
+    if (isAdaptive) {
+        s += "    int loopCnt = clamp((int)numOutsDyn, 1, 6);\n";
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < loopCnt; ++i) {\n";
+        s += "        float t  = clamp(getAdaptiveT(i), 0.01f, 0.99f);\n";
+    } else {
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < NUM_OUTS; ++i) {\n";
+        s += "        float t  = float(i + 1) * INV_MULT;\n";
+    }
+    s += R"HLSL(
         float s0 = 2.0f * t;
         float s1 = 2.0f * (1.0f - t);
         float offMidMag = abs(0.5f - t) * 2.0f;
@@ -2228,15 +2268,15 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
 //     2) Mirror-safe per-side splats (-splat_other) across forward-splat holes
 //     3) Budget- & occlusion-preserving temporal reweighting (100% AMD stock 2X parity at t=0.50)
 //     4) Secondary photometric overshoot guard on off-midpoint fast motion
-static std::string makePass190MultiCleanHlsl(int mult, bool is8k, bool withDepthLite = false) {
-    const int numOuts = mult - 1; // 2, 3, 4, 5
+static std::string makePass190MultiCleanHlsl(int mult, bool is8k, bool withDepthLite = false, bool isAdaptive = false) {
+    const int numOuts = isAdaptive ? 6 : (mult - 1); // 2..5 fixed, or 1..6 adaptive
     const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
     const uint32_t maskRowStride = is8k ? 23064u : 11544u;
     char invMBuf[64];
     snprintf(invMBuf, sizeof(invMBuf), "%.8ff", 1.0 / double(mult));
 
     std::string s;
-    s += "// Auto-generated FAR-OVERSHOOT-SAFE CLEAN MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + std::to_string(mult) + "X, HUDLess=YES)\n";
+    s += "// Auto-generated FAR-OVERSHOOT-SAFE CLEAN MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + (isAdaptive ? std::string("ADAPT") : (std::to_string(mult) + "X")) + ", HUDLess=YES)\n";
     s += "cbuffer CsFrameInterpolationConstants : register(b0) {\n";
     s += "    uint2  renderSize;\n";
     s += "    uint2  displaySize;\n";
@@ -2256,6 +2296,15 @@ static std::string makePass190MultiCleanHlsl(int mult, bool is8k, bool withDepth
     s += "};\n";
     s += "cbuffer CsMfgMulti : register(b2) {\n";
     s += "    uint writeHudRaw;\n";
+    if (isAdaptive) {
+        s += "    uint  numOutsDyn;\n";
+        s += "    float tVals0;\n";
+        s += "    float tVals1;\n";
+        s += "    float tVals2;\n";
+        s += "    float tVals3;\n";
+        s += "    float tVals4;\n";
+        s += "    float tVals5;\n";
+    }
     s += "};\n";
     s += "SamplerState g_sampler_linear : register(s0);\n";
     s += "Texture2D<float4> r_input_rgb0                 : register(t1);\n";
@@ -2275,11 +2324,23 @@ static std::string makePass190MultiCleanHlsl(int mult, bool is8k, bool withDepth
     if (numOuts >= 3) s += "RWTexture2D<float4> rw_out2                    : register(u3);\n";
     if (numOuts >= 4) s += "RWTexture2D<float4> rw_out3                    : register(u4);\n";
     if (numOuts >= 5) s += "RWTexture2D<float4> rw_out4                    : register(u5);\n";
-    s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n\n";
+    s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n";
+    if (numOuts >= 6) s += "RWTexture2D<float4> rw_out5                    : register(u8);\n";
+    s += "\n";
 
     s += "static const int   NUM_OUTS = " + std::to_string(numOuts) + ";\n";
     s += "static const float INV_MULT = " + std::string(invMBuf) + ";\n";
     s += "static const uint  MASK_ROW_STRIDE = " + std::to_string(maskRowStride) + "u;\n\n";
+    if (isAdaptive) {
+        s += "float getAdaptiveT(int idx) {\n";
+        s += "    if (idx == 0) return tVals0;\n";
+        s += "    if (idx == 1) return tVals1;\n";
+        s += "    if (idx == 2) return tVals2;\n";
+        s += "    if (idx == 3) return tVals3;\n";
+        s += "    if (idx == 4) return tVals4;\n";
+        s += "    return tVals5;\n";
+        s += "}\n\n";
+    }
 
     s += R"HLSL(
 float3 toPerceptual3M(float3 c) {
@@ -2492,6 +2553,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     if (numOuts >= 3) s += "    else if (idx == 2) rw_out2[xy] = v;\n";
     if (numOuts >= 4) s += "    else if (idx == 3) rw_out3[xy] = v;\n";
     if (numOuts >= 5) s += "    else if (idx == 4) rw_out4[xy] = v;\n";
+    if (numOuts >= 6) s += "    else if (idx == 5) rw_out5[xy] = v;\n";
     s += "}\n\n";
 
     s += "[WaveSize(32)]\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID) {\n";
@@ -2527,11 +2589,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         return;
     }
@@ -2541,11 +2612,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         return;
     }
@@ -2666,9 +2746,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float nearConfF0 = smoothstep(0.18f, 0.42f, wf0Base * wfInvPair);
     float nearConfF1 = smoothstep(0.18f, 0.42f, wf1Base * wfInvPair);
 
-    [loop]
-    for (int i = 0; i < NUM_OUTS; ++i) {
-        float t  = float(i + 1) * INV_MULT;
+)HLSL";
+    if (isAdaptive) {
+        s += "    int loopCnt = clamp((int)numOutsDyn, 1, 6);\n";
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < loopCnt; ++i) {\n";
+        s += "        float t  = clamp(getAdaptiveT(i), 0.01f, 0.99f);\n";
+    } else {
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < NUM_OUTS; ++i) {\n";
+        s += "        float t  = float(i + 1) * INV_MULT;\n";
+    }
+    s += R"HLSL(
         float s0 = 2.0f * t;
         float s1 = 2.0f * (1.0f - t);
         float offMidMag = abs(0.5f - t) * 2.0f;
@@ -3013,15 +3102,15 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
 // Dedicated ZERO-alloca No-HUDLess UI/Ghost/Dialogue/Wipe post-pass for 3X..6X:
 // Dispatched ONLY when hudlessAttachedFactor == 0 (0.000 ms overhead on all HUDLess=YES games!),
 // keeping pass190_multi at ~3,150 DXIL lines (~44 VGPRs -> 100% RDNA 3 wave occupancy!).
-static std::string makePass190MultiDepthHlsl(int mult, bool is8k) {
-    const int numOuts = mult - 1; // 2, 3, 4, 5
+static std::string makePass190MultiDepthHlsl(int mult, bool is8k, bool isAdaptive = false) {
+    const int numOuts = isAdaptive ? 6 : (mult - 1); // 2..5 fixed, or 1..6 adaptive
     const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
     const uint32_t maskRowStride = is8k ? 23064u : 11544u;
     char invMBuf[64];
     snprintf(invMBuf, sizeof(invMBuf), "%.8ff", 1.0 / double(mult));
 
     std::string s;
-    s += "// Auto-generated FAR-OVERSHOOT-SAFE ZERO-PATHB FUSED 1-dispatch MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + std::to_string(mult) + "X, HUDLess=NO)\n";
+    s += "// Auto-generated FAR-OVERSHOOT-SAFE ZERO-PATHB FUSED 1-dispatch MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + (isAdaptive ? std::string("ADAPT") : (std::to_string(mult) + "X")) + ", HUDLess=NO)\n";
     s += "cbuffer CsFrameInterpolationConstants : register(b0) {\n";
     s += "    uint2  renderSize;\n";
     s += "    uint2  displaySize;\n";
@@ -3041,6 +3130,15 @@ static std::string makePass190MultiDepthHlsl(int mult, bool is8k) {
     s += "};\n";
     s += "cbuffer CsMfgMulti : register(b2) {\n";
     s += "    uint writeHudRaw;\n";
+    if (isAdaptive) {
+        s += "    uint  numOutsDyn;\n";
+        s += "    float tVals0;\n";
+        s += "    float tVals1;\n";
+        s += "    float tVals2;\n";
+        s += "    float tVals3;\n";
+        s += "    float tVals4;\n";
+        s += "    float tVals5;\n";
+    }
     s += "};\n";
     s += "SamplerState g_sampler_linear : register(s0);\n";
     s += "Texture2D<float4> r_input_rgb0                 : register(t1);\n";
@@ -3059,11 +3157,23 @@ static std::string makePass190MultiDepthHlsl(int mult, bool is8k) {
     if (numOuts >= 4) s += "RWTexture2D<float4> rw_out3                    : register(u4);\n";
     if (numOuts >= 5) s += "RWTexture2D<float4> rw_out4                    : register(u5);\n";
     s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n";
-    s += "RWByteAddressBuffer rw_ghostMask               : register(u7);\n\n";
+    s += "RWByteAddressBuffer rw_ghostMask               : register(u7);\n";
+    if (numOuts >= 6) s += "RWTexture2D<float4> rw_out5                    : register(u8);\n";
+    s += "\n";
 
     s += "static const int   NUM_OUTS = " + std::to_string(numOuts) + ";\n";
     s += "static const float INV_MULT = " + std::string(invMBuf) + ";\n";
     s += "static const uint  MASK_ROW_STRIDE = " + std::to_string(maskRowStride) + "u;\n\n";
+    if (isAdaptive) {
+        s += "float getAdaptiveT(int idx) {\n";
+        s += "    if (idx == 0) return tVals0;\n";
+        s += "    if (idx == 1) return tVals1;\n";
+        s += "    if (idx == 2) return tVals2;\n";
+        s += "    if (idx == 3) return tVals3;\n";
+        s += "    if (idx == 4) return tVals4;\n";
+        s += "    return tVals5;\n";
+        s += "}\n\n";
+    }
 
     s += R"HLSL(
 float3 toPerceptual3M(float3 c) {
@@ -3338,6 +3448,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     if (numOuts >= 3) s += "    else if (idx == 2) rw_out2[xy] = v;\n";
     if (numOuts >= 4) s += "    else if (idx == 3) rw_out3[xy] = v;\n";
     if (numOuts >= 5) s += "    else if (idx == 4) rw_out4[xy] = v;\n";
+    if (numOuts >= 6) s += "    else if (idx == 5) rw_out5[xy] = v;\n";
     s += "}\n\n";
 
     s += "[WaveSize(32)]\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {\n";
@@ -3386,11 +3497,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         if (noHud && WaveIsFirstLane()) {
             uint baseAddr = (gid.y * 1024u + gid.x) * 8u;
@@ -3508,9 +3628,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     }
 
     uint ghostBits = 0u;
-    [loop]
-    for (int i = 0; i < NUM_OUTS; ++i) {
-        float t  = float(i + 1) * INV_MULT;
+)HLSL";
+    if (isAdaptive) {
+        s += "    int loopCnt = clamp((int)numOutsDyn, 1, 6);\n";
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < loopCnt; ++i) {\n";
+        s += "        float t  = clamp(getAdaptiveT(i), 0.01f, 0.99f);\n";
+    } else {
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < NUM_OUTS; ++i) {\n";
+        s += "        float t  = float(i + 1) * INV_MULT;\n";
+    }
+    s += R"HLSL(
         float s0 = 2.0f * t;
         float s1 = 2.0f * (1.0f - t);
         float offMidMag = abs(0.5f - t) * 2.0f;
@@ -3779,15 +3908,15 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
 //     2) Mirror-safe per-side splats (-splat_other) across forward-splat holes
 //     3) Budget- & occlusion-preserving temporal reweighting (100% AMD stock 2X parity at t=0.50)
 //     4) Secondary photometric overshoot guard on off-midpoint fast motion
-static std::string makePass190MultiCleanDepthHlsl(int mult, bool is8k) {
-    const int numOuts = mult - 1; // 2, 3, 4, 5
+static std::string makePass190MultiCleanDepthHlsl(int mult, bool is8k, bool isAdaptive = false) {
+    const int numOuts = isAdaptive ? 6 : (mult - 1); // 2..5 fixed, or 1..6 adaptive
     const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
     const uint32_t maskRowStride = is8k ? 23064u : 11544u;
     char invMBuf[64];
     snprintf(invMBuf, sizeof(invMBuf), "%.8ff", 1.0 / double(mult));
 
     std::string s;
-    s += "// Auto-generated FAR-OVERSHOOT-SAFE CLEAN MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + std::to_string(mult) + "X, HUDLess=YES)\n";
+    s += "// Auto-generated FAR-OVERSHOOT-SAFE CLEAN MFG pass190_multi v4 (" + std::string(is8k ? "8K" : "4K") + ", " + (isAdaptive ? std::string("ADAPT") : (std::to_string(mult) + "X")) + ", HUDLess=YES)\n";
     s += "cbuffer CsFrameInterpolationConstants : register(b0) {\n";
     s += "    uint2  renderSize;\n";
     s += "    uint2  displaySize;\n";
@@ -3807,6 +3936,15 @@ static std::string makePass190MultiCleanDepthHlsl(int mult, bool is8k) {
     s += "};\n";
     s += "cbuffer CsMfgMulti : register(b2) {\n";
     s += "    uint writeHudRaw;\n";
+    if (isAdaptive) {
+        s += "    uint  numOutsDyn;\n";
+        s += "    float tVals0;\n";
+        s += "    float tVals1;\n";
+        s += "    float tVals2;\n";
+        s += "    float tVals3;\n";
+        s += "    float tVals4;\n";
+        s += "    float tVals5;\n";
+    }
     s += "};\n";
     s += "SamplerState g_sampler_linear : register(s0);\n";
     s += "Texture2D<float4> r_input_rgb0                 : register(t1);\n";
@@ -3824,11 +3962,23 @@ static std::string makePass190MultiCleanDepthHlsl(int mult, bool is8k) {
     if (numOuts >= 3) s += "RWTexture2D<float4> rw_out2                    : register(u3);\n";
     if (numOuts >= 4) s += "RWTexture2D<float4> rw_out3                    : register(u4);\n";
     if (numOuts >= 5) s += "RWTexture2D<float4> rw_out4                    : register(u5);\n";
-    s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n\n";
+    s += "RWTexture2D<float4> rw_hudraw                  : register(u6);\n";
+    if (numOuts >= 6) s += "RWTexture2D<float4> rw_out5                    : register(u8);\n";
+    s += "\n";
 
     s += "static const int   NUM_OUTS = " + std::to_string(numOuts) + ";\n";
     s += "static const float INV_MULT = " + std::string(invMBuf) + ";\n";
     s += "static const uint  MASK_ROW_STRIDE = " + std::to_string(maskRowStride) + "u;\n\n";
+    if (isAdaptive) {
+        s += "float getAdaptiveT(int idx) {\n";
+        s += "    if (idx == 0) return tVals0;\n";
+        s += "    if (idx == 1) return tVals1;\n";
+        s += "    if (idx == 2) return tVals2;\n";
+        s += "    if (idx == 3) return tVals3;\n";
+        s += "    if (idx == 4) return tVals4;\n";
+        s += "    return tVals5;\n";
+        s += "}\n\n";
+    }
 
     s += R"HLSL(
 float3 toPerceptual3M(float3 c) {
@@ -4105,6 +4255,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     if (numOuts >= 3) s += "    else if (idx == 2) rw_out2[xy] = v;\n";
     if (numOuts >= 4) s += "    else if (idx == 3) rw_out3[xy] = v;\n";
     if (numOuts >= 5) s += "    else if (idx == 4) rw_out4[xy] = v;\n";
+    if (numOuts >= 6) s += "    else if (idx == 5) rw_out5[xy] = v;\n";
     s += "}\n\n";
 
     s += "[WaveSize(32)]\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID) {\n";
@@ -4149,11 +4300,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         return;
     }
@@ -4163,11 +4323,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if ((writeHudRaw & 1u) != 0u) rw_hudraw[tid.xy] = v;
-        rw_out1[tid.xy] = v;
 )HLSL";
-    if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
-    if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
-    if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+    if (isAdaptive) {
+        s += "        if (numOutsDyn > 1u) rw_out1[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 2u) rw_out2[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 3u) rw_out3[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 4u) rw_out4[tid.xy] = v;\n";
+        s += "        if (numOutsDyn > 5u) rw_out5[tid.xy] = v;\n";
+    } else {
+        s += "        rw_out1[tid.xy] = v;\n";
+        if (numOuts >= 3) s += "        rw_out2[tid.xy] = v;\n";
+        if (numOuts >= 4) s += "        rw_out3[tid.xy] = v;\n";
+        if (numOuts >= 5) s += "        rw_out4[tid.xy] = v;\n";
+        if (numOuts >= 6) s += "        rw_out5[tid.xy] = v;\n";
+    }
     s += R"HLSL(
         return;
     }
@@ -4280,9 +4449,18 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
          ((w4 > 0.25f) && length(splat0 * imgDim) > 12.0f));
     bool  waveFgRescue = WaveActiveAnyTrue(canFgRescue);
 
-    [loop]
-    for (int i = 0; i < NUM_OUTS; ++i) {
-        float t  = float(i + 1) * INV_MULT;
+)HLSL";
+    if (isAdaptive) {
+        s += "    int loopCnt = clamp((int)numOutsDyn, 1, 6);\n";
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < loopCnt; ++i) {\n";
+        s += "        float t  = clamp(getAdaptiveT(i), 0.01f, 0.99f);\n";
+    } else {
+        s += "    [loop]\n";
+        s += "    for (int i = 0; i < NUM_OUTS; ++i) {\n";
+        s += "        float t  = float(i + 1) * INV_MULT;\n";
+    }
+    s += R"HLSL(
         float s0 = 2.0f * t;
         float s1 = 2.0f * (1.0f - t);
         float offMidMag = abs(0.5f - t) * 2.0f;
@@ -4537,7 +4715,14 @@ cbuffer CsTensorSizes : register(b1) {
     uint4 tensorSizes[92];
 };
 cbuffer CsMfgMulti : register(b2) {
-    uint packedCfg; // bit 0 = writeHudRaw, bits 8..15 = mult (3..6)
+    uint  packedCfg; // bit 0 = writeHudRaw, bit 4 = isAdaptive, bits 8..15 = mult (3..6)
+    uint  numOutsDyn;
+    float tVals0;
+    float tVals1;
+    float tVals2;
+    float tVals3;
+    float tVals4;
+    float tVals5;
 };
 SamplerState g_sampler_linear : register(s0);
 Texture2D<float4> r_input_rgb0                 : register(t1);
@@ -4557,6 +4742,16 @@ RWTexture2D<float4> rw_out3                    : register(u4);
 RWTexture2D<float4> rw_out4                    : register(u5);
 RWTexture2D<float4> rw_hudraw                  : register(u6);
 RWByteAddressBuffer rw_ghostMask               : register(u7);
+RWTexture2D<float4> rw_out5                    : register(u8);
+
+float getAdaptiveTPost(int idx) {
+    if (idx == 0) return tVals0;
+    if (idx == 1) return tVals1;
+    if (idx == 2) return tVals2;
+    if (idx == 3) return tVals3;
+    if (idx == 4) return tVals4;
+    return tVals5;
+}
 
 float2 unpackHalf2Safe(uint packed) {
     float x = f16tof32(packed & 0xFFFFu);
@@ -4603,7 +4798,8 @@ float3 readMultiOut(int idx, uint2 xy) {
     if (idx == 1) return rw_out1[xy].rgb;
     if (idx == 2) return rw_out2[xy].rgb;
     if (idx == 3) return rw_out3[xy].rgb;
-    return rw_out4[xy].rgb;
+    if (idx == 4) return rw_out4[xy].rgb;
+    return rw_out5[xy].rgb;
 }
 
 void writeMultiOut(int idx, uint2 xy, float3 outRgb, uint writeHudRaw) {
@@ -4614,7 +4810,8 @@ void writeMultiOut(int idx, uint2 xy, float3 outRgb, uint writeHudRaw) {
     } else if (idx == 1) rw_out1[xy] = v;
     else if (idx == 2) rw_out2[xy] = v;
     else if (idx == 3) rw_out3[xy] = v;
-    else rw_out4[xy] = v;
+    else if (idx == 4) rw_out4[xy] = v;
+    else rw_out5[xy] = v;
 }
 
 bool detectSemiHudLinear(
@@ -5161,8 +5358,9 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
         if (percepDiff3(r_input_rgb0.SampleLevel(g_sampler_linear, p3, 0.0f).rgb, r_input_rgb1.SampleLevel(g_sampler_linear, p3, 0.0f).rgb) < 0.040f && length(fastVel(p3, flowScale, flowMinU, flowMaxU) * imgDim) < qFlowThr) quietCnt++;
         if (WaveActiveAnyTrue(quietCnt >= 3) && quietCnt >= 3) {
             uint writeHudRawS = packedCfg & 1u;
+            bool isAdaptS     = (packedCfg & 16u) != 0u;
             int  multS        = clamp((int)((packedCfg >> 8u) & 0xFFu), 3, 6);
-            int  numOutsS     = multS - 1;
+            int  numOutsS     = isAdaptS ? clamp((int)numOutsDyn, 1, 6) : (multS - 1);
             float3 c1S = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
             [loop]
             for (int i = 0; i < numOutsS; ++i) {
@@ -5177,8 +5375,9 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     uint writeHudRaw = packedCfg & 1u;
     bool hasDepth    = (packedCfg & 4u) != 0u;
     bool antiGhost   = (packedCfg & 8u) != 0u;
+    bool isAdapt     = (packedCfg & 16u) != 0u;
     int  mult        = clamp((int)((packedCfg >> 8u) & 0xFFu), 3, 6);
-    int  numOuts     = mult - 1;
+    int  numOuts     = isAdapt ? clamp((int)numOutsDyn, 1, 6) : (mult - 1);
     float invMult    = 1.0f / float(mult);
 
     float2 depthDim   = float2(0.0f, 0.0f);
@@ -5528,7 +5727,7 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
             writeMultiOut(i, tid.xy, (float3)hudPack.rgb, writeHudRaw);
             continue;
         }
-        float t = float(i + 1) * invMult;
+        float t = isAdapt ? clamp(getAdaptiveTPost(i), 0.01f, 0.99f) : (float(i + 1) * invMult);
         float3 outC = readMultiOut(i, tid.xy);
         bool modified = false;
 
@@ -6500,6 +6699,27 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto queueAdaptiveSet = [&](bool is8k) {
+        const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
+        const char* pfx       = is8k ? "8k_" : "";
+        auto addJob = [&](const std::string& tag, std::string&& src) {
+            ShaderJob j;
+            j.label      = std::string("pass190_") + pfx + tag;
+            j.symbolName = std::string("k_mfg_pass190_") + pfx + tag;
+            j.entryName  = entryName;
+            j.hlslPath   = g_outDir + "\\pass190_" + pfx + tag + ".hlsl";
+            j.dxbcPath   = g_outDir + "\\pass190_" + pfx + tag + ".dxbc";
+            j.src        = std::move(src);
+            jobs.push_back(std::move(j));
+        };
+        addJob("adapt",        makePass190MultiHlsl(6, is8k, false, true));
+        addJob("clean_adapt",  makePass190MultiCleanHlsl(6, is8k, false, true));
+        addJob("zadapt",       makePass190MultiHlsl(6, is8k, true,  true));
+        addJob("clean_zadapt", makePass190MultiCleanHlsl(6, is8k, true,  true));
+        addJob("dadapt",       makePass190MultiDepthHlsl(6, is8k, true));
+        addJob("clean_dadapt", makePass190MultiCleanDepthHlsl(6, is8k, true));
+    };
+
     // Preserve exact deterministic header layout order
     queueSingleSet(false);
     queueSingleSet(true);
@@ -6515,6 +6735,8 @@ int main(int argc, char** argv) {
     queueMultiDepthSet(true);
     queueMultiCleanDepthSet(false);
     queueMultiCleanDepthSet(true);
+    queueAdaptiveSet(false);
+    queueAdaptiveSet(true);
 
     {
         ShaderJob j;

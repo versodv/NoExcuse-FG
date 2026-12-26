@@ -20,6 +20,9 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
         int             mult = 2;
         int             ringSlot = -1;
         int             extraCnt = 0;
+        bool            isAdaptive = false;
+        bool            lastIsReal = false;
+        uint8_t         totalFrames = 0;
         int             stageSlot = -1;
         ID3D12Resource* stageTex = nullptr;
         UINT64          readyFenceVal = 0;
@@ -71,6 +74,7 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
     int64_t                     asyncNextRealTargetQpc = 0;
     double                      asyncNextRealMaxWaitMs = 0.0;
     bool                        asyncHaveRealTarget = false;
+    bool                        asyncSkipNextReal = false;
     UINT64                      prevBaseStageFence = 0;
     std::atomic<UINT64>         asyncFrontFenceVal{0};
     int64_t                     asyncLastSubTicks = 0;
@@ -310,6 +314,7 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
         asyncGpuRingCount = 0;
         asyncGpuRingIdx = 0;
         asyncHaveRealTarget = false;
+        asyncSkipNextReal = false;
         asyncLastSubTicks = 0;
         asyncLastPresentQpc = 0;
         asyncHadUnpairedReal = false;
@@ -711,14 +716,35 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
                 }
                 baseGpuT = std::clamp(baseGpuT, loTicks, hiTicks);
                 const int wantMult = std::clamp(g_mfg.multiplier.load(std::memory_order_relaxed), 2, 6);
-                const bool resetHoldExpand = (job.extraCnt <= 0 && wantMult >= 3 && job.stageTex != nullptr);
+                const bool isAdaptJob = job.isAdaptive && job.totalFrames >= 1 && job.totalFrames <= 6;
+                const int adaptK = isAdaptJob ? (int)job.totalFrames : 0;
+                const bool resetHoldExpand = !isAdaptJob && (job.extraCnt <= 0 && wantMult >= 3 && job.stageTex != nullptr);
                 const int effMult = resetHoldExpand ? wantMult : std::clamp(job.mult, 2, 6);
                 // GPU-fence-verified backlog pacing: only compress subTicks when completed GPU frames are
                 // actually waiting in asyncQueue (never on raw CPU qDepthAfterPop while GPU is busy!).
                 const int64_t paceScale = (readyGenInQ >= 2) ? 840LL : ((readyGenInQ == 1) ? 920LL : 990LL);
-                const int64_t subTicks = std::max<int64_t>(1, ((baseGpuT * paceScale) / 1000LL) / (int64_t)effMult);
+                int64_t subTicks = std::max<int64_t>(1, ((baseGpuT * paceScale) / 1000LL) / (int64_t)effMult);
+                if (isAdaptJob && qpcMs > 0.0) {
+                    const double goalOut = std::clamp(g_mfg.adaptiveGoalOutFps.load(std::memory_order_relaxed), 30.0, 600.0);
+                    int64_t targetStepT = std::max<int64_t>(1, (int64_t)((1000.0 / goalOut) * qpcMs));
+                    if (baseGpuT > targetStepT * 6LL) {
+                        subTicks = std::max<int64_t>(1, ((baseGpuT * paceScale) / 1000LL) / 6LL);
+                    } else {
+                        const int64_t aScale = (readyGenInQ >= 2) ? 880LL : ((readyGenInQ == 1) ? 940LL : 1000LL);
+                        subTicks = std::max<int64_t>(1, (targetStepT * aScale) / 1000LL);
+                    }
+                }
                 asyncLastSubTicks = subTicks;
                 const double subDtMs = (qpcMs > 0.0) ? ((double)subTicks / qpcMs) : 0.0;
+
+                // Adaptive K=1 with lastIsReal (1.0x passthrough): skip G0 and let paired R_n present untouched!
+                if (isAdaptJob && adaptK == 1 && job.lastIsReal) {
+                    asyncSkipNextReal = false;
+                    asyncNextRealTargetQpc = (asyncLastPresentQpc > 0) ? (asyncLastPresentQpc + subTicks) : t0.QuadPart;
+                    asyncNextRealMaxWaitMs = std::clamp(subDtMs * 1.15, 0.5, 45.0);
+                    asyncHaveRealTarget = true;
+                    continue;
+                }
 
                 // 3. Enforce minimum R_n -> G0_{N+1} spacing when zero completed GPU backlog exists
                 // (prevents 0.3-2.3 ms double-flip stutter during base frametime speedups, zero latency under backlog),
@@ -832,11 +858,17 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
                     }
                 }
 
-                // 5. Schedule R_n at g0AnchorQpc + (N-1)/N * T_gpu (works identically for 2x, 3x, 4x, 5x, 6x!)
-                const int realStep = resetHoldExpand ? (heldCount + 1) : (effMult - 1);
-                asyncNextRealTargetQpc = g0AnchorQpc + (int64_t)realStep * subTicks;
-                asyncNextRealMaxWaitMs = std::clamp(subDtMs * 1.15, 0.5, 45.0);
-                asyncHaveRealTarget = true;
+                // 5. Schedule R_n at g0AnchorQpc + (N-1)/N * T_gpu (or skip R_n in Adaptive mode when all K frames were synthesized!)
+                if (isAdaptJob && !job.lastIsReal) {
+                    asyncSkipNextReal = true;
+                    asyncHaveRealTarget = false;
+                } else {
+                    asyncSkipNextReal = false;
+                    const int realStep = isAdaptJob ? std::max(1, adaptK - 1) : (resetHoldExpand ? (heldCount + 1) : (effMult - 1));
+                    asyncNextRealTargetQpc = g0AnchorQpc + (int64_t)realStep * subTicks;
+                    asyncNextRealMaxWaitMs = std::clamp(subDtMs * 1.15, 0.5, 45.0);
+                    asyncHaveRealTarget = true;
+                }
 
                 if (extraCnt > 0) {
                     uint64_t burst = g_mfg.totalMfgBursts.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -859,7 +891,13 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
                     diagHoldExpandCount.fetch_add(1, std::memory_order_relaxed);
                 }
             } else {
-                // Real frame R_n: already completed on GPU (bypassed Frame N+1!), wait until (N-1)/N * T_gpu and flip!
+                // Real frame R_n: skip cleanly if Adaptive mode already synthesized & presented all K frames in this interval!
+                if (asyncSkipNextReal) {
+                    asyncSkipNextReal = false;
+                    asyncHaveRealTarget = false;
+                    continue;
+                }
+                // Already completed on GPU (bypassed Frame N+1!), wait until (N-1)/N * T_gpu and flip!
                 const bool hadPairedG0 = asyncHaveRealTarget;
                 asyncHaveRealTarget = false;
                 waitFenceGpuDone(job.readyFenceVal);
@@ -1206,6 +1244,9 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
         job.ringSlot = ent.ringSlot;
         job.extraCnt = (ent.isGenerated && ent.ringSlot >= 0 && ent.ringSlot < RING_SLOTS && g_mfg.extraRing[ent.ringSlot][0])
             ? std::clamp(ent.extraCnt, 0, MAX_EXTRA_FRAMES) : 0;
+        job.isAdaptive = ent.isAdaptive;
+        job.lastIsReal = ent.lastIsReal;
+        job.totalFrames = ent.totalFrames;
         job.stageSlot = stageSlot;
         job.stageTex = dstStage;
         job.readyFenceVal = readyFv;

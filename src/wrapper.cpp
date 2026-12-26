@@ -629,6 +629,7 @@ static void ensureLoaded() {
         initOverlayCfg.vrrMode      = g_cfgAutoVrrCap;
         initOverlayCfg.vrrManualHz  = std::clamp(readIntEnvOrIni("MLFG_MANUAL_VRR_HZ", iniPath.c_str(), "ManualVrrHz", 144), 30, 600);
         initOverlayCfg.dfgAuto      = readBoolEnvOrIni("MLFG_DFG_AUTO", iniPath.c_str(), "DfgAuto", true);
+        initOverlayCfg.dfgAdaptive  = readBoolEnvOrIni("MLFG_DFG_ADAPTIVE", iniPath.c_str(), "DfgAdaptive", true);
         initOverlayCfg.dfgTargetFps = std::clamp(readIntEnvOrIni("MLFG_DFG_TARGET_FPS", iniPath.c_str(), "DfgTargetFps", 180), 40, 600);
         initOverlayCfg.rdna2Int8    = g_cfgRdna2Int8;
         initOverlayCfg.neuralScale  = (g_cfgNeuralScale == 50 || g_cfgNeuralScale == 75 || g_cfgNeuralScale == 100) ? g_cfgNeuralScale : 0;
@@ -678,7 +679,7 @@ static void ensureLoaded() {
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, modeLabel,
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, kProductVersion, g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, kProductVersion, g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats, g_cfgDebugPacingLines);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
         logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d MenuKey=%s(0x%02X) FpsKey=%s(0x%02X) Theme=%s (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
@@ -2306,12 +2307,17 @@ static void optiFgDrawTab(void*) {
             : ((cfg.llMode == 0) ? "Off"
             : ((snap.llPath == 2 && snap.llActive) ? "Pxy"
             : ((snap.llPath == 3 && snap.llActive) ? "Fence" : mfg::queueCutModeName(cfg.llMode)))));
-        snprintf(stBuf, sizeof(stBuf), "Live: %dx | %.1f->%.1f FPS | MLFG %.2fms | QC: %s | %s @ %dHz",
-                 snap.activeMult, snap.baseFps, snap.outFps, snap.mlfgGpuMs, qcTag, archStr, snap.monHz);
+        if (cfg.selectedMode == mfg::MODE_DFG && cfg.dfgAdaptive && snap.adaptiveRatio >= 1.0f && !snap.dlssgBridge) {
+            snprintf(stBuf, sizeof(stBuf), "Live: %.2fx (Adapt) | %.1f->%.1f FPS | MLFG %.2fms | QC: %s | %s @ %dHz",
+                     snap.adaptiveRatio, snap.baseFps, snap.outFps, snap.mlfgGpuMs, qcTag, archStr, snap.monHz);
+        } else {
+            snprintf(stBuf, sizeof(stBuf), "Live: %dx | %.1f->%.1f FPS | MLFG %.2fms | QC: %s | %s @ %dHz",
+                     snap.activeMult, snap.baseFps, snap.outFps, snap.mlfgGpuMs, qcTag, archStr, snap.monHz);
+        }
         api->TextDisabled(stBuf);
     }
 
-    const char* fgModes[6] = { "Auto (Dynamic 2x-6x)", "2x", "3x", "4x", "5x", "6x" };
+    const char* fgModes[6] = { "Auto (Adaptive / Dynamic)", "2x", "3x", "4x", "5x", "6x" };
     int32_t fgIdx = (cfg.selectedMode == mfg::MODE_DFG) ? 0 : std::clamp(cfg.selectedMode - 1, 1, 5);
     if (OPTI_API_HAS(api, Combo) && api->Combo("FG Mode##ne_fg_mode", &fgIdx, fgModes, 6, nullptr)) {
         cfg.selectedMode = (fgIdx == 0) ? mfg::MODE_DFG : (fgIdx + 1);
@@ -2320,6 +2326,15 @@ static void optiFgDrawTab(void*) {
     }
 
     if (cfg.selectedMode == mfg::MODE_DFG) {
+        if (!snap.dlssgBridge) {
+            const char* autoModes[2] = { "Adaptive (Fractional 1.0x-6.0x)", "Tier (Integer 2x-6x)" };
+            int32_t amIdx = cfg.dfgAdaptive ? 0 : 1;
+            if (OPTI_API_HAS(api, Combo) && api->Combo("Auto Mode##ne_fg_dfg_adapt", &amIdx, autoModes, 2, nullptr)) {
+                cfg.dfgAdaptive = (amIdx == 0);
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAdaptive", cfg.dfgAdaptive);
+                changed = true;
+            }
+        }
         if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Auto Target Monitor Hz##ne_fg_dfg_auto", &cfg.dfgAuto)) {
             if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAuto", cfg.dfgAuto);
             changed = true;
@@ -2497,6 +2512,8 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
     if (OPTI_API_HAS(api, GetBool)) {
         bool b = api->GetBool(plugin, "DfgAuto", cfg.dfgAuto);
         if (b != cfg.dfgAuto) { cfg.dfgAuto = b; loadedAny = true; }
+        bool ba = api->GetBool(plugin, "DfgAdaptive", cfg.dfgAdaptive);
+        if (ba != cfg.dfgAdaptive) { cfg.dfgAdaptive = ba; loadedAny = true; }
         b = api->GetBool(plugin, "TearFree", tearFree);
         if (b != tearFree) { tearFree = b; loadedAny = true; }
         b = api->GetBool(plugin, "DepthAware", cfg.depthAware);

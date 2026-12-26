@@ -13,6 +13,7 @@ static const char kHudFixHlsl[] =
     "RWTexture2D<float4> Dst1 : register(u1);\n"
     "RWTexture2D<float4> Dst2 : register(u2);\n"
     "RWTexture2D<float4> Dst3 : register(u3);\n"
+    "RWTexture2D<float4> Dst4 : register(u4);\n"
     "cbuffer C : register(b0) { uint W; uint H; float Thr; uint Cnt; };\n"
     "float3 LoadHud(int2 p) { return HudSrc[clamp(p, int2(0, 0), int2((int)W - 1, (int)H - 1))].rgb; }\n"
     "float3 LoadRaw(int2 p) { return RawSrc[clamp(p, int2(0, 0), int2((int)W - 1, (int)H - 1))].rgb; }\n"
@@ -62,11 +63,13 @@ static const char kHudFixHlsl[] =
     "      if (Cnt > 1u) Dst1[id.xy] = c;\n"
     "      if (Cnt > 2u) Dst2[id.xy] = c;\n"
     "      if (Cnt > 3u) Dst3[id.xy] = c;\n"
+    "      if (Cnt > 4u) Dst4[id.xy] = c;\n"
     "    } else {\n"
     "      Dst0[id.xy] = float4(saturate(hC + oneMinusA * (Dst0[id.xy].rgb - rC)), 1.0f);\n"
     "      if (Cnt > 1u) Dst1[id.xy] = float4(saturate(hC + oneMinusA * (Dst1[id.xy].rgb - rC)), 1.0f);\n"
     "      if (Cnt > 2u) Dst2[id.xy] = float4(saturate(hC + oneMinusA * (Dst2[id.xy].rgb - rC)), 1.0f);\n"
     "      if (Cnt > 3u) Dst3[id.xy] = float4(saturate(hC + oneMinusA * (Dst3[id.xy].rgb - rC)), 1.0f);\n"
+    "      if (Cnt > 4u) Dst4[id.xy] = float4(saturate(hC + oneMinusA * (Dst4[id.xy].rgb - rC)), 1.0f);\n"
     "    }\n"
     "  }\n"
     "}\n";
@@ -542,7 +545,8 @@ static void submitSubFrameBlitAsync(
             g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed),
             g_mfg.qc.activePath.load(std::memory_order_relaxed),
             g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
-            g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed));
+            g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed),
+            g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed));
     }
 
     submitPresentCmdAsync(slot);
@@ -659,7 +663,8 @@ static void submitSaveRealAndBlitFirstGAsync(
             g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed),
             g_mfg.qc.activePath.load(std::memory_order_relaxed),
             g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
-            g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed));
+            g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed),
+            g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed));
     } else {
         D3D12_RESOURCE_BARRIER bOut[2] = {};
         bOut[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;

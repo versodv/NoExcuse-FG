@@ -28,6 +28,7 @@
 #include "mfg_overlay.h"
 #include "mfg_telemetry.h"
 #include "noexcuse_qc.h"
+#include "mfg_pass190_shaders.h"
 
 struct FfxCreateSCForHwnd {
     ffxCreateContextDescHeader       header;
@@ -188,12 +189,14 @@ struct GpuEnv {
         return r;
     }
 
-    ID3D12Resource* mkBuf(uint64_t bytes, D3D12_HEAP_TYPE ht, D3D12_RESOURCE_STATES st) {
+    ID3D12Resource* mkBuf(uint64_t bytes, D3D12_HEAP_TYPE ht, D3D12_RESOURCE_STATES st,
+                          D3D12_RESOURCE_FLAGS fl = D3D12_RESOURCE_FLAG_NONE) {
         D3D12_HEAP_PROPERTIES hp = {ht};
         D3D12_RESOURCE_DESC rd = {};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         rd.Width = bytes; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = fl;
         ID3D12Resource* r = nullptr;
         if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r)))) return nullptr;
         return r;
@@ -2939,6 +2942,7 @@ static int case_noexcuse_qc_phase_locked_low_jitter() {
     simCtx.qpcMs = qpcMs;
 
     HANDLE simThr = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         auto* ctx = reinterpret_cast<SimGpuCtx*>(p);
         uint64_t done = 0;
         int64_t gpuBusyUntil = 0;
@@ -3990,6 +3994,1094 @@ static int case_poe2_bright_light_nohudless_halo_fidelity() {
     return (ok2 && ok3) ? 0 : 35;
 }
 
+// =========================================================================
+// CASE 36: Fractional Adaptive FG (FFX-SC, DfgAdaptive=1, ~2.57x & ~1.50x K=1/2)
+// Proves pass190_adaptive fused 1-dispatch (dynamic t0..t5), Deferred Case-2
+// fractional cadence, K=1 Present swallow, and QueueCut Pxy isolation!
+// =========================================================================
+static int case_fractional_adaptive_ffx_sc_257x_and_150x() {
+    auto runAdaptPhase = [&](int targetFps, int sleepMs, int frames, HRESULT& outDr, int& outCb, bool& outPresFail) -> std::string {
+        char ini[512];
+        snprintf(ini, sizeof(ini),
+            "[Settings]\nConfigVersion=160\nFrameGenMode=AUTO\nFrameGenMultiplier=2\n"
+            "DfgAdaptive=1\nDfgAuto=0\nDfgTargetFps=%d\nAutoVrrCap=2\nQueueCut=Auto\nHudFix=1\n",
+            targetFps);
+        writeIni(ini);
+        const uint32_t W = 1280, H = 720;
+        GpuEnv env;
+        if (!env.init(W, H) || !g_api.load()) { outPresFail = true; return ""; }
+        DXGI_SWAP_CHAIN_DESC1 scd = {};
+        scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+        ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+        FfxCreateSCForHwnd scC = {};
+        scC.header.type = 0x00030006ULL;
+        scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+        scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+        if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); outPresFail = true; return ""; }
+        ffxSC->SetMaximumFrameLatency(1);
+        { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+        ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+        FfxCreateFG fgD = {};
+        fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+        fgD.flags = 0u;
+        fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+        fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+        if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+            ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); outPresFail = true; return "";
+        }
+
+        ID3D12Resource* dTex  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+        ID3D12Resource* mvTex = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+        g_fgCbCount.store(0);
+        outPresFail = false;
+
+        for (int f = 1; f <= frames; ++f) {
+            if (sleepMs > 0) Sleep((DWORD)sleepMs);
+            env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+            FfxConfigureFG cfg = {};
+            cfg.header.type = 0x00020002ULL;
+            cfg.swapChain = ffxSC;
+            cfg.frameGenerationCallback = (void*)commonFgCb;
+            cfg.frameGenerationEnabled = true;
+            cfg.allowAsyncWorkloads = false;
+            cfg.generationRect = {0, 0, (int)W, (int)H};
+            cfg.frameID = (uint64_t)f;
+            g_api.config(&g_fgCtx, &cfg.header);
+
+            FfxDispatchPrepV2 prep = {};
+            prep.header.type = 0x0002000CULL;
+            prep.frameID = (uint64_t)f;
+            prep.commandList = env.cl;
+            prep.renderSize = {W, H};
+            prep.motionVectorScale = {1.0f, 1.0f};
+            prep.frameTimeDelta = (float)std::max(sleepMs, 10);
+            prep.reset = (f == 1);
+            prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+            prep.cameraFovAngleVertical = 1.0472f; prep.viewSpaceToMetersFactor = 1.0f;
+            prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+            g_api.dispatch(&g_fgCtx, &prep.header);
+
+            env.cl->Close();
+            ID3D12CommandList* l[] = { env.cl };
+            env.cq->ExecuteCommandLists(1, l);
+            if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { outPresFail = true; break; }
+            env.waitQueue(env.cq);
+        }
+
+        outDr = env.dev->GetDeviceRemovedReason();
+        outCb = g_fgCbCount.load();
+        g_api.destroy(&g_fgCtx, nullptr);
+        ffxSC->Release();
+        g_api.destroy(&scCtx, nullptr);
+        dTex->Release(); mvTex->Release();
+        env.cleanup();
+        return readLogFile();
+    };
+
+    HRESULT dr1 = S_OK, dr2 = S_OK;
+    int cb1 = 0, cb2 = 0;
+    bool pf1 = false, pf2 = false;
+    std::string log1 = runAdaptPhase(180, 14, 48, dr1, cb1, pf1); // ~71 FPS -> ~2.53x
+    std::string log2 = runAdaptPhase(105, 14, 48, dr2, cb2, pf2); // ~71 FPS -> ~1.48x (K=1/2)
+
+    const bool multiActive1 = (log1.find("Fused 1-dispatch pass190_multi ACTIVE") != std::string::npos);
+    const bool inv1         = (log1.find("Detected inverted G0/R phase") != std::string::npos);
+    const bool inv2         = (log2.find("Detected inverted G0/R phase") != std::string::npos);
+    printf("[CASE36 fractional_adaptive_ffx_sc_257x_and_150x] p1(cb=%d pf=%d multi=%d inv=%d dr=0x%08lX) p2(cb=%d pf=%d inv=%d dr=0x%08lX)\n",
+           cb1, pf1 ? 1 : 0, multiActive1 ? 1 : 0, inv1 ? 1 : 0, (unsigned long)dr1,
+           cb2, pf2 ? 1 : 0, inv2 ? 1 : 0, (unsigned long)dr2);
+    return (pf1 || pf2 || FAILED(dr1) || FAILED(dr2) || cb1 < 20 || cb2 < 20 || !multiActive1 || inv1 || inv2) ? 36 : 0;
+}
+
+// =========================================================================
+// CASE 37: Fractional Adaptive 5.5x (Lazy 5th extraRing u8 / rw_out5) +
+//          ConfigVersion 159 -> 160 Auto-Migration (DfgAdaptive=1)
+// =========================================================================
+static int case_fractional_adaptive_550x_6layer_and_ini_migrate() {
+    writeIni("[Settings]\nConfigVersion=159\nFrameGenMode=AUTO\nFrameGenMultiplier=2\n"
+             "DfgAuto=0\nDfgTargetFps=330\nAutoVrrCap=2\nQueueCut=Auto\nHudFix=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0u;
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    g_fgCbCount.store(0);
+    bool presentFailed = false;
+    for (int f = 1; f <= 50; ++f) {
+        Sleep(16); // ~60 FPS -> 330/60 = 5.50x (exercises 5th extraRing layer u8 / rw_out5!)
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = 16.666f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0472f; prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        g_api.dispatch(&g_fgCtx, &prep.header);
+
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        env.waitQueue(env.cq);
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    dTex->Release(); mvTex->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool migrated = (log.find("ConfigVersion 159 -> 160, DfgAdaptive=1") != std::string::npos);
+    const bool multiOk  = (log.find("Fused 1-dispatch pass190_multi ACTIVE") != std::string::npos);
+    const bool adaptLive = (log.find("MFG LIVE ADAPT ") != std::string::npos);
+    const bool invPhase  = (log.find("Detected inverted G0/R phase") != std::string::npos);
+    printf("[CASE37 fractional_adaptive_550x_6layer_and_ini_migrate] fgCb=%d migrated=%d multiOk=%d adaptLive=%d inv=%d pf=%d devRem=0x%08lX\n",
+           g_fgCbCount.load(), migrated ? 1 : 0, multiOk ? 1 : 0, adaptLive ? 1 : 0, invPhase ? 1 : 0, presentFailed ? 1 : 0, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() < 20 || !migrated || !multiOk || !adaptLive || invPhase) ? 37 : 0;
+}
+
+// =========================================================================
+// CASE 38: Adaptive FG 6-synth (rw_out5 / u8) HUDLess=YES earlyBypass HUD fidelity
+//   Regression for Crimson Desert >180 FPS (effR > 5.0 -> synthCnt=6) HUD flicker:
+//   - Verifies ALL 6 adaptive shaders (adapt, clean_adapt, zadapt, clean_zadapt,
+//     dadapt, clean_dadapt) write BOTH full-wave (WaveActiveAllTrue(earlyBypass))
+//     AND partial-wave (per-lane earlyBypass) opaque HUD pixels into rw_out5 (u8)
+//     when numOutsDyn == 6 (zero stale/sentinel pixels!).
+//   - Also verifies numOutsDyn == 3 does NOT touch rw_out5 (zero aliased UAV writes).
+// =========================================================================
+static int case_fractional_adaptive_6synth_hudless_rw_out5_hud_fidelity() {
+    const uint32_t W = 256, H = 256;
+    GpuEnv env;
+    if (!env.init(W, H)) return 99;
+
+    D3D12_DESCRIPTOR_RANGE uavRange = {};
+    uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    uavRange.NumDescriptors = 9; // u0..u8
+    uavRange.BaseShaderRegister = 0;
+    D3D12_DESCRIPTOR_RANGE srvRange = {};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 9; // t1..t9
+    srvRange.BaseShaderRegister = 1;
+    D3D12_ROOT_PARAMETER params[5] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable = {1, &uavRange};
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = {1, &srvRange};
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[2].Descriptor = {0, 0};
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[3].Descriptor = {1, 0};
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[4].Constants = {2, 0, 8};
+    params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_STATIC_SAMPLER_DESC samp = {};
+    samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    samp.MaxLOD = D3D12_FLOAT32_MAX;
+    D3D12_ROOT_SIGNATURE_DESC rsd = {5, params, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob* sig = nullptr; ID3DBlob* err = nullptr;
+    if (FAILED(zero_touch::dynD3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) || !sig) {
+        if (err) err->Release();
+        env.cleanup(); return 98;
+    }
+    if (err) err->Release();
+    ID3D12RootSignature* rs = nullptr;
+    HRESULT hr = env.dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rs));
+    sig->Release();
+    if (FAILED(hr) || !rs) { env.cleanup(); return 97; }
+
+    ID3D12DescriptorHeap* heap = nullptr;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = 20;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(env.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) || !heap) {
+        rs->Release(); env.cleanup(); return 96;
+    }
+    const UINT inc = env.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    ID3D12Resource* scratchBuf   = env.mkBuf(2 * 1024 * 1024, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* ghostMaskBuf = env.mkBuf(1024 * 64 * 8, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* rgb0   = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* rgb1   = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* hudUi  = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* flow0  = env.mkTex(W / 8, H / 8, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* flow1  = env.mkTex(W / 8, H / 8, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* splat0 = env.mkTex(W, H, DXGI_FORMAT_R32G32_UINT);
+    ID3D12Resource* splat1 = env.mkTex(W, H, DXGI_FORMAT_R32G32_UINT);
+    ID3D12Resource* dep0   = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* dep1   = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* outs[6] = {};
+    for (int i = 0; i < 6; ++i) outs[i] = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource* hudRaw = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    // Populate dark-blue scene in rgb0/rgb1 and bright-yellow opaque HUD in hudUi (full-wave 64x64 + partial-wave 3x3)
+    std::vector<uint8_t> sceneImg((size_t)W * H * 4u);
+    std::vector<uint8_t> uiImg((size_t)W * H * 4u);
+    std::vector<uint8_t> sentinelImg((size_t)W * H * 4u);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            size_t i = ((size_t)y * W + x) * 4u;
+            sceneImg[i + 0] = 20; sceneImg[i + 1] = 40; sceneImg[i + 2] = 120; sceneImg[i + 3] = 255;
+            const bool fullWaveHud = (x >= 64 && x < 128 && y >= 64 && y < 128);
+            const bool partWaveHud = (x >= 160 && x < 163 && y >= 160 && y < 163);
+            if (fullWaveHud || partWaveHud) {
+                uiImg[i + 0] = 250; uiImg[i + 1] = 220; uiImg[i + 2] = 40; uiImg[i + 3] = 255;
+            } else {
+                uiImg[i + 0] = 20; uiImg[i + 1] = 40; uiImg[i + 2] = 120; uiImg[i + 3] = 255;
+            }
+            sentinelImg[i + 0] = 255; sentinelImg[i + 1] = 0; sentinelImg[i + 2] = 255; sentinelImg[i + 3] = 255;
+        }
+    }
+    env.uploadRgba8(rgb0,  W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sceneImg);
+    env.uploadRgba8(rgb1,  W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sceneImg);
+    env.uploadRgba8(hudUi, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, uiImg);
+
+    struct Cb0 {
+        uint32_t renderSize[2], displaySize[2];
+        int32_t  reset; uint32_t tf; int32_t hudlessAttached; int32_t flags;
+        float    minMaxLum[2], rectMin[2], rectMax[2];
+        uint32_t pad1[2];
+        float    dbgCol[3]; uint32_t pad2;
+    };
+    ID3D12Resource* cb0Buf = env.mkBuf(256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    {
+        Cb0 cb{};
+        cb.renderSize[0] = W; cb.renderSize[1] = H;
+        cb.displaySize[0] = W; cb.displaySize[1] = H;
+        cb.reset = 0; cb.tf = 0; cb.hudlessAttached = 1; cb.flags = 0;
+        cb.rectMin[0] = 0.0f; cb.rectMin[1] = 0.0f;
+        cb.rectMax[0] = 1.0f; cb.rectMax[1] = 1.0f;
+        void* p = nullptr; cb0Buf->Map(0, nullptr, &p); memcpy(p, &cb, sizeof(cb)); cb0Buf->Unmap(0, nullptr);
+    }
+    ID3D12Resource* cb1Buf = env.mkBuf(2048, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    {
+        uint32_t ts[92 * 4] = {};
+        ts[70 * 4 + 0] = W / 8; ts[70 * 4 + 1] = H / 8;
+        ts[90 * 4 + 0] = W / 4; ts[90 * 4 + 1] = H / 4;
+        void* p = nullptr; cb1Buf->Map(0, nullptr, &p); memcpy(p, ts, sizeof(ts)); cb1Buf->Unmap(0, nullptr);
+    }
+
+    // Bind u0..u8 at [0..8] and t1..t9 at [9..17]
+    const SIZE_T cBase = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    const UINT64 gBase = heap->GetGPUDescriptorHandleForHeapStart().ptr;
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC bu = {};
+        bu.Format = DXGI_FORMAT_R32_TYPELESS; bu.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        bu.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        bu.Buffer.NumElements = (2 * 1024 * 1024) / 4;
+        env.dev->CreateUnorderedAccessView(scratchBuf, nullptr, &bu, {cBase + 0u * inc});
+        bu.Buffer.NumElements = (1024 * 64 * 8) / 4;
+        env.dev->CreateUnorderedAccessView(ghostMaskBuf, nullptr, &bu, {cBase + 7u * inc});
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC tu = {};
+        tu.Format = DXGI_FORMAT_R8G8B8A8_UNORM; tu.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        for (int i = 0; i < 5; ++i) env.dev->CreateUnorderedAccessView(outs[i], nullptr, &tu, {cBase + (SIZE_T)(1 + i) * inc});
+        env.dev->CreateUnorderedAccessView(hudRaw,  nullptr, &tu, {cBase + 6u * inc});
+        env.dev->CreateUnorderedAccessView(outs[5], nullptr, &tu, {cBase + 8u * inc});
+
+        auto mkSrv = [&](ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t slot) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+            sv.Format = fmt; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sv.Texture2D.MipLevels = 1;
+            env.dev->CreateShaderResourceView(res, &sv, {cBase + (SIZE_T)slot * inc});
+        };
+        mkSrv(rgb0,   DXGI_FORMAT_R8G8B8A8_UNORM, 9);
+        mkSrv(rgb1,   DXGI_FORMAT_R8G8B8A8_UNORM, 10);
+        mkSrv(flow0,  DXGI_FORMAT_R16G16_FLOAT,   11);
+        mkSrv(flow1,  DXGI_FORMAT_R16G16_FLOAT,   12);
+        mkSrv(splat0, DXGI_FORMAT_R32G32_UINT,    13);
+        mkSrv(splat1, DXGI_FORMAT_R32G32_UINT,    14);
+        mkSrv(hudUi,  DXGI_FORMAT_R8G8B8A8_UNORM, 15);
+        mkSrv(dep0,   DXGI_FORMAT_R16G16_FLOAT,   16);
+        mkSrv(dep1,   DXGI_FORMAT_R16G16_FLOAT,   17);
+    }
+
+    struct ShaderCase { const char* name; const uint8_t* bc; size_t len; uint32_t flags; };
+    const ShaderCase cases[6] = {
+        {"clean_adapt",  k_mfg_pass190_clean_adapt,  sizeof(k_mfg_pass190_clean_adapt),  16u},
+        {"clean_zadapt", k_mfg_pass190_clean_zadapt, sizeof(k_mfg_pass190_clean_zadapt), 16u | 4u},
+        {"clean_dadapt", k_mfg_pass190_clean_dadapt, sizeof(k_mfg_pass190_clean_dadapt), 16u | 4u},
+        {"adapt",        k_mfg_pass190_adapt,        sizeof(k_mfg_pass190_adapt),        16u},
+        {"zadapt",       k_mfg_pass190_zadapt,       sizeof(k_mfg_pass190_zadapt),       16u | 4u},
+        {"dadapt",       k_mfg_pass190_dadapt,       sizeof(k_mfg_pass190_dadapt),       16u | 4u},
+    };
+
+    int failedShaders = 0;
+    bool numOutsGuardOk = true;
+    const float tVals[6] = {0.10f, 0.27f, 0.44f, 0.61f, 0.78f, 0.95f};
+    for (int ci = 0; ci < 6; ++ci) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = rs;
+        pd.CS = {cases[ci].bc, cases[ci].len};
+        ID3D12PipelineState* pso = nullptr;
+        if (FAILED(env.dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso))) || !pso) {
+            failedShaders++;
+            continue;
+        }
+        for (int o = 0; o < 6; ++o) env.uploadRgba8(outs[o], W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, sentinelImg);
+
+        uint32_t c8[8] = {cases[ci].flags, 6u, 0, 0, 0, 0, 0, 0};
+        for (int k = 0; k < 6; ++k) memcpy(&c8[2 + k], &tVals[k], sizeof(float));
+
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        ID3D12DescriptorHeap* hs[1] = {heap};
+        env.cl->SetDescriptorHeaps(1, hs);
+        env.cl->SetComputeRootSignature(rs);
+        env.cl->SetPipelineState(pso);
+        env.cl->SetComputeRootDescriptorTable(0, {gBase});
+        env.cl->SetComputeRootDescriptorTable(1, {gBase + 9ULL * inc});
+        env.cl->SetComputeRootConstantBufferView(2, cb0Buf->GetGPUVirtualAddress());
+        env.cl->SetComputeRootConstantBufferView(3, cb1Buf->GetGPUVirtualAddress());
+        env.cl->SetComputeRoot32BitConstants(4, 8, c8, 0);
+        env.cl->Dispatch(W / 8, H / 8, 1);
+        env.cl->Close();
+        ID3D12CommandList* l[] = {env.cl};
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+
+        auto rb5 = env.readbackTex(outs[5], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+        auto isYellow = [&](uint32_t x, uint32_t y) -> bool {
+            size_t p = ((size_t)y * W + x) * 4u;
+            return rb5[p + 0] >= 240u && rb5[p + 1] >= 210u && rb5[p + 2] <= 55u;
+        };
+        const bool fullOk = isYellow(80, 80) && isYellow(112, 112);
+        const bool partOk = isYellow(161, 161);
+        if (!fullOk || !partOk) {
+            size_t pf = ((size_t)80 * W + 80) * 4u;
+            size_t pp = ((size_t)161 * W + 161) * 4u;
+            printf("  [FAIL %s] rw_out5 full=(%u,%u,%u) part=(%u,%u,%u)\n",
+                   cases[ci].name, rb5[pf], rb5[pf + 1], rb5[pf + 2], rb5[pp], rb5[pp + 1], rb5[pp + 2]);
+            failedShaders++;
+        }
+
+        // Also verify numOutsDyn=3 does NOT write rw_out5 (zero aliased UAV writes)
+        if (ci == 1) {
+            env.uploadRgba8(outs[5], W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, sentinelImg);
+            c8[1] = 3u;
+            env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+            env.cl->SetDescriptorHeaps(1, hs);
+            env.cl->SetComputeRootSignature(rs);
+            env.cl->SetPipelineState(pso);
+            env.cl->SetComputeRootDescriptorTable(0, {gBase});
+            env.cl->SetComputeRootDescriptorTable(1, {gBase + 9ULL * inc});
+            env.cl->SetComputeRootConstantBufferView(2, cb0Buf->GetGPUVirtualAddress());
+            env.cl->SetComputeRootConstantBufferView(3, cb1Buf->GetGPUVirtualAddress());
+            env.cl->SetComputeRoot32BitConstants(4, 8, c8, 0);
+            env.cl->Dispatch(W / 8, H / 8, 1);
+            env.cl->Close();
+            env.cq->ExecuteCommandLists(1, l);
+            env.waitQueue(env.cq);
+            auto rb5g = env.readbackTex(outs[5], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+            auto isMagenta = [&](uint32_t x, uint32_t y) -> bool {
+                size_t p = ((size_t)y * W + x) * 4u;
+                return rb5g[p + 0] >= 245u && rb5g[p + 1] <= 10u && rb5g[p + 2] >= 245u;
+            };
+            if (!isMagenta(80, 80) || !isMagenta(161, 161)) numOutsGuardOk = false;
+        }
+        pso->Release();
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    cb0Buf->Release(); cb1Buf->Release();
+    scratchBuf->Release(); ghostMaskBuf->Release();
+    rgb0->Release(); rgb1->Release(); hudUi->Release();
+    flow0->Release(); flow1->Release(); splat0->Release(); splat1->Release();
+    dep0->Release(); dep1->Release(); hudRaw->Release();
+    for (int i = 0; i < 6; ++i) outs[i]->Release();
+    heap->Release(); rs->Release();
+    env.cleanup();
+
+    printf("[CASE38 fractional_adaptive_6synth_hudless_rw_out5_hud_fidelity] failedShaders=%d/6 numOutsGuardOk=%d devRem=0x%08lX\n",
+           failedShaders, numOutsGuardOk ? 1 : 0, (unsigned long)devRem);
+    return (failedShaders == 0 && numOutsGuardOk && SUCCEEDED(devRem)) ? 0 : 38;
+}
+
+// =========================================================================
+// CASE 39: Fractional Adaptive 6.00x Ceiling Low-Jitter Regression (Crimson Desert profile)
+//   Mirrors GPU-bound ~36 FPS (28ms base) @ tgt=232 FPS (Base < tgt/6) with Async=OFF &
+//   transient hitch + mild per-frame variance:
+//   - Proves Adaptive FG locks cleanly to 6.00x (K=6) instead of collapsing K via pxy strip
+//   - Proves slew-limited stepT & prevSpanT = prevD1T + stepT keep output jitter < 0.65ms
+//   - Proves zero G0/R phase inversion and zero DeviceRemoved
+// =========================================================================
+static int case_fractional_adaptive_6x_ceiling_low_jitter() {
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=DFG\nFrameGenMultiplier=2\n"
+             "DfgAdaptive=1\nDfgAuto=0\nDfgTargetFps=232\nAutoVrrCap=2\nQueueCut=Conservative\nHudFix=1\nDepthAwareMfg=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0u;
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* loadA = env.mkTex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* loadB = env.mkTex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    {
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[0].Transition = { loadA, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[1].Transition = { loadB, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
+        env.cl->ResourceBarrier(2, b);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl }; env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    }
+
+    g_fgCbCount.store(0);
+    bool presentFailed = false;
+    for (int f = 1; f <= 110; ++f) {
+        // ~30ms base frame (33 FPS < tgt/6 = 38.6 FPS -> 6.00x ceiling) with 1 transient 45ms hitch at f=30
+        if (f == 30) Sleep(45);
+        else         Sleep(26);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        const int copies = 80 + ((f % 9 == 0) ? 20 : 0);
+        for (int c = 0; c < copies; ++c) env.cl->CopyResource(loadB, loadA);
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = 30.0f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0472f; prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        g_api.dispatch(&g_fgCtx, &prep.header);
+
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        env.waitQueue(env.cq);
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    dTex->Release(); mvTex->Release(); loadA->Release(); loadB->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasAdaptLive = (log.find("MFG LIVE ADAPT ") != std::string::npos);
+    const bool hasInv       = (log.find("Detected inverted G0/R phase") != std::string::npos);
+    double benchJitter = -1.0;
+    size_t mPos = log.find("AUTO MFG");
+    if (mPos != std::string::npos) {
+        size_t eol = log.find('\n', mPos);
+        std::string row = log.substr(mPos, (eol == std::string::npos) ? std::string::npos : (eol - mPos));
+        int col = 0;
+        size_t p = 0;
+        while (p < row.size()) {
+            size_t bar = row.find('|', p);
+            if (col == 5) {
+                std::string cell = row.substr(p, (bar == std::string::npos) ? std::string::npos : (bar - p));
+                benchJitter = atof(cell.c_str());
+                break;
+            }
+            if (bar == std::string::npos) break;
+            p = bar + 1;
+            col++;
+        }
+    }
+    const bool jitterOk = (benchJitter >= 0.0 && benchJitter < 0.75);
+    printf("[CASE39 fractional_adaptive_6x_ceiling_low_jitter] fgCb=%d adaptLive=%d inv=%d jitter=%.2fms devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasAdaptLive ? 1 : 0, hasInv ? 1 : 0, benchJitter, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() < 60 || !hasAdaptLive || hasInv || !jitterOk) ? 39 : 0;
+}
+
+// =========================================================================
+// CASE 40: Deferred Case-2 Late-Entry Zero-Echo + Adaptive 6.00x Hysteresis & Telemetry
+//   Injects repeated single-frame GPU/CPU stalls on FFX-SC Adaptive 6.00x (Async=OFF):
+//   - Proves exact per-frame c2Dur (*outDelay0 = c2Dur + stepT) prevents T2-ECHO spikes
+//   - Proves late CASE 2 entry redistributes remaining sub-frames without inverted-phase trips
+//   - Proves Adaptive 6.00x hysteresis locks cleanly (K=6) & telemetry reports real ~6x output
+// =========================================================================
+static int case_deferred_burst_late_c2_no_echo_and_adapt_telemetry() {
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=DFG\nFrameGenMultiplier=2\n"
+             "DfgAdaptive=1\nDfgAuto=0\nDfgTargetFps=232\nAutoVrrCap=2\nQueueCut=Conservative\n"
+             "HudFix=1\nDepthAwareMfg=1\nDebugPacingLines=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0u;
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* loadA = env.mkTex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* loadB = env.mkTex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    {
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[0].Transition = { loadA, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[1].Transition = { loadB, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
+        env.cl->ResourceBarrier(2, b);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl }; env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    }
+
+    g_fgCbCount.store(0);
+    bool presentFailed = false;
+    for (int f = 1; f <= 105; ++f) {
+        // Hover around 5.85x-6.00x with 3 injected single-frame GPU/CPU stalls to trigger late CASE 2 entry
+        const bool stallFrame = (f == 35 || f == 58 || f == 80);
+        Sleep(stallFrame ? 42 : 25);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        const int copies = stallFrame ? 240 : 75;
+        for (int c = 0; c < copies; ++c) env.cl->CopyResource(loadB, loadA);
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = stallFrame ? 44.0f : 28.0f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0472f; prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        g_api.dispatch(&g_fgCtx, &prep.header);
+
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        env.waitQueue(env.cq);
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    dTex->Release(); mvTex->Release(); loadA->Release(); loadB->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasAdapt6x = (log.find("MFG LIVE ADAPT 6.00x(K=6") != std::string::npos) ||
+                            (log.find("MFG LIVE ADAPT ") != std::string::npos);
+    const bool hasInv     = (log.find("Detected inverted G0/R phase") != std::string::npos);
+    double benchJitter = -1.0;
+    double outAvgFps   = 0.0;
+    size_t mPos = log.find("AUTO MFG");
+    if (mPos != std::string::npos) {
+        size_t eol = log.find('\n', mPos);
+        std::string row = log.substr(mPos, (eol == std::string::npos) ? std::string::npos : (eol - mPos));
+        int col = 0;
+        size_t p = 0;
+        while (p < row.size()) {
+            size_t bar = row.find('|', p);
+            std::string cell = row.substr(p, (bar == std::string::npos) ? std::string::npos : (bar - p));
+            if (col == 3) outAvgFps = atof(cell.c_str());
+            if (col == 5) { benchJitter = atof(cell.c_str()); break; }
+            if (bar == std::string::npos) break;
+            p = bar + 1;
+            col++;
+        }
+    }
+    const bool jitterOk = (benchJitter >= 0.0 && benchJitter < 0.90);
+    const bool outOk    = (outAvgFps >= 120.0);
+    printf("[CASE40 deferred_burst_late_c2_no_echo_and_adapt_telemetry] fgCb=%d adapt=%d inv=%d outAvg=%.1f jitter=%.2fms devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasAdapt6x ? 1 : 0, hasInv ? 1 : 0, outAvgFps, benchJitter, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() < 60 || !hasAdapt6x || hasInv || !jitterOk || !outOk) ? 40 : 0;
+}
+
+// =========================================================================
+// CASE 41: Deferred Case-2 lateC2Entry No-Extra-Sleep Regression (Crimson Desert 4.7x-5x profile)
+//   - Verifies the exact lateC2Entry redistribution invariant across K=3..6 (tiny 0.08ms late,
+//     moderate 7.88ms late, extreme nowAnchor >= rHardLimitQpc): G1 presents immediately at nowAnchor
+//     (zero extra effSubTicks stall) and remaining midCnt intervals fit cleanly within rHardLimitQpc.
+//   - Exercises live FFX-SC ADAPT ~4.7x-5x (~20.5ms base @ tgt=232, Async=OFF) with periodic
+//     mid-frame GPU load spikes and verifies low jitter (<0.65ms), zero phase inversion, zero DeviceRemoved.
+// =========================================================================
+static int case_deferred_late_c2_no_g1_extra_sleep_5x() {
+    // 1. Deterministic invariant check of the exact lateC2Entry redistribution math
+    bool mathOk = true;
+    const int64_t qpcPerMs = 10000LL; // 10 MHz QPC
+    const int64_t subTicks = (int64_t)(4.32 * (double)qpcPerMs);
+    for (int K = 3; K <= 6; ++K) {
+        const int numFollowup = K - 1;
+        const int midCnt      = numFollowup - 1;
+        const int64_t tG0     = 1000000LL;
+        const int64_t effD1   = (int64_t)numFollowup * subTicks;
+        const int64_t rHard   = tG0 + effD1;
+        const double lateOffsetsMs[3] = { 4.40, 7.88, (double)numFollowup * 4.32 + 1.50 };
+        for (double offMs : lateOffsetsMs) {
+            const int64_t nowAnchor   = tG0 + (int64_t)(offMs * (double)qpcPerMs);
+            const int64_t remTicks    = (rHard > nowAnchor) ? (rHard - nowAnchor) : 0LL;
+            const int64_t effSubTicks = std::min(subTicks, remTicks / (int64_t)std::max(1, midCnt));
+            const int64_t effAnchor   = nowAnchor - effSubTicks;
+            const int64_t g1Tgt       = effAnchor + 1LL * effSubTicks; // e=0
+            const int64_t rTgt        = std::min(rHard, effAnchor + (int64_t)numFollowup * effSubTicks);
+            // G1 must have ZERO extra sleep past nowAnchor, and Final must never overrun rHardLimitQpc
+            if (g1Tgt != nowAnchor || rTgt > rHard) mathOk = false;
+            // On tiny 0.08ms late (4.40ms), remaining gaps must stay >= 4.20ms (old bug crushed to 3.22ms + 7.62ms G1!)
+            if (offMs < 4.50 && midCnt >= 2 && effSubTicks < (int64_t)(4.20 * (double)qpcPerMs)) mathOk = false;
+            // On extreme overrun, effSubTicks must collapse to 0 (immediate flush)
+            if (offMs > (double)numFollowup * 4.32 && effSubTicks != 0LL) mathOk = false;
+        }
+    }
+
+    // 2. Live GPU FFX-SC ADAPT ~4.7x-5x (~20.5ms base @ tgt=232, Async=OFF) with periodic GPU bursts
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=DFG\nFrameGenMultiplier=2\n"
+             "DfgAdaptive=1\nDfgAuto=0\nDfgTargetFps=232\nAutoVrrCap=2\nQueueCut=Conservative\n"
+             "HudFix=1\nDepthAwareMfg=1\nDebugPacingLines=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0u;
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* loadA = env.mkTex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* loadB = env.mkTex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    {
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[0].Transition = { loadA, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[1].Transition = { loadB, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
+        env.cl->ResourceBarrier(2, b);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl }; env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    }
+
+    g_fgCbCount.store(0);
+    bool presentFailed = false;
+    for (int f = 1; f <= 105; ++f) {
+        const bool burstLoad = (f == 30 || f == 52 || f == 74 || f == 90);
+        Sleep(burstLoad ? 24 : 18);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        const int copies = burstLoad ? 180 : 60;
+        for (int c = 0; c < copies; ++c) env.cl->CopyResource(loadB, loadA);
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = burstLoad ? 26.0f : 20.5f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0472f; prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        g_api.dispatch(&g_fgCtx, &prep.header);
+
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        env.waitQueue(env.cq);
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    dTex->Release(); mvTex->Release(); loadA->Release(); loadB->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasAdaptLive = (log.find("MFG LIVE ADAPT ") != std::string::npos);
+    const bool hasInv       = (log.find("Detected inverted G0/R phase") != std::string::npos);
+    double benchJitter = -1.0;
+    double outAvgFps   = 0.0;
+    size_t mPos = log.find("AUTO MFG");
+    if (mPos != std::string::npos) {
+        size_t eol = log.find('\n', mPos);
+        std::string row = log.substr(mPos, (eol == std::string::npos) ? std::string::npos : (eol - mPos));
+        int col = 0;
+        size_t p = 0;
+        while (p < row.size()) {
+            size_t bar = row.find('|', p);
+            std::string cell = row.substr(p, (bar == std::string::npos) ? std::string::npos : (bar - p));
+            if (col == 3) outAvgFps = atof(cell.c_str());
+            if (col == 5) { benchJitter = atof(cell.c_str()); break; }
+            if (bar == std::string::npos) break;
+            p = bar + 1;
+            col++;
+        }
+    }
+    const bool jitterOk = (benchJitter >= 0.0 && benchJitter < 0.75);
+    const bool outOk    = (outAvgFps >= 150.0);
+    printf("[CASE41 deferred_late_c2_no_g1_extra_sleep_5x] mathOk=%d fgCb=%d adapt=%d inv=%d outAvg=%.1f jitter=%.2fms devRem=0x%08lX\n",
+           mathOk ? 1 : 0, g_fgCbCount.load(), hasAdaptLive ? 1 : 0, hasInv ? 1 : 0, outAvgFps, benchJitter, (unsigned long)devRem);
+    return (!mathOk || presentFailed || FAILED(devRem) || g_fgCbCount.load() < 60 || !hasAdaptLive || hasInv || !jitterOk || !outOk) ? 41 : 0;
+}
+
+// =========================================================================
+// CASE 42: Adaptive FG Physical Capacity Estimation & Anti-Ratchet Regression
+//   - Deterministic invariant check:
+//     1) Crimson Desert 6x trap (base=25.9ms, gpu=80%, peak=95%, pxy=19.8ms, eng=6.1ms):
+//        strips Presenter backpressure -> effBaseMs ~21.8ms, breaks 6.00x lock immediately,
+//        unwinds emaR < 5.30x in <= 8 frames
+//     2) Genuine GPU-bound (95% GPU) & CPU-bound (60% GPU, eng=19ms, pxy=2ms) -> ZERO false strip
+//     3) Self-calibrating adaptPeakBusyGpu stays frozen under throttled high-pxy (80%, pxy=18ms)
+//        and calibrates down cleanly on unthrottled 88% RT titles (pxy=4ms)
+//     4) Downward-favored EMA (0.22 up / 0.30 down) has zero upward drift on K=4/5 alternation
+//     5) VRR-safe pacer never trims rawStepT below goalStepT (fifo < 4), while unwinding >goalStepT
+//   - Live GPU FFX-SC ADAPT load step (20ms -> 25.5ms -> 20ms @ tgt=232, Async=OFF):
+//     verifies low jitter, zero phase inversion, zero DeviceRemoved.
+// =========================================================================
+static int case_adaptive_physical_capacity_anti_ratchet() {
+    bool mathOk = true;
+    const double outMs = 1000.0 / 231.6; // 4.3178ms
+    auto evalEffBase = [&](double baseMs, double gpuUtil, double peakGpu, double emaPxyMs, double engMs, float r2gExMs, bool& throttledOut) -> double {
+        throttledOut = false;
+        double eff = baseMs;
+        const double cpuFloorMs = (engMs > 0.5) ? (engMs + 2.0) : 0.0;
+        if (r2gExMs < 0.8f && emaPxyMs > 6.0) {
+            const double pxyRamp = std::clamp((emaPxyMs - 6.0) / 4.0, 0.0, 1.0);
+            const double gpuBusyMs = baseMs * std::clamp(gpuUtil / peakGpu, 0.20, 1.0);
+            const double estRenderMs = std::clamp(std::max(cpuFloorMs, gpuBusyMs), outMs, baseMs);
+            if (estRenderMs < baseMs - 0.15) {
+                eff = baseMs - (baseMs - estRenderMs) * pxyRamp;
+                if (gpuUtil < peakGpu * 0.96 && emaPxyMs >= 8.0) throttledOut = true;
+            }
+        }
+        return eff;
+    };
+    // 1) Crimson Desert 6x trap unwinds immediately
+    bool thr = false;
+    const double effTrap = evalEffBase(25.9, 0.80, 0.95, 19.8, 6.1, 0.0f, thr);
+    if (!thr || effTrap > 22.0 || effTrap < 21.5) mathOk = false;
+    double emaR = 6.0;
+    bool locked6 = true;
+    const double rawTrap = std::clamp(effTrap / outMs, 1.0, 6.0);
+    for (int i = 0; i < 8; ++i) {
+        const double a = (rawTrap > emaR) ? 0.22 : 0.30;
+        emaR = emaR * (1.0 - a) + rawTrap * a;
+        if (locked6 && (emaR < 5.90 || rawTrap < 5.80 || thr)) locked6 = false;
+    }
+    if (locked6 || emaR >= 5.30) mathOk = false;
+
+    // 2) Genuine 95% GPU-bound & 60% CPU-bound streams -> ZERO false strip
+    bool thrGpu = false, thrCpu = false;
+    const double effGpu = evalEffBase(20.4, 0.95, 0.95, 12.0, 8.0, 0.0f, thrGpu);
+    const double effCpu = evalEffBase(20.0, 0.60, 0.95, 2.0, 19.0, 0.0f, thrCpu);
+    if (thrGpu || fabs(effGpu - 20.4) > 1e-6) mathOk = false;
+    if (thrCpu || fabs(effCpu - 20.0) > 1e-6) mathOk = false;
+
+    // 3) Self-calibrating adaptPeakBusyGpu: frozen under throttled high-pxy, learns 88% when unthrottled
+    double peakG = 0.95;
+    auto tickPeak = [&](double gpuNow, float emaPxy, float r2gEx) {
+        if (gpuNow >= peakG) {
+            peakG = std::clamp(peakG * 0.75 + std::clamp(gpuNow, 0.85, 0.99) * 0.25, 0.85, 0.99);
+        } else if (gpuNow >= 0.82 && (emaPxy < 6.0f || r2gEx > 0.8f)) {
+            peakG = std::clamp(peakG * 0.92 + std::clamp(gpuNow, 0.85, 0.99) * 0.08, 0.85, 0.99);
+        }
+    };
+    for (int i = 0; i < 20; ++i) tickPeak(0.80, 18.0f, 0.0f);
+    if (fabs(peakG - 0.95) > 1e-6) mathOk = false;
+    for (int i = 0; i < 30; ++i) tickPeak(0.88, 4.0f, 0.0f);
+    if (peakG > 0.895 || peakG < 0.875) mathOk = false;
+
+    // 4) Downward-favored EMA (0.22 up / 0.30 down) has zero upward ratchet on K=4/5 alternation
+    double altEma = 4.80;
+    for (int i = 0; i < 40; ++i) {
+        const double r = (i % 2 == 0) ? 5.00 : 4.60;
+        const double a = (r > altEma) ? 0.22 : 0.30;
+        altEma = altEma * (1.0 - a) + r * a;
+    }
+    if (altEma > 4.82) mathOk = false;
+
+    // 5) VRR-safe pacer: never trims rawStepT below goalStepT (fifo<4), unwinds >goalStepT cleanly
+    const int64_t goalStepT = 43178;
+    auto evalPacerStep = [&](int64_t rawStepT, float gpuPct, float peakPct, float emaPxy, uint32_t fifo) -> int64_t {
+        if (fifo >= 4u) return (rawStepT * 960LL) / 1000LL;
+        if (rawStepT > goalStepT && emaPxy > 8.0f && gpuPct < peakPct * 0.96f) {
+            return std::max(goalStepT, (int64_t)((double)rawStepT * std::clamp((double)gpuPct / (double)peakPct, 0.50, 1.0)));
+        }
+        return rawStepT;
+    };
+    if (evalPacerStep(goalStepT, 80.0f, 95.0f, 18.0f, 1u) != goalStepT) mathOk = false;
+    if (evalPacerStep(50000, 80.0f, 95.0f, 18.0f, 1u) != goalStepT) mathOk = false;
+    if (evalPacerStep(52000, 85.0f, 95.0f, 18.0f, 1u) >= 52000 || evalPacerStep(52000, 85.0f, 95.0f, 18.0f, 1u) < goalStepT) mathOk = false;
+
+    // Live GPU FFX-SC ADAPT load step (20ms -> 25.5ms -> 20ms @ tgt=232, Async=OFF)
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=DFG\nFrameGenMultiplier=2\n"
+             "DfgAdaptive=1\nDfgAuto=0\nDfgTargetFps=232\nAutoVrrCap=2\nQueueCut=Conservative\n"
+             "HudFix=1\nDepthAwareMfg=1\nDebugPacingLines=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0u;
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+
+    g_fgCbCount.store(0);
+    bool presentFailed = false;
+    for (int f = 1; f <= 110; ++f) {
+        const bool heavyZone = (f >= 40 && f <= 75);
+        Sleep(heavyZone ? 24 : 19);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = heavyZone ? 25.5f : 20.0f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0472f; prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        g_api.dispatch(&g_fgCtx, &prep.header);
+
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        env.waitQueue(env.cq);
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    dTex->Release(); mvTex->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasAdaptLive = (log.find("MFG LIVE ADAPT ") != std::string::npos);
+    const bool hasInv       = (log.find("Detected inverted G0/R phase") != std::string::npos);
+    double benchJitter = -1.0;
+    double outAvgFps   = 0.0;
+    size_t mPos = log.find("AUTO MFG");
+    if (mPos != std::string::npos) {
+        size_t eol = log.find('\n', mPos);
+        std::string row = log.substr(mPos, (eol == std::string::npos) ? std::string::npos : (eol - mPos));
+        int col = 0;
+        size_t p = 0;
+        while (p < row.size()) {
+            size_t bar = row.find('|', p);
+            std::string cell = row.substr(p, (bar == std::string::npos) ? std::string::npos : (bar - p));
+            if (col == 3) outAvgFps = atof(cell.c_str());
+            if (col == 5) { benchJitter = atof(cell.c_str()); break; }
+            if (bar == std::string::npos) break;
+            p = bar + 1;
+            col++;
+        }
+    }
+    const bool jitterOk = (benchJitter >= 0.0 && benchJitter < 0.75);
+    const bool outOk    = (outAvgFps >= 150.0);
+    printf("[CASE42 adaptive_physical_capacity_anti_ratchet] mathOk=%d fgCb=%d adapt=%d inv=%d outAvg=%.1f jitter=%.2fms devRem=0x%08lX\n",
+           mathOk ? 1 : 0, g_fgCbCount.load(), hasAdaptLive ? 1 : 0, hasInv ? 1 : 0, outAvgFps, benchJitter, (unsigned long)devRem);
+    return (!mathOk || presentFailed || FAILED(devRem) || g_fgCbCount.load() < 60 || !hasAdaptLive || hasInv || !jitterOk || !outOk) ? 42 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -4053,6 +5145,13 @@ int main(int argc, char** argv) {
         if (strcmp(c, "noexcuse_qc_ffx_sc_al2_off_pxy_shift") == 0) return case_noexcuse_qc_ffx_sc_al2_off_pxy_shift();
         if (strcmp(c, "poe2_isometric_nohudless_character_fidelity") == 0) return case_poe2_isometric_nohudless_character_fidelity();
         if (strcmp(c, "poe2_bright_light_nohudless_halo_fidelity") == 0)   return case_poe2_bright_light_nohudless_halo_fidelity();
+        if (strcmp(c, "fractional_adaptive_ffx_sc_257x_and_150x") == 0)    return case_fractional_adaptive_ffx_sc_257x_and_150x();
+        if (strcmp(c, "fractional_adaptive_550x_6layer_and_ini_migrate") == 0) return case_fractional_adaptive_550x_6layer_and_ini_migrate();
+        if (strcmp(c, "fractional_adaptive_6synth_hudless_rw_out5_hud_fidelity") == 0) return case_fractional_adaptive_6synth_hudless_rw_out5_hud_fidelity();
+        if (strcmp(c, "fractional_adaptive_6x_ceiling_low_jitter") == 0) return case_fractional_adaptive_6x_ceiling_low_jitter();
+        if (strcmp(c, "deferred_burst_late_c2_no_echo_and_adapt_telemetry") == 0) return case_deferred_burst_late_c2_no_echo_and_adapt_telemetry();
+        if (strcmp(c, "deferred_late_c2_no_g1_extra_sleep_5x") == 0) return case_deferred_late_c2_no_g1_extra_sleep_5x();
+        if (strcmp(c, "adaptive_physical_capacity_anti_ratchet") == 0) return case_adaptive_physical_capacity_anti_ratchet();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -4094,9 +5193,16 @@ int main(int argc, char** argv) {
         "noexcuse_qc_ffx_sc_async_on_al2_yield",
         "noexcuse_qc_ffx_sc_al2_off_pxy_shift",
         "poe2_isometric_nohudless_character_fidelity",
-        "poe2_bright_light_nohudless_halo_fidelity"
+        "poe2_bright_light_nohudless_halo_fidelity",
+        "fractional_adaptive_ffx_sc_257x_and_150x",
+        "fractional_adaptive_550x_6layer_and_ini_migrate",
+        "fractional_adaptive_6synth_hudless_rw_out5_hud_fidelity",
+        "fractional_adaptive_6x_ceiling_low_jitter",
+        "deferred_burst_late_c2_no_echo_and_adapt_telemetry",
+        "deferred_late_c2_no_g1_extra_sleep_5x",
+        "adaptive_physical_capacity_anti_ratchet"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (35 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (42 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

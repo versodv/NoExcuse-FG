@@ -221,14 +221,86 @@ static HRESULT handleRealPresent(
         }
     }
 
-    // CASE 1 (edi = 0): Generated Sub-frame G0_n in 3x..6x mode!
+    // Adaptive K=1 (1.0x..2.0x) single-frame interval handling on FFX-SC:
+    //   - If lastIsReal (AL2=OFF 1.0x passthrough): swallow CASE 1 (G0) and let CASE 2 present untouched R_n.
+    //   - Else (synthesized G0 at t_0, or AL2=ON t_0=0.99): present bb0 (G0 with 0x0C) and swallow CASE 2!
+    if (!directMode && ent.isGenerated && ent.isAdaptive && ent.totalFrames == 1 && g_mfg.presentQueue && sc4) {
+        g_mfg.deferredBurst.active = false;
+        if (ent.lastIsReal) {
+            g_mfg.adaptSwallowNextCase2 = false;
+            return S_OK;
+        }
+        UINT idx0 = sc4->GetCurrentBackBufferIndex();
+        ID3D12Resource* bb0 = nullptr;
+        if (SUCCEEDED(sc4->GetBuffer(idx0, IID_PPV_ARGS(&bb0))) && bb0 && ensurePresentCmd(bb0)) {
+            if (needOverlay) {
+                submitSubFrameBlitAsync(bb0, nullptr, D3D12_RESOURCE_STATE_COMMON, true, true);
+            }
+            bb0->Release();
+        } else if (bb0) {
+            bb0->Release();
+        }
+        if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 1, ent.mult);
+        Al2Source al2Src = Al2Source::None;
+        void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true);
+        if (al2Ext && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
+            markAmdAntiLag2InterpolatedG0(al2Ext, al2Src);
+        }
+        maybeAllowTearingRetry(true);
+        const bool tearFreeCfg = g_mfg.tearFreeMailbox.load(std::memory_order_acquire);
+        const bool gameVsync = g_mfg.gameRequestedVsync.load(std::memory_order_acquire);
+        const bool canTearReal = g_mfg.realScCanTear.load(std::memory_order_acquire);
+        const bool isFseReal = g_mfg.realScIsFullscreen.load(std::memory_order_acquire);
+        const bool tearBlocked = g_mfg.tearingOverrideBlocked.load(std::memory_order_acquire);
+        const bool wantTearFree = tearFreeCfg || (syncInterval > 0) || gameVsync;
+        const UINT baseFl = wantTearFree ? (flags & ~DXGI_PRESENT_ALLOW_TEARING) : (flags & DXGI_PRESENT_ALLOW_TEARING);
+        UINT useFl = (!wantTearFree && baseFl == 0 && canTearReal && !isFseReal && !tearBlocked) ? DXGI_PRESENT_ALLOW_TEARING : baseFl;
+        if (!directMode && g_mfg.pacerHookActive && g_mfg.lastRealWasDeferred && g_mfg.qpcFreq.QuadPart > 0) {
+            const int64_t prevRK1 = g_mfg.lastRealFramePresentQpc.load(std::memory_order_acquire);
+            const int64_t stepK1  = g_mfg.amdStepTicks.load(std::memory_order_acquire);
+            if (prevRK1 > 0 && stepK1 > 0) {
+                const double stepK1Ms = 1000.0 * (double)stepK1 / (double)g_mfg.qpcFreq.QuadPart;
+                hybridWaitUntil(prevRK1 + stepK1, std::clamp(stepK1Ms * 1.15, 0.5, 35.0));
+            }
+        }
+        LARGE_INTEGER k1Qpc{};
+        QueryPerformanceCounter(&k1Qpc);
+        HRESULT hrK1 = callOrig(0, useFl);
+        if (hrK1 == DXGI_ERROR_INVALID_CALL && (useFl & DXGI_PRESENT_ALLOW_TEARING) && baseFl == 0) {
+            g_mfg.tearingOverrideBlocked.store(true, std::memory_order_release);
+            hrK1 = callOrig(0, 0);
+        }
+        g_mfg.deferredBurst.tG0Qpc  = k1Qpc.QuadPart;
+        g_mfg.adaptSwallowNextCase2 = true;
+        g_mfg.haveRealTarget        = false;
+        return hrK1;
+    }
+    if (!directMode && !ent.isGenerated && g_mfg.adaptSwallowNextCase2) {
+        g_mfg.adaptSwallowNextCase2 = false;
+        g_mfg.deferredBurst.active  = false;
+        const int64_t rawDelta = enterQpc.QuadPart - g_mfg.deferredBurst.tG0Qpc;
+        const int64_t stepNow  = g_mfg.amdStepTicks.load(std::memory_order_acquire);
+        if (rawDelta >= 0 && (stepNow <= 0 || rawDelta <= stepNow * 2LL)) {
+            const int64_t prevD = g_mfg.deferredAmdDeltaTicks.load(std::memory_order_relaxed);
+            const int64_t nextD = (prevD <= 0) ? rawDelta : ((prevD * 6LL + rawDelta * 4LL) / 10LL);
+            g_mfg.deferredAmdDeltaTicks.store(nextD, std::memory_order_release);
+        }
+        const int64_t k1PresQpc = (g_mfg.deferredBurst.tG0Qpc > 0) ? g_mfg.deferredBurst.tG0Qpc : enterQpc.QuadPart;
+        g_mfg.lastRealFramePresentQpc.store(k1PresQpc, std::memory_order_release);
+        g_mfg.lastRealWasDeferred = true;
+        return S_OK;
+    }
+
+    // CASE 1 (edi = 0): Generated Sub-frame G0_n in 3x..6x mode (or Fractional Adaptive K >= 2)!
     // AMD's Presenter Thread already slept *outDelay0 = 1/N * baseTicks and tagged G0_n INTERPOLATED (0x0C),
     // and will sleep *outDelay1 = (N-1)/N * baseTicks between CASE 1 exit and CASE 2 (R_n).
     // In Direct-SwapChain mode (no AMD pacer), measure true G0->G0 base period T_base and space G0..G_{N-2}
     // at 0, 1/N .. (N-2)/N * 0.975*T_base, then align R_n to (N-1)/N * 0.975*T_base in CASE 2!
-    if (ent.isGenerated && ent.extraCnt > 0 && ent.extraCnt <= MAX_EXTRA_FRAMES &&
-        ent.ringSlot >= 0 && ent.ringSlot < RING_SLOTS &&
-        g_mfg.presentQueue && sc4 && g_mfg.extraRing[ent.ringSlot][0] && directCanCopyExtra)
+    const bool isAdaptMulti = ent.isAdaptive && ent.totalFrames >= 2 && ent.totalFrames <= 6;
+    const bool haveExtraTex = (ent.extraCnt == 0) ||
+                              (ent.ringSlot >= 0 && ent.ringSlot < RING_SLOTS && g_mfg.extraRing[ent.ringSlot][0] != nullptr);
+    if (ent.isGenerated && ((ent.extraCnt > 0 && ent.extraCnt <= MAX_EXTRA_FRAMES) || isAdaptMulti) &&
+        haveExtraTex && g_mfg.presentQueue && sc4 && directCanCopyExtra)
     {
         const int mult = ent.mult; // 3, 4, 5, or 6
         const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
@@ -270,6 +342,9 @@ static HRESULT handleRealPresent(
             } else {
                 directAnchorQpc = enterQpc.QuadPart - subTicks;
             }
+        } else if (isAdaptMulti && g_mfg.pacerHookActive && amdStep > 0) {
+            subTicks = amdStep;
+            effD1    = (int64_t)(ent.totalFrames - 1) * subTicks;
         } else if (g_mfg.pacerHookActive && amdStep > 0 && amdD1 > 0) {
             // fsr402_core.dll Presenter always anchors R_n's waitUntil to m_lastPresentQpc(G0) + delay[1]
             // (disassembly 0x1800ff890..0x1800ff8d8), NOT prevR + amdBase! Never crush G1..G_{N-2} based on
@@ -326,8 +401,10 @@ static HRESULT handleRealPresent(
         UINT idx0 = sc4->GetCurrentBackBufferIndex();
         ID3D12Resource* bb0 = nullptr;
         if (SUCCEEDED(sc4->GetBuffer(idx0, IID_PPV_ARGS(&bb0))) && bb0 && ensurePresentCmd(bb0)) {
-            fifoSyncMaybeCapture(bb0, ent.ringSlot);
-            submitHudFix(bb0, ent.ringSlot, ent.extraCnt);
+            if (ent.ringSlot >= 0 && ent.extraCnt > 0) {
+                fifoSyncMaybeCapture(bb0, ent.ringSlot);
+                submitHudFix(bb0, ent.ringSlot, ent.extraCnt);
+            }
             if (needOverlay) {
                 submitSubFrameBlitAsync(bb0, nullptr, D3D12_RESOURCE_STATE_COMMON, true, true);
             }
@@ -344,6 +421,15 @@ static HRESULT handleRealPresent(
             bb0 = nullptr;
 
             if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 1, mult);
+            if (directMode && subTicks > 0) {
+                // Place G0 cleanly at tAnchor + 1/N * T_base (eliminates 0.6ms R->G0 clump & gives GPU subDtMs head start!)
+                hybridWaitUntil(directAnchorQpc + subTicks, std::clamp(subDtMs * 1.10, 0.5, 25.0));
+            } else if (!directMode && g_mfg.pacerHookActive && subTicks > 0 && effD1 > 0 &&
+                       g_mfg.lastRealWasDeferred && prevR > 0) {
+                // Zero-lag R_n -> G0_{n+1} pacing: pace directly from actual CASE 2 R_n completion QPC!
+                // Eliminates both 1-burst-stale T2-ECHO and Adaptive K-alternation (2*step / <2ms) cadence splits.
+                hybridWaitUntil(prevR + subTicks, std::clamp(subDtMs * 1.15, 0.5, 35.0));
+            }
             UINT64 g0PaceFv = 0;
             int64_t g0SigQpc = 0;
             if (g_mfg.paceFence && g_mfg.paceFenceG0Evt) {
@@ -352,10 +438,6 @@ static HRESULT handleRealPresent(
                 LARGE_INTEGER sq{};
                 QueryPerformanceCounter(&sq);
                 g0SigQpc = sq.QuadPart;
-            }
-            if (directMode && subTicks > 0) {
-                // Place G0 cleanly at tAnchor + 1/N * T_base (eliminates 0.6ms R->G0 clump & gives GPU subDtMs head start!)
-                hybridWaitUntil(directAnchorQpc + subTicks, std::clamp(subDtMs * 1.10, 0.5, 25.0));
             }
             Al2Source al2Src = Al2Source::None;
             void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true);
@@ -381,14 +463,14 @@ static HRESULT handleRealPresent(
                 db.mult         = mult;
                 db.ringSlot     = ent.ringSlot;
                 db.extraCnt     = ent.extraCnt;
-                db.tG0Qpc       = tG0.QuadPart;
+                db.tG0Qpc       = c0.QuadPart;
                 db.subTicks     = subTicks;
                 db.effD1        = effD1;
                 db.subDtMs      = subDtMs;
                 db.amdBaseMs    = (qpcMs > 0.0) ? ((double)amdBase / qpcMs) : 0.0;
                 db.amdStepMs    = (qpcMs > 0.0) ? ((double)amdStep / qpcMs) : 0.0;
                 db.amdRemMs     = (qpcMs > 0.0) ? ((double)amdD1 / qpcMs) : 0.0;
-                db.dtR2G0Ms     = (prevR > 0 && qpcMs > 0.0) ? (double(enterQpc.QuadPart - prevR) / qpcMs) : dtSincePrevRealMs;
+                db.dtR2G0Ms     = (prevR > 0 && qpcMs > 0.0) ? (double(c0.QuadPart - prevR) / qpcMs) : dtSincePrevRealMs;
                 db.call0Ms      = call0Ms;
                 db.g0PaceFv     = g0PaceFv;
                 db.g0SigQpc     = g0SigQpc;
@@ -399,7 +481,34 @@ static HRESULT handleRealPresent(
                 db.doDiag       = doDiag;
                 db.idx0         = idx0;
                 db.fifoLeft     = fifoLeft;
+                db.isAdaptive   = isAdaptMulti;
+                db.lastIsReal   = ent.lastIsReal;
+                db.totalFrames  = ent.totalFrames;
+                memcpy(db.tVals, ent.tVals, sizeof(db.tVals));
+                db.ratioAtDisp  = ent.ratioAtDisp;
+                db.adaptTargetStepT = subTicks;
                 g_mfg.haveRealTarget = false;
+                // Track sustained Adaptive Presenter r2g starvation (> step + 1.2ms, excluding >=25ms single-frame hitches)
+                // so mfg_dispatch.h can feed-forward K promptly during load climbs while staying 0.00ms in steady state.
+                if (isAdaptMulti && db.dtR2G0Ms > 0.0 && db.dtR2G0Ms < 25.0 && subDtMs > 0.5) {
+                    const double r2gExcess = std::max(0.0, db.dtR2G0Ms - (subDtMs + 1.2));
+                    if (r2gExcess < 12.0) {
+                        const float prevEx = g_mfg.emaAdaptR2gExcessMs.load(std::memory_order_relaxed);
+                        float nextEx = (r2gExcess > 0.0)
+                            ? (prevEx * 0.70f + (float)r2gExcess * 0.30f)
+                            : (prevEx * 0.50f);
+                        if (nextEx < 0.05f) nextEx = 0.0f;
+                        g_mfg.emaAdaptR2gExcessMs.store(nextEx, std::memory_order_relaxed);
+                    }
+                }
+                if ((g_mfg.debugPacingLinesEnabled || g_mfg.pacingDiagEnabled) && g_mfg.log &&
+                    db.dtR2G0Ms > std::max(10.0, subDtMs * 1.9) && db.dtR2G0Ms < 200.0) {
+                    g_mfg.log("[RDNA-MLFG] [PACER-SPIKE] r2g=%.2fms | prevC2D=%.2fms prevC2Dur=%.2fms d0=%.2fms | step=%.2fms base=%.2fms pxy=%.2fms g0L=%.2fms fifo=%zu K=%d\n",
+                        db.dtR2G0Ms, g_mfg.lastDeferredC2DeltaMs, g_mfg.lastDeferredC2DurMs, g_mfg.lastPacerOutDelay0Ms,
+                        subDtMs, db.amdBaseMs, g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed),
+                        g_mfg.emaG0GpuLagMs.load(std::memory_order_relaxed), fifoLeft,
+                        isAdaptMulti ? (int)ent.totalFrames : mult);
+                }
                 return hr;
             }
             g_mfg.deferredBurst.active = false;
@@ -575,6 +684,9 @@ static HRESULT handleRealPresent(
             // ZERO sleep in CASE 2 for AMD FFX-SwapChain (AMD sleeps remaining 1*subTicks outside R_n lock);
             // in Direct-SwapChain mode, align R_n cleanly to directAnchorQpc + mult * subTicks (= N/N * T_base)!
             g_mfg.haveRealTarget = false;
+            if (!directMode && isAdaptMulti && !ent.lastIsReal) {
+                g_mfg.adaptSwallowNextCase2 = true;
+            }
             if (directMode) {
                 g_mfg.directRealTargetQpc  = directAnchorQpc + (int64_t)mult * subTicks;
                 g_mfg.directRealMaxWaitMs  = std::clamp(subDtMs * 1.05, 0.5, 20.0);
@@ -602,13 +714,20 @@ static HRESULT handleRealPresent(
             uint64_t burst = g_mfg.totalMfgBursts.fetch_add(1, std::memory_order_relaxed) + 1;
             if (burst == 1 || burst == 10 || (burst % 300) == 0) {
                 if (g_mfg.log) {
+                    char liveTag[48];
+                    if (isAdaptMulti) {
+                        snprintf(liveTag, sizeof(liveTag), "ADAPT %.2fx(K=%d tgt=%.0f)",
+                            ent.ratioAtDisp, (int)ent.totalFrames, g_mfg.adaptiveGoalOutFps.load(std::memory_order_relaxed));
+                    } else {
+                        snprintf(liveTag, sizeof(liveTag), "%dx", mult);
+                    }
                     const int qcPathNow = g_mfg.qc.activePath.load(std::memory_order_relaxed);
                     if (g_mfg.qc.hookInstalled.load(std::memory_order_relaxed) ||
                         qcPathNow != QC_PATH_NONE ||
                         g_mfg.qc.mode.load(std::memory_order_relaxed) != QC_MODE_OFF)
                     {
-                        g_mfg.log("[RDNA-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB, qc=%s[path=%s act=%d yld=%d tk=%llu/%llu bl=%.1fms slp=%.1fms pxy=%.1fms tgt=%.1fms inF=%d g0L=%.1fms cw=%llu r2g=%.1fms g2r=%.1fms c0=%.1fms cR=%.1fms])\n",
-                            mult, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
+                        g_mfg.log("[RDNA-MLFG] MFG LIVE %s: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB, qc=%s[path=%s act=%d yld=%d tk=%llu/%llu bl=%.1fms slp=%.1fms pxy=%.1fms tgt=%.1fms inF=%d g0L=%.1fms cw=%llu r2g=%.1fms g2r=%.1fms c0=%.1fms cR=%.1fms])\n",
+                            liveTag, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
                             g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), subDtMs,
                             g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
                             g_mfg.liveGpuUtilPct.load(),
@@ -632,8 +751,8 @@ static HRESULT handleRealPresent(
                             call0Ms,
                             g_mfg.lastRealCallMs);
                     } else {
-                        g_mfg.log("[RDNA-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB)\n",
-                            mult, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
+                        g_mfg.log("[RDNA-MLFG] MFG LIVE %s: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB)\n",
+                            liveTag, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
                             g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), subDtMs,
                             g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
                             g_mfg.liveGpuUtilPct.load(),
@@ -652,6 +771,8 @@ static HRESULT handleRealPresent(
     // or Deferred Case-2 3x..6x burst execution right after AMD signaled CompositionFence CPU & ReplacementBufferFence!).
     g_mfg.haveRealTarget = false;
     bool didDeferredBurst = false;
+    int64_t deferredC2EnterQpc = 0;
+    int64_t deferredEffD1Ticks = 0;
     if (!directMode && !ent.isGenerated && g_mfg.deferredBurst.active && g_mfg.presentQueue && sc4) {
         const auto db = g_mfg.deferredBurst;
         g_mfg.deferredBurst.active = false;
@@ -659,6 +780,8 @@ static HRESULT handleRealPresent(
         {
             LARGE_INTEGER c2Enter{};
             QueryPerformanceCounter(&c2Enter);
+            deferredC2EnterQpc = c2Enter.QuadPart;
+            deferredEffD1Ticks = db.effD1;
             const int64_t rawDelta = c2Enter.QuadPart - db.tG0Qpc;
             g_mfg.lastDeferredC2DeltaMs = (rawDelta >= 0 && qpcMs > 0.0) ? ((double)rawDelta / qpcMs) : 0.0;
             // Only feed healthy in-phase CompositionFence_R deltas (<= 60% of d1T) into deferredAmdDeltaTicks
@@ -670,15 +793,18 @@ static HRESULT handleRealPresent(
                 g_mfg.deferredAmdDeltaTicks.store(nextD, std::memory_order_release);
             }
         }
+        const int numFollowup = db.isAdaptive ? std::clamp((int)db.totalFrames - 1, 1, 5) : (db.extraCnt + 1);
+        const int midCnt      = numFollowup - 1; // 0..4 middle frames presented before CASE 2's final origPresent
+        const bool finalIsReal = !db.isAdaptive || db.lastIsReal;
+        const bool needExtraForC2 = (midCnt > 0) || !finalIsReal;
         const bool canRun = !g_mfg.scShuttingDown.load(std::memory_order_acquire) &&
                             !g_mfg.scResizing.load(std::memory_order_acquire) &&
-                            db.ringSlot >= 0 && db.ringSlot < RING_SLOTS &&
-                            db.extraCnt >= 1 && db.extraCnt <= MAX_EXTRA_FRAMES &&
-                            g_mfg.extraRing[db.ringSlot][0] != nullptr;
+                            (!needExtraForC2 || (db.ringSlot >= 0 && db.ringSlot < RING_SLOTS &&
+                                                 g_mfg.extraRing[db.ringSlot][0] != nullptr));
         UINT idxR = sc4->GetCurrentBackBufferIndex();
         ID3D12Resource* bbR = nullptr;
         if (canRun && SUCCEEDED(sc4->GetBuffer(idxR, IID_PPV_ARGS(&bbR))) && bbR &&
-            ensurePresentCmd(bbR) && ensureDeferredRealSaveTex(bbR))
+            ensurePresentCmd(bbR) && (!finalIsReal || midCnt == 0 || ensureDeferredRealSaveTex(bbR)))
         {
             didDeferredBurst = true;
             UINT useSubFl = db.subFlags;
@@ -716,18 +842,25 @@ static HRESULT handleRealPresent(
             const int64_t gExitMargin   = (int64_t)(0.45 * qpcMs);
             const int64_t gExitLimitQpc = db.tG0Qpc + std::max<int64_t>(0, db.effD1 - gExitMargin);
 
-            // Step 1: Save AMD's newly composed R_n into deferredRealSaveTex AND blit G1 onto bbR in ONE submit!
-            submitSaveRealAndBlitFirstGAsync(bbR, g_mfg.deferredRealSaveTex, g_mfg.extraRing[db.ringSlot][0], needOverlay, true);
-            if (g_mfg.pacingDiagEnabled && g_mfg.diagPixPhase == 2) {
-                if (diagCaptureCenterPatch(bbR, 2)) {
-                    g_mfg.diagPixHaveG1 = true;
+            // Step 1: When midCnt > 0, save R_n (if needed for final frame) & blit G1 onto bbR;
+            //         when midCnt == 0 (Adaptive K=2), blit final frame (or keep R_n) directly onto bbR!
+            if (midCnt > 0) {
+                if (finalIsReal) {
+                    submitSaveRealAndBlitFirstGAsync(bbR, g_mfg.deferredRealSaveTex, g_mfg.extraRing[db.ringSlot][0], needOverlay, true);
+                } else {
+                    submitSubFrameBlitAsync(bbR, g_mfg.extraRing[db.ringSlot][0], D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
                 }
+                if (g_mfg.pacingDiagEnabled && g_mfg.diagPixPhase == 2) {
+                    if (diagCaptureCenterPatch(bbR, 2)) {
+                        g_mfg.diagPixHaveG1 = true;
+                    }
+                }
+                bbR->Release();
+                bbR = nullptr;
             }
-            bbR->Release();
-            bbR = nullptr;
 
-            // Step 2: Pace and present G1..G_{N-2} at exact 1/N intervals anchored to G0 GPU completion!
-            for (int e = 0; e < db.extraCnt; ++e) {
+            // Step 2: Pace and present middle sub-frames G1..G_{midCnt} at exact intervals anchored to G0 GPU completion!
+            for (int e = 0; e < midCnt; ++e) {
                 if (!canContinueSub() || !g_mfg.extraRing[db.ringSlot][e]) break;
                 if (e > 0) {
                     UINT idxE = sc4->GetCurrentBackBufferIndex();
@@ -738,7 +871,7 @@ static HRESULT handleRealPresent(
                 }
 
                 if (e == 0 && db.g0PaceFv > 0 && g_mfg.paceFence && g_mfg.paceFenceG0Evt && gExitLimitQpc > 0) {
-                    const int64_t minTailTicks = (int64_t)((0.85 * (double)db.extraCnt + 0.55) * qpcMs);
+                    const int64_t minTailTicks = (int64_t)((0.85 * (double)midCnt + 0.55) * qpcMs);
                     const int64_t maxAnchorQpc = std::max(db.tG0Qpc + db.subTicks, gExitLimitQpc - minTailTicks);
                     const int64_t clampedAnchorLimit = std::min(maxAnchorQpc, gExitLimitQpc);
                     const bool g0AlreadyDoneOnEntry = (g_mfg.paceFence->GetCompletedValue() >= db.g0PaceFv);
@@ -801,12 +934,26 @@ static HRESULT handleRealPresent(
                     const double g1BaseMs = (double)g_mfg.emaG1GpuLagMs.load(std::memory_order_relaxed);
                     const double refLagMs = (db.mult >= 4 && g1BaseMs > 0.05) ? std::clamp(g1BaseMs, 0.25, 1.20) : 0.70;
                     const double reanchorThreshMs = refLagMs + 0.50;
-                    if (!g0TimedOut && !g0AlreadyDoneOnEntry && g0DoneQpc > 0 && measMs > reanchorThreshMs && g0DoneQpc < gExitLimitQpc) {
+                    const bool lateC2Entry = (deferredC2EnterQpc > db.tG0Qpc + db.subTicks);
+                    if (lateC2Entry) {
+                        // T2-FIRST protection: CompositionFence_R arrived late so G1's original target is in the past.
+                        // Present G1 (e=0) immediately at nowAnchor (after G0 GPU completion) and evenly redistribute
+                        // the remaining midCnt intervals (G1->G2..R_n) across [nowAnchor, rHardLimitQpc] without
+                        // extending R_n's hard deadline (zero pxy inflation, zero extra effSubTicks stall on G1!).
+                        LARGE_INTEGER lateNowQ{};
+                        QueryPerformanceCounter(&lateNowQ);
+                        const int64_t nowAnchor = std::max(deferredC2EnterQpc, lateNowQ.QuadPart);
+                        const int64_t remTicks  = std::max<int64_t>(0, rHardLimitQpc - nowAnchor);
+                        effSubTicks   = std::min(db.subTicks, remTicks / (int64_t)std::max(1, midCnt));
+                        effAnchorQpc  = nowAnchor - effSubTicks;
+                        leadBiasTicks = 0;
+                        effSubDtMs    = (double)effSubTicks / qpcMs;
+                    } else if (!g0TimedOut && !g0AlreadyDoneOnEntry && g0DoneQpc > 0 && measMs > reanchorThreshMs && g0DoneQpc < gExitLimitQpc) {
                         const int64_t rGpuEstQpc = db.tG0Qpc + db.effD1 + (int64_t)(refLagMs * qpcMs);
                         const int64_t remGpuTicks = std::max<int64_t>(0, rGpuEstQpc - g0DoneQpc);
-                        const int64_t idealStep = remGpuTicks / (int64_t)(db.extraCnt + 1);
+                        const int64_t idealStep = remGpuTicks / (int64_t)(midCnt + 1);
                         const int64_t leadBias  = (int64_t)(std::min(0.45, refLagMs * 0.45) * qpcMs);
-                        const int64_t maxStep   = std::max<int64_t>(0, (gExitLimitQpc - g0DoneQpc + leadBias) / (int64_t)db.extraCnt);
+                        const int64_t maxStep   = std::max<int64_t>(0, (gExitLimitQpc - g0DoneQpc + leadBias) / (int64_t)midCnt);
                         effAnchorQpc  = g0DoneQpc;
                         leadBiasTicks = leadBias;
                         effSubTicks   = std::min(std::min(idealStep, db.subTicks), maxStep);
@@ -815,7 +962,7 @@ static HRESULT handleRealPresent(
                         const int64_t remAvail = std::max<int64_t>(0, gExitLimitQpc - clampedAnchorLimit);
                         effAnchorQpc  = clampedAnchorLimit;
                         leadBiasTicks = 0;
-                        effSubTicks   = std::min(db.subTicks, remAvail / (int64_t)std::max(1, db.extraCnt));
+                        effSubTicks   = std::min(db.subTicks, remAvail / (int64_t)std::max(1, midCnt));
                         effSubDtMs    = (double)effSubTicks / qpcMs;
                     }
                     int64_t tgtQpc = effAnchorQpc + (int64_t)(e + 1) * effSubTicks - leadBiasTicks;
@@ -844,7 +991,7 @@ static HRESULT handleRealPresent(
 
                 if (db.al2Ext) markAmdAntiLag2ExtraSubFrame(db.al2Ext, (Al2Source)db.al2Src);
                 if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 2 + e, db.mult);
-                if (e == 0 && db.extraCnt >= 2 && g_mfg.paceFence && g_mfg.paceFenceG1Evt) {
+                if (e == 0 && midCnt >= 2 && g_mfg.paceFence && g_mfg.paceFenceG1Evt) {
                     g1PaceFv = ++g_mfg.paceFenceSeq;
                     g_mfg.presentQueue->Signal(g_mfg.paceFence, g1PaceFv);
                     LARGE_INTEGER sq{};
@@ -856,7 +1003,7 @@ static HRESULT handleRealPresent(
                 hrSub = presentDeferredSub(useSubFl);
                 QueryPerformanceCounter(&sc1);
                 double callMs = 1000.0 * double(sc1.QuadPart - sc0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
-                if (e + 1 == db.extraCnt) {
+                if (e + 1 == midCnt) {
                     g_mfg.lastGenLastPresentQpc = sc0.QuadPart;
                     origLMs = callMs;
                 } else if (callMs > origMidMaxMs) {
@@ -864,30 +1011,47 @@ static HRESULT handleRealPresent(
                 }
             }
 
-            // Step 3: Blit saved R_n onto final backbuffer (+ optional overlay), then pace cleanly to tG0 + effD1!
+            // Step 3: Blit final frame (saved R_n OR adaptive extraRing[midCnt]) onto final backbuffer, then pace cleanly to tG0 + effD1!
             if (canContinueSub()) {
-                UINT idxFin = sc4->GetCurrentBackBufferIndex();
-                ID3D12Resource* bbFin = nullptr;
-                if (SUCCEEDED(sc4->GetBuffer(idxFin, IID_PPV_ARGS(&bbFin))) && bbFin) {
-                    submitSubFrameBlitAsync(bbFin, g_mfg.deferredRealSaveTex, D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
-                    if (g_mfg.pacingDiagEnabled && fgActive) {
-                        g_mfg.diagPixCounter++;
-                        if (g_mfg.diagPixPhase == 2) {
-                            if (diagCaptureCenterPatch(bbFin, 3)) g_mfg.diagPixPhase = 3;
-                            else g_mfg.diagPixPhase = 0;
-                        } else if (g_mfg.diagPixPhase == 0 && g_mfg.diagPixCounter >= g_mfg.diagPixNextBurst) {
-                            g_mfg.diagPixNextBurst = g_mfg.diagPixCounter + 120ULL;
-                            if (diagCaptureCenterPatch(bbFin, 0)) {
-                                g_mfg.diagPixPhase = 1;
-                                g_mfg.diagPixHaveG1 = false;
-                                g_mfg.diagPixHaveRaw = false;
-                                g_mfg.diagPixMult = db.mult;
+                ID3D12Resource* finalSrc = finalIsReal
+                    ? ((midCnt > 0) ? g_mfg.deferredRealSaveTex : nullptr)
+                    : ((db.ringSlot >= 0 && midCnt < MAX_EXTRA_FRAMES) ? g_mfg.extraRing[db.ringSlot][midCnt] : nullptr);
+                if (midCnt == 0 && bbR) {
+                    if (finalSrc) {
+                        submitSubFrameBlitAsync(bbR, finalSrc, D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
+                    } else if (needOverlay) {
+                        submitSubFrameBlitAsync(bbR, nullptr, D3D12_RESOURCE_STATE_COMMON, true, true);
+                    }
+                    bbR->Release();
+                    bbR = nullptr;
+                } else {
+                    UINT idxFin = sc4->GetCurrentBackBufferIndex();
+                    ID3D12Resource* bbFin = nullptr;
+                    if (SUCCEEDED(sc4->GetBuffer(idxFin, IID_PPV_ARGS(&bbFin))) && bbFin) {
+                        if (finalSrc) {
+                            submitSubFrameBlitAsync(bbFin, finalSrc, D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
+                        } else if (needOverlay) {
+                            submitSubFrameBlitAsync(bbFin, nullptr, D3D12_RESOURCE_STATE_COMMON, true, true);
+                        }
+                        if (g_mfg.pacingDiagEnabled && fgActive) {
+                            g_mfg.diagPixCounter++;
+                            if (g_mfg.diagPixPhase == 2) {
+                                if (diagCaptureCenterPatch(bbFin, 3)) g_mfg.diagPixPhase = 3;
+                                else g_mfg.diagPixPhase = 0;
+                            } else if (g_mfg.diagPixPhase == 0 && g_mfg.diagPixCounter >= g_mfg.diagPixNextBurst) {
+                                g_mfg.diagPixNextBurst = g_mfg.diagPixCounter + 120ULL;
+                                if (diagCaptureCenterPatch(bbFin, 0)) {
+                                    g_mfg.diagPixPhase = 1;
+                                    g_mfg.diagPixHaveG1 = false;
+                                    g_mfg.diagPixHaveRaw = false;
+                                    g_mfg.diagPixMult = db.mult;
+                                }
                             }
                         }
+                        bbFin->Release();
                     }
-                    bbFin->Release();
                 }
-                int64_t rTgtQpc = effAnchorQpc + (int64_t)(db.extraCnt + 1) * effSubTicks - leadBiasTicks;
+                int64_t rTgtQpc = effAnchorQpc + (int64_t)numFollowup * effSubTicks - leadBiasTicks;
                 if (rTgtQpc > rHardLimitQpc) rTgtQpc = rHardLimitQpc;
                 hybridWaitUntil(rTgtQpc, std::max(effSubDtMs, db.subDtMs));
             }
@@ -909,13 +1073,20 @@ static HRESULT handleRealPresent(
             uint64_t burst = g_mfg.totalMfgBursts.fetch_add(1, std::memory_order_relaxed) + 1;
             if (burst == 1 || burst == 10 || (burst % 300) == 0) {
                 if (g_mfg.log) {
+                    char liveTag[48];
+                    if (db.isAdaptive) {
+                        snprintf(liveTag, sizeof(liveTag), "ADAPT %.2fx(K=%d tgt=%.0f)",
+                            db.ratioAtDisp, (int)db.totalFrames, g_mfg.adaptiveGoalOutFps.load(std::memory_order_relaxed));
+                    } else {
+                        snprintf(liveTag, sizeof(liveTag), "%dx", db.mult);
+                    }
                     const int qcPathNow = g_mfg.qc.activePath.load(std::memory_order_relaxed);
                     if (g_mfg.qc.hookInstalled.load(std::memory_order_relaxed) ||
                         qcPathNow != QC_PATH_NONE ||
                         g_mfg.qc.mode.load(std::memory_order_relaxed) != QC_MODE_OFF)
                     {
-                        g_mfg.log("[RDNA-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB, qc=%s[path=%s act=%d yld=%d tk=%llu/%llu bl=%.1fms slp=%.1fms pxy=%.1fms tgt=%.1fms inF=%d g0L=%.1fms cw=%llu r2g=%.1fms g2r=%.1fms c0=%.1fms cR=%.1fms])\n",
-                            db.mult, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
+                        g_mfg.log("[RDNA-MLFG] MFG LIVE %s: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB, qc=%s[path=%s act=%d yld=%d tk=%llu/%llu bl=%.1fms slp=%.1fms pxy=%.1fms tgt=%.1fms inF=%d g0L=%.1fms cw=%llu r2g=%.1fms g2r=%.1fms c0=%.1fms cR=%.1fms])\n",
+                            liveTag, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
                             g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), db.subDtMs,
                             g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
                             g_mfg.liveGpuUtilPct.load(),
@@ -939,8 +1110,8 @@ static HRESULT handleRealPresent(
                             db.call0Ms,
                             g_mfg.lastRealCallMs);
                     } else {
-                        g_mfg.log("[RDNA-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB)\n",
-                            db.mult, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
+                        g_mfg.log("[RDNA-MLFG] MFG LIVE %s: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB)\n",
+                            liveTag, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
                             g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), db.subDtMs,
                             g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
                             g_mfg.liveGpuUtilPct.load(),
@@ -1088,9 +1259,17 @@ static HRESULT handleRealPresent(
 
     LARGE_INTEGER r0{}, r1{};
     QueryPerformanceCounter(&r0);
+    if (didDeferredBurst && deferredC2EnterQpc > 0) {
+        const int64_t c2Dur = std::clamp<int64_t>(r0.QuadPart - deferredC2EnterQpc, 0LL, std::max<int64_t>(0, deferredEffD1Ticks));
+        g_mfg.deferredLastC2DurTicks.store(c2Dur, std::memory_order_release);
+        if (g_mfg.qpcFreq.QuadPart > 0) {
+            g_mfg.lastDeferredC2DurMs = 1000.0 * double(c2Dur) / double(g_mfg.qpcFreq.QuadPart);
+        }
+    }
     const int64_t prevRealQpcFor2x = g_mfg.lastRealFramePresentQpc.load(std::memory_order_acquire);
     if (!ent.isGenerated) {
         g_mfg.lastRealFramePresentQpc.store(r0.QuadPart, std::memory_order_release);
+        g_mfg.lastRealWasDeferred = didDeferredBurst;
     }
     maybeAllowTearingRetry(fgActive);
     const bool tearFreeCfg = g_mfg.tearFreeMailbox.load(std::memory_order_acquire);
