@@ -1,7 +1,7 @@
-# Technical Architecture (Applies to v1.5.6 – v1.5.8)
+# Technical Architecture
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG `v1.5.6` through `v1.5.8`. The core MLFG/MFG compute pipeline has remained unchanged since `v1.5.6` (`v1.5.7` added opt-in Depth-Aware / FG Guard, `v1.5.7.1` hardened Zero-Touch IAT hooking, `v1.5.7.2–v1.5.7.5` added optional `NoExcuse-SR` unified menu interop [Modular + Monolithic `SR Mode` & live `RCAS` sharpness] and overlay UI polish, `v1.5.7.6` expanded the MFG ring to 8 slots with two-stage `FIFO-SYNC`, hitch-outlier guards, `HUD-FIX` translucent UI tuning, and `vodka.exe` direct-SwapChain host support, `v1.5.7.7` decoupled the unified `[Home]` menu via the versioned `NoExcuseSR_Menu*` ABI v1 host, `v1.5.7.8` added the `Crimson` & `Light` overlay themes plus optional bidirectional Launcher theme sync, `v1.5.7.9` stabilized `DirectProxySwapChain` pacing and added opt-in `Anti-Ghost`, translucent affine `HUD-FIX`, and `FG Guard` → `Halo Guard`, `v1.5.7.10` tightened VRR catch-up pacing and added multi-node `D3DKMT` + GPU-timestamp trustworthiness checks, and `v1.5.8` added OptiScaler Plugin SDK v3 integration with automatic `[Home]` suppression, the 14-export NVNGX DLSSG `2×–6×` bridge, and an `amdxc64.dll`-only Anti-Lag 2 proxy guard).
+> **Current Architecture (through `v1.7.0`):** The core MLFG compute pipeline (RDNA 4 Native FP8, RDNA 3 HW FP16 WMMA, RDNA 2 4-tier INT8/FP16 ladder) has remained binary-compatible since `v1.5.6`, while subsequent releases added `UpgradeFsr31=1` (upgrading in-game FSR 3.1 FG to FSR 4.0.2 MLFG + `HUDLess=YES`), OptiScaler Plugin SDK v3 & NVNGX DLSSG `2×–6×` bridge, built-in **`NoExcuse-QC (QueueCut)`** render-queue pacing with per-`K` Adaptive compensation, **Fractional Adaptive FG (`1.0×–6.0×`)** with Deferred Burst pacing, isometric `HUDLess=NO` 3D G-buffer MV endpoint + 8-tap silhouette guards, and the redesigned **12-theme** DX12 compute `[Home]` overlay.
 
 This document explains the core engineering mechanisms behind **NoExcuse-FG** across RDNA 4, RDNA 3 / 3.5, and RDNA 2.
 
@@ -68,8 +68,11 @@ FSR 4.0.2 computes dense bidirectional optical flow and 5-channel occlusion/blen
   - **Background PSO Prewarm:** Compiles `pass190` variants off the hot present path with lock-free `ensureMultiResources` and cached `diagInspCsBlob` for zero-hitch live mode switches.
 - **Hardened `AUTO-HUDLESS-GUARD` & `HUD-FIX`:** Automatically detects broken all-black HUDLess textures (e.g., *Cyberpunk 2077* FSR 4 FG) without false positives on dark scenes and without mid-gameplay re-probe flashes; composites HUD onto `3×–6×` extra frames on `presentCallback` titles (`HudFix=1`).
 
-### Zero-Gap Fixed-Multiplier `Auto` Mode (formerly `DFG`)
-- Dynamically selects a locked integer multiplier (`2×..6×`) to fill the active VRR ceiling or manual `DfgTargetFps` target using a **zero-gap fixed-multiplier tier model** (`<96%` Step-UP / `>=103%` Step-DOWN with `+7%` hysteresis) — eliminating oscillation and base-preservation jitter while leaving fixed `2×–6×` modes untouched.
+### Fractional Adaptive (`1.0×–6.0×`) & Step `Auto` Modes (`v1.7.0+`)
+- **`Adaptive` (`DfgAdaptive=1`, default in `Auto`):** Smoothly adapts a continuous fractional multiplier between `1.0×` and `6.0×` using physical capacity estimation and a Deferred Burst Pacer to lock onto the active VRR ceiling or custom `DfgTargetFps` without discrete integer multiplier jumps or GPU-bound sawtooth oscillation.
+- **`Step` (`DfgAdaptive=0`, live-toggleable):** Classic zero-gap fixed-multiplier tier model (`2×–6×` with `+7%` hysteresis). Fixed `2×–6×` modes remain completely independent.
+- **Built-in `NoExcuse-QC (QueueCut)` (`src/noexcuse_qc.h`):** Runs post-Present `Pxy` shift (with recency-weighted per-`K` zero-mean baseline centering for Adaptive FG) or `Fence` control when native Anti-Lag 2 is absent, and passively yields (`NativeAL2`, `0.00 ms`) whenever native Anti-Lag 2 is active.
+- **Isometric / 3rd-Person `HUDLess=NO` Guards (`v1.7.0`):** Adds a 3D G-buffer MV endpoint guard and an 8-tap `flowScale`-aware silhouette guard with lowered isometric depth threshold to eliminate character halo/speckle artifacts while keeping 2D HUD locked.
 
 ### Uniform `1/N` Early-G0 + Pre-Staged RT Pacer Across All 5 SwapChain Copies
 Binary analysis of FSR 4.0.2 identified **5 compiled copies** of `FrameInterpolationSwapChainDX12`'s pacer thread (`RVA 0x00D117`, `0x00F836`, `0x00FE26`, `0x0103D7`, `0x0FF3F6`).
@@ -85,9 +88,9 @@ Games integrating AMD Anti-Lag 2 (`amd_ags_x64.dll`) signal frame interpolation 
 
 ---
 
-## 4. Zero-Dependency 8-Theme TrueType DX12 Compute Overlay (`src/mfg_overlay.h` & `src/mfg_overlay_ui.h`)
+## 4. Zero-Dependency 12-Theme TrueType DX12 Compute Overlay (`src/mfg_overlay.h` & `src/mfg_overlay_ui.h`)
 
-- Renders a dirty-rect-cached TrueType UI (`Vice Sunset` default, `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, plus `Crimson` and `Light` added in `v1.5.7.8`; `OVERLAY_THEME_COUNT = 8`) onto a staging patch composited via a single CS 6.6 compute shader (`tools/gen_mfg_overlay.cpp`) with zero ImGui, zero D3D11On12, and zero external hook libraries.
+- Renders a dirty-rect-cached TrueType UI in a 4-section layout (`FRAME GENERATION`, `IMAGE & LATENCY`, `UPSCALING`, `APPEARANCE`) across **12 themes** (`Vice Sunset`, `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, `Crimson`, `Light`, `Sakura`, `Aurora`, `Emerald`, `Amber`; bidirectional NoExcuse Launcher sync) onto a staging patch composited via a single CS 6.6 compute shader (`tools/gen_mfg_overlay.cpp`) with zero ImGui, zero D3D11On12, and zero external hook libraries.
 - Supports SDR (`sRGB`, 8-bit & 10-bit), HDR10 (`PQ / ST.2084`), and scRGB (`FP16 linear`) swapchains with automatic BGRA swizzle and arrow-only input capture (`OverlayInputBlocker`).
 
 ---

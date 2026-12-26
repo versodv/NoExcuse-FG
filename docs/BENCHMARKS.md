@@ -1,9 +1,21 @@
-# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Current Core: v1.5.7.1 – v1.6.0; Includes v1.0.0 – v1.5.6 Baselines)
+# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Current: v1.7.0; Includes v1.0.0 – v1.6.0 Baselines)
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG `v1.5.7.1` through `v1.6.0`. Core MLFG shader packs remain identical to `v1.5.7.1` (`0.00 ms` compute delta); newer sections below add verified `NoExcuse-QC (QueueCut)` render-queue latency reduction, live `NeuralScale` (`100% → 75% → 50%`) FPS transitions, and expanded `33/33` synthetic DX12 verification. Each table explicitly states the build/settings it was measured with.
+> **Applies to:** NoExcuse-FG through `v1.7.0`. Core MLFG shader packs remain identical to `v1.5.7.1` (`0.00 ms` compute delta); Section `00` adds verified **`v1.7.0` Fractional Adaptive FG (`1.0×–6.0×`)** real-game benchmarks, while Sections `0A–0C` cover `NoExcuse-QC (QueueCut)` render-queue latency reduction and full `2×–6×` × `NeuralScale` matrices. Each table explicitly states the build/settings it was measured with.
 
 This report aggregates verified real-game and synthetic measurements across AMD RDNA 3 (RX 7800 XT) and AMD RDNA 2 (RX 6800), alongside combined NoExcuse-SR + NoExcuse-FG measurements and historical baselines. For independent community field reports across additional GPUs and platforms (RDNA 4 `RX 9060 XT`, RDNA 2 `RX 6900 XT`, RDNA 3 `RX 7900 XTX` on Linux/Proton), see [docs/COMMUNITY_TESTS.md](COMMUNITY_TESTS.md).
+
+---
+
+## 00. `v1.7.0` Fractional Adaptive FG (`1.0×–6.0×`) Real-Game Benchmarks (`RX 7800 XT`, `2560×1440 @ 240 Hz`)
+
+*Measured with: NoExcuse-FG `v1.7.0` (`Auto` mode with `DfgAdaptive=1` fractional scaling and Deferred Burst Pacer; `43/43` Cross-Engine Stress PASS).*
+
+| Game | Pipeline Profile | Adaptive Range (`Auto`) | Base Avg / 1% Low | Out Avg / 1% Low | Jitter | MLFG GPU | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Cyberpunk 2077** *(FSR 3.1 FG → MLFG 4.0.2)* | `Async=ON`, `HUDLess=YES`, `AL2=ACTIVE`, `RT=ON`, `NoExcuse-SR` | `1.88×–4.68×` | `59.9 / 44.8` *(F7: `60.2 / 50.2`)* | **`223.5 / 138.2`** *(F7: **`229.8 / 189.7`**)* | **`0.13–0.18 ms`** | `2.30–2.35 ms` | `64,946` presents, `0` pacer stalls, live `144↔240 Hz` verified |
+| **Pragmata** | `Async=OFF`, `HUDLess=YES`, `AL2=OFF`, `QueueCut=Auto/Cons` | `2.31×–3.39×` | `89.7 / 67.0` | **`230.1 / 145.3`** | `0.40 ms` | `1.77 ms` | `51,948` presents, **`0` stalls**, `QueueCut slp=2.13 ms`, fixed `3×` `272.0 FPS / 0.14 ms` |
+| **Crimson Desert** | `Async=OFF`, `HUDLess=YES`, `AL2=ACTIVE` | `4.35×–5.22×` | `49.3 / 33.4` | **`222.3 / 124.9`** *(live `227.6–234.6`)* | `0.41 ms` | `2.24 ms` | `r2g=4.3 ms / g2r=4.3 ms`, `0` in-game ADAPT stalls, `QueueCut -> NativeAL2` |
 
 ---
 
