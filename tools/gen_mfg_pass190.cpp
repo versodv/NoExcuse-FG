@@ -2272,6 +2272,8 @@ static std::string makePass190MultiCleanHlsl(int mult, bool is8k, bool withDepth
     const int numOuts = isAdaptive ? 6 : (mult - 1); // 2..5 fixed, or 1..6 adaptive
     const char* entryName = is8k ? "mlfi_8k_pass190_multi" : "mlfi_4k_pass190_multi";
     const uint32_t maskRowStride = is8k ? 23064u : 11544u;
+    // Depth-lite variants keep the per-t lookup: their depth occlusion test needs the real off-midpoint warp.
+    const bool midAnchor = !withDepthLite;
     char invMBuf[64];
     snprintf(invMBuf, sizeof(invMBuf), "%.8ff", 1.0 / double(mult));
 
@@ -2458,6 +2460,26 @@ bool isUvOob(float2 u) {
             u.y < generationRectMinUV.y || u.y > generationRectMaxUV.y);
 }
 
+)HLSL";
+    if (midAnchor) {
+        s += R"HLSL(
+// Mask, splats and flow are all computed for t = 0.50. Content shown at uv at time t sits at
+// m = uv + (0.5 - t) * (flow_1to05(m) - flow_0to05(m)) in that map. Optical flow only: it is smooth
+// (no tearing at edges) and also follows ray-traced shadows, which carry no motion vectors.
+float2 midpointUv(float2 uv, float t, float2 flowScale, float2 flowMinU, float2 flowMaxU) {
+    float d = 0.5f - t;
+    if (abs(d) < 0.02f) return uv;
+    float2 m = uv;
+    [unroll]
+    for (int k = 0; k < 3; ++k) {
+        m = uv + d * (sampleFlowScaled(rw_output_flow_1to05, m, flowScale, flowMinU, flowMaxU)
+                    - sampleFlowScaled(rw_output_flow_0to05, m, flowScale, flowMinU, flowMaxU));
+    }
+    return clamp(m, generationRectMinUV, generationRectMaxUV);
+}
+)HLSL";
+    }
+    s += R"HLSL(
 void sampleMaskWeightsPar(float2 uvM, uint2 maskDim, out float4 w03, out float w4) {
     uint2 safeDim = max(maskDim, uint2(1u, 1u));
     float2 mCoord = max(uvM * float2(safeDim) - 0.5f, float2(0.0f, 0.0f));
@@ -2667,6 +2689,23 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     }
 )HLSL";
     }
+    std::string loopOpen;
+    if (isAdaptive) {
+        loopOpen += "    int loopCnt = clamp((int)numOutsDyn, 1, 6);\n";
+        loopOpen += "    [loop]\n";
+        loopOpen += "    for (int i = 0; i < loopCnt; ++i) {\n";
+        loopOpen += "        float t  = clamp(getAdaptiveT(i), 0.01f, 0.99f);\n";
+    } else {
+        loopOpen += "    [loop]\n";
+        loopOpen += "    for (int i = 0; i < NUM_OUTS; ++i) {\n";
+        loopOpen += "        float t  = float(i + 1) * INV_MULT;\n";
+    }
+    if (midAnchor) {
+        // Blend exactly as at t = 0.50, at the re-anchored position, and write the result to the output pixel.
+        s += "    const float2 pixelUv = uv;\n" + loopOpen;
+        s += "        uv = midpointUv(pixelUv, t, flowScale, flowMinU, flowMaxU);\n";
+        s += "        t  = 0.5f;\n";
+    }
     s += R"HLSL(
     float4 w03; float w4;
     sampleMaskWeightsPar(uv, maskDim, w03, w4);
@@ -2715,8 +2754,19 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float3 raw1 = float3(0.0f, 0.0f, 0.0f);
     [branch]
     if (needRaw) {
+)HLSL";
+    if (midAnchor) {
+        s += R"HLSL(
+        raw0 = r_input_rgb0.SampleLevel(g_sampler_linear, uv, 0.0f).rgb;
+        raw1 = r_input_rgb1.SampleLevel(g_sampler_linear, uv, 0.0f).rgb;
+)HLSL";
+    } else {
+        s += R"HLSL(
         raw0 = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
         raw1 = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+)HLSL";
+    }
+    s += R"HLSL(
     }
 
     // Mirror-safe per-side splats: exact AMD splat when valid, exact -splat_other when redirecting across a splat hole!
@@ -2747,16 +2797,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float nearConfF1 = smoothstep(0.18f, 0.42f, wf1Base * wfInvPair);
 
 )HLSL";
-    if (isAdaptive) {
-        s += "    int loopCnt = clamp((int)numOutsDyn, 1, 6);\n";
-        s += "    [loop]\n";
-        s += "    for (int i = 0; i < loopCnt; ++i) {\n";
-        s += "        float t  = clamp(getAdaptiveT(i), 0.01f, 0.99f);\n";
-    } else {
-        s += "    [loop]\n";
-        s += "    for (int i = 0; i < NUM_OUTS; ++i) {\n";
-        s += "        float t  = float(i + 1) * INV_MULT;\n";
-    }
+    if (!midAnchor) s += loopOpen;
     s += R"HLSL(
         float s0 = 2.0f * t;
         float s1 = 2.0f * (1.0f - t);
