@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.7.2.1-preview.2";
+static constexpr const char* kProductVersion = "1.7.3-preview.2";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -686,7 +686,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.7.2.1-preview.2 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.7.3-preview.2 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -2477,7 +2477,7 @@ static void optiFgDrawTab(void*) {
         if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DepthAware", cfg.depthAware);
         changed = true;
     }
-    if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Halo Guard (3x-6x)##ne_fg_halo", &cfg.fgGuard)) {
+    if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Halo Guard (2x-6x)##ne_fg_halo", &cfg.fgGuard)) {
         if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HaloGuard", cfg.fgGuard);
         changed = true;
     }
