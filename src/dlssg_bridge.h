@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <cfloat>
 #include <algorithm>
 #include <mutex>
 #include <new>
@@ -703,6 +704,103 @@ static ID3D12Resource* ensureG0ScratchLocked(uint32_t w, uint32_t h, DXGI_FORMAT
         return g_dlssg.g0Scratch;
     }
     return nullptr;
+}
+
+// Normalize DLSSG cameraNear/cameraFar into AMD FFX FrameGeneration PrepareV2 convention:
+// - DLSSG callers (OptiScaler FlipMeter / Streamline) pass un-swapped physical planes (near < far),
+//   even when DLSSG.DepthInverted == 1, and may pass far == 0 or +inf for infinite far planes.
+// - AMD FFX SDK expects cameraNear/cameraFar SWAPPED when FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED is set:
+//     * inverted + finite:   cameraNear = far,     cameraFar = near
+//     * inverted + infinite: cameraNear = FLT_MAX, cameraFar = near
+//     * standard + infinite: cameraNear = near,    cameraFar = FLT_MAX
+//     * standard + finite:   cameraNear = near,    cameraFar = far
+// - Also handles callers that already pre-swapped inverted planes without double-swapping.
+static inline void resolveFfxDepthPlanes(
+    float rawNear, float rawFar, bool depthInv,
+    float& outNear, float& outFar, bool& outInfDepth)
+{
+    const bool nearFin = std::isfinite(rawNear) && rawNear > 0.0f && rawNear <= 1e10f;
+    const bool farFin  = std::isfinite(rawFar)  && rawFar  > 0.0f && rawFar  <= 1e10f;
+    const bool nearInf = !std::isfinite(rawNear) || rawNear > 1e10f || (depthInv && rawNear == 0.0f && farFin);
+    const bool farInf  = !std::isfinite(rawFar)  || rawFar  > 1e10f || (rawFar == 0.0f && nearFin);
+
+    float physNear = 0.1f;
+    float physFar  = 1000.0f;
+    outInfDepth    = false;
+
+    if (depthInv && nearInf && farFin) {
+        physNear    = rawFar;
+        outInfDepth = true;
+    } else if (farInf && nearFin) {
+        physNear    = rawNear;
+        outInfDepth = true;
+    } else if (nearFin && farFin) {
+        physNear = std::min(rawNear, rawFar);
+        physFar  = std::max(rawNear, rawFar);
+        if (physFar <= physNear * 1.001f) {
+            physFar = physNear + 1000.0f;
+        }
+    } else if (nearFin) {
+        physNear    = rawNear;
+        outInfDepth = true;
+    } else if (farFin && depthInv) {
+        physNear    = rawFar;
+        outInfDepth = true;
+    }
+
+    if (outInfDepth) {
+        outNear = depthInv ? FLT_MAX : physNear;
+        outFar  = depthInv ? physNear : FLT_MAX;
+    } else {
+        outNear = depthInv ? physFar : physNear;
+        outFar  = depthInv ? physNear : physFar;
+    }
+}
+
+// Validate & normalize optional DLSSG camera basis vectors before passing to FfxDispatchPrepV2Desc.
+// If any vector is missing, non-finite, zero-length, or non-orthogonal, zero all 4 so AMD MLFG
+// falls back cleanly to depth + motion vectors (matching v1.7.1 behavior).
+static inline bool sanitizeFfxCameraBasis(
+    const float inPos[3], const float inUp[3], const float inRight[3], const float inFwd[3],
+    float outPos[3], float outUp[3], float outRight[3], float outFwd[3])
+{
+    auto zeroAll = [&]() {
+        for (int i = 0; i < 3; ++i) {
+            outPos[i] = 0.0f; outUp[i] = 0.0f; outRight[i] = 0.0f; outFwd[i] = 0.0f;
+        }
+    };
+    auto finite3 = [](const float v[3]) {
+        return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+    };
+    auto len3 = [](const float v[3]) {
+        return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    };
+    if (!finite3(inPos) || !finite3(inUp) || !finite3(inRight) || !finite3(inFwd)) {
+        zeroAll();
+        return false;
+    }
+    const float lu = len3(inUp), lr = len3(inRight), lf = len3(inFwd);
+    if (lu < 0.5f || lu > 2.0f || lr < 0.5f || lr > 2.0f || lf < 0.5f || lf > 2.0f) {
+        zeroAll();
+        return false;
+    }
+    float u[3] = { inUp[0] / lu,    inUp[1] / lu,    inUp[2] / lu };
+    float r[3] = { inRight[0] / lr, inRight[1] / lr, inRight[2] / lr };
+    float f[3] = { inFwd[0] / lf,   inFwd[1] / lf,   inFwd[2] / lf };
+    auto dot3 = [](const float a[3], const float b[3]) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    };
+    if (std::fabs(dot3(u, r)) > 0.1f || std::fabs(dot3(u, f)) > 0.1f || std::fabs(dot3(r, f)) > 0.1f) {
+        zeroAll();
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        outPos[i]   = inPos[i];
+        outUp[i]    = u[i];
+        outRight[i] = r[i];
+        outFwd[i]   = f[i];
+    }
+    return true;
 }
 
 } // namespace dlssg_bridge

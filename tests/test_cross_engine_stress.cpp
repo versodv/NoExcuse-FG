@@ -29,6 +29,7 @@
 #include "mfg_telemetry.h"
 #include "noexcuse_qc.h"
 #include "mfg_pass190_shaders.h"
+#include "dlssg_bridge.h"
 
 struct FfxCreateSCForHwnd {
     ffxCreateContextDescHeader       header;
@@ -6351,6 +6352,68 @@ static int case_third_person_character_halo_5x() {
     return (ok0 && ok1 && okA) ? 0 : 50;
 }
 
+// =========================================================================
+// CASE 49: DLSSG-BRIDGE Inverted/Infinite Depth Planes & Camera Basis Guard (Issue #16)
+//   - Verifies resolveFfxDepthPlanes swaps near/far when DEPTH_INVERTED is set,
+//     handles pre-swapped callers without double-swapping, and maps infinite far
+//     planes to FLT_MAX per AMD FFX SDK contract (never camNear + 1.0).
+//   - Verifies sanitizeFfxCameraBasis passes valid orthonormal bases and zeroes
+//     incomplete, NaN, or degenerate camera vectors cleanly.
+// =========================================================================
+static int case_dlssg_bridge_inverted_infinite_depth_and_basis() {
+    auto nearEq = [](float a, float b) { return std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(b)); };
+    float oN = 0.0f, oF = 0.0f;
+    bool  inf = false;
+    bool  ok = true;
+
+    // 1. Inverted + finite (Dead Space / Death Stranding / AILA via OptiScaler FlipMeter)
+    dlssg_bridge::resolveFfxDepthPlanes(0.1f, 10000.0f, true, oN, oF, inf);
+    ok = ok && !inf && nearEq(oN, 10000.0f) && nearEq(oF, 0.1f);
+
+    // 2. Inverted + already pre-swapped (must not double-swap)
+    dlssg_bridge::resolveFfxDepthPlanes(10000.0f, 0.1f, true, oN, oF, inf);
+    ok = ok && !inf && nearEq(oN, 10000.0f) && nearEq(oF, 0.1f);
+
+    // 3. Inverted + infinite (far == 0.0f or +inf)
+    dlssg_bridge::resolveFfxDepthPlanes(0.1f, 0.0f, true, oN, oF, inf);
+    ok = ok && inf && (oN == FLT_MAX) && nearEq(oF, 0.1f);
+    dlssg_bridge::resolveFfxDepthPlanes(0.1f, std::numeric_limits<float>::infinity(), true, oN, oF, inf);
+    ok = ok && inf && (oN == FLT_MAX) && nearEq(oF, 0.1f);
+
+    // 4. Standard (non-inverted) + finite & infinite
+    dlssg_bridge::resolveFfxDepthPlanes(0.1f, 1000.0f, false, oN, oF, inf);
+    ok = ok && !inf && nearEq(oN, 0.1f) && nearEq(oF, 1000.0f);
+    dlssg_bridge::resolveFfxDepthPlanes(0.1f, 0.0f, false, oN, oF, inf);
+    ok = ok && inf && nearEq(oN, 0.1f) && (oF == FLT_MAX);
+
+    // 5. Camera basis validation
+    const float pOk[3] = { 10.0f, 2.0f, -5.0f };
+    const float uOk[3] = { 0.0f, 1.0f, 0.0f };
+    const float rOk[3] = { 1.0f, 0.0f, 0.0f };
+    const float fOk[3] = { 0.0f, 0.0f, 1.0f };
+    const float z3[3]  = { 0.0f, 0.0f, 0.0f };
+    const float nan3[3] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f };
+    float op[3], ou[3], orv[3], ofv[3];
+
+    ok = ok && dlssg_bridge::sanitizeFfxCameraBasis(pOk, uOk, rOk, fOk, op, ou, orv, ofv);
+    ok = ok && nearEq(op[0], 10.0f) && nearEq(ou[1], 1.0f) && nearEq(orv[0], 1.0f) && nearEq(ofv[2], 1.0f);
+
+    // Missing forward -> rejected & zeroed
+    ok = ok && !dlssg_bridge::sanitizeFfxCameraBasis(pOk, uOk, rOk, z3, op, ou, orv, ofv);
+    ok = ok && (op[0] == 0.0f && ou[1] == 0.0f && orv[0] == 0.0f && ofv[2] == 0.0f);
+
+    // Collinear basis -> rejected & zeroed
+    ok = ok && !dlssg_bridge::sanitizeFfxCameraBasis(pOk, uOk, rOk, uOk, op, ou, orv, ofv);
+    ok = ok && (op[0] == 0.0f && ofv[1] == 0.0f);
+
+    // NaN position -> rejected & zeroed
+    ok = ok && !dlssg_bridge::sanitizeFfxCameraBasis(nan3, uOk, rOk, fOk, op, ou, orv, ofv);
+    ok = ok && (op[0] == 0.0f && ou[1] == 0.0f);
+
+    printf("[CASE49 dlssg_bridge_inverted_infinite_depth_and_basis] ok=%d\n", ok ? 1 : 0);
+    return ok ? 0 : 49;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -6427,6 +6490,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "adaptive_depth_aware_prewarm") == 0) return case_adaptive_depth_aware_prewarm();
         if (strcmp(c, "depth_aware_weapon_halo_4x") == 0) return case_depth_aware_weapon_halo_4x();
         if (strcmp(c, "third_person_character_halo_5x") == 0) return case_third_person_character_halo_5x();
+        if (strcmp(c, "dlssg_bridge_inverted_infinite_depth_and_basis") == 0) return case_dlssg_bridge_inverted_infinite_depth_and_basis();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -6481,9 +6545,10 @@ int main(int argc, char** argv) {
         "al2_pause_menu_0x20_dropout_fallback",
         "adaptive_depth_aware_prewarm",
         "depth_aware_weapon_halo_4x",
-        "third_person_character_halo_5x"
+        "third_person_character_halo_5x",
+        "dlssg_bridge_inverted_infinite_depth_and_basis"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (48 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (49 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);
