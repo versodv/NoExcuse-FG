@@ -1,27 +1,24 @@
-# NoExcuse-FG __TAG__ — Depth-Aware Halo & GPU Optimization, OptiScaler DLSSG Channel & Anti-Lag 2 Pause Fix
+# NoExcuse-FG __TAG__ (Pre-Release) — RDNA 2/3 INT8 Precision, RDNA 2 GPU Speedups & Adaptive Pacer Warmup Fix
 
-> [!NOTE]
-> **Seamless Upgrade:** Existing RDNA 2 / RDNA 3 local shader packs (`v1.5.6+`) are reused immediately with zero recompile wait.
+> [!IMPORTANT]
+> **One-Time RDNA 2 Shader Pack Refresh:** Because this preview upgrades the RDNA 2 INT8 shader pack format (`R2I9` / `R2S3`) with higher quantization precision and GPU optimizations, `install_game.bat` / `setup_shaders.bat` will automatically refresh your local `%LOCALAPPDATA%\RDNA3-MLFG\` shader packs once (~15 seconds).
 
-## What's New in __TAG__ (vs `v1.7.1`)
+## What's New in __TAG__ (vs `v1.7.2`)
 
-### 1. Depth-Aware Weapon/Character Halo Fix & Lower MLFG GPU Cost
-- **Cleaner Foreground Silhouettes (`Depth-Aware ON`):** Extends depth-aware disocclusion handling across all fractional `t` steps (including `t = 0.50`), adds `w4` log-depth rejection and `flow → splat` depth rescue for first-person weapons and fast character motion, and synchronizes flat-surface coherence guards across `clean_z*` / `clean_d*` shaders.
-- **Lower `mlfgGpu` Frame Time (`~0.4–0.5 ms` faster):** Skips redundant 29.5 MB full-resolution splat-vs-splat reads in the `flow` channel when depth is active and wave-gates initial depth loads on static waves — verified in *Crimson Desert* (`2.11–2.81 ms` at `K=4..5`, 1440p) and *Cyberpunk 2077* (`2.10 ms` session avg, zero weapon trailing).
-- **Async Depth Pipeline Prewarm:** Compiles the depth-linearization PSO asynchronously and enables Depth-Aware capture in Adaptive `K≤2` without render-thread hitching.
-- **Shader Safety Cleanups:** Guards `noHud` mask writes against `u7` ScratchBuffer aliasing and aligns `pass190_t50_clean` with dynamic `maskRowStride` and standard linear `computeHudAlpha`.
+### 1. RDNA 2 / RDNA 3 INT8 Quantization Precision & NaN Safety
+- **Dead-Channel Masking (`pass115` / `pass117` / `pass145`):** Masks unused channels `24..31` on RDNA 2 to match RDNA 3 and prevent garbage values from corrupting downstream quantization scales.
+- **Per-Plane Dynamic INT8 `pass186` & FP16 `pass145`:** Upgrades `pass186` to 16-channel per-plane dynamic INT8 with single-barrier LDS scales, and keeps `pass145` in FP16 on RDNA 2 `BALANCED` / `FAST` to avoid `±5.0` clipping before the optical-flow head.
+- **255-Level Offset-ReLU (`FN48-up` Stage 3, `pass178..184`):** Pre-folds biases on CPU and uses full 255-level unsigned Offset-ReLU quantization for sharper reconstruction.
+- **Zero-NaN Hardening:** Fixes all-negative Softmax `0/0` NaN in `pass188`, adds `pack_clamp_s8` + `isfinite` guards across RDNA 2 INT8 passes (including `gen176_int8`), and sanitizes RGB inputs in `pass0_scaled` / `pass152_scaled`.
 
-### 2. OptiScaler / Streamline / Nvngx DLSSG Channel Fixes ([#14](https://github.com/versodv/NoExcuse-FG/issues/14))
-- **Streamline & Nvngx ABI Conformance:** Exposes `DLSSG.GetCurrentSettingsCallback` (`DLSSG.MustCallEval = 1`) and `DLSSG.EstimateVRAMCallback`, copies the real backbuffer into `DLSSG.OutputReal` when provided, and supports late device acquisition from `InCmdList`.
-- **Correct Camera, Depth & HUDLess Handling:** Sets `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`, passes camera basis vectors and finite-clamped `cameraNear`/`cameraFar` with radian FOV, validates `HUDLess` format precision compatibility, and adds live `emaEvalDtMs` telemetry.
-- **OptiScaler `NoExcuse-FG` Tab Polish:** Locks OptiScaler-managed SwapChain/multiplier controls in DLSSG mode and adds live `HUDLess` diagnostic badges, `HUD-FIX` toggle, `HUDLess Mode` selector, and async `Collect Log`.
+### 2. RDNA 2 `BALANCED` & `FAST` GPU Optimizations (Zero Quality Loss)
+- **Faster 4× Synthesis (`pass190_clean_m4` / `Depth`):** Eliminates live `splat0`/`splat1` VGPRs via `effS0`/`effS1` identity (`-4 VGPR`), packs `raw0`/`raw1` in `half3` with `curRgbH` reuse, raises the Softmax channel gate from `1e-4f` to `0.001f`, and branches uniformly on `antiGhost` (`-0.14` to `-0.17 ms` at 1440p 4× on RX 7800 XT; larger expected savings on physical RDNA 2).
+- **Faster `FAST 2×` Synthesis (`pass190_t50_clean`):** Adds a `WaveActiveAllTrue` fast path to skip redundant `Gather4` splat-validity taps plus `w03.y/x > 0.004f` guard (`~10%` faster `pass190`).
+- **RDNA 2 L1 I-Cache & LDS Improvements:** Converts `pass154` `dx=0..2` loops to `[loop]`, shrinking DXIL by **53.7%** (`32,056 B → 14,852 B`) to fit comfortably inside RDNA 2's 32 KB L1 I-cache, and converts `FN64` (`pass168..176`) LDS tiles to 0-bank-conflict `stride=33` `uint2` (`ds_read_b64`).
+- **Verified Visual Parity (1440p A/B):** `BALANCED 2×` is **bit-exact** (`0 / 3,686,400` pixel diff, `∞ dB`); `BALANCED 4×`, `FAST 2×`, and `FAST 4×` measure **`72.1–74.2 dB` PSNR** with `MaxDiff = 1/255` (±1 LSB).
 
-### 3. Smoother Native `Base FPS Cap` & Anti-Lag 2 Pause Menu Fix
-- **Phase-Locked `TargetBaseFps` ([#14](https://github.com/versodv/NoExcuse-FG/issues/14)):** Moves `TargetBaseFps` pacing onto the Game Thread (`hybridWaitUntil`) instead of stalling AMD's Presenter thread inside `ffxDispatch`.
-- **Anti-Lag 2 Pause/ESC Menu Fix (`Al2PauseFix=1`, [#7](https://github.com/versodv/NoExcuse-FG/issues/7)):** Multi-signal guarded fallback prevents `amdxc64.dll` Delag from sleeping ~26 ms/frame when a game stops sending `0x20` (`kFlagEndOfFrame`) in pause/ESC menus.
-
-## Known Issues
-- **Ray-Traced Shadows (RT Shadows):** In games with Ray-Traced Shadows enabled (e.g., *Cyberpunk 2077* RT Psycho), moving or shifting RT shadows do not carry dedicated 3D motion vectors and can occasionally leave trails/ghosting on generated frames.
+### 3. Adaptive FG Cold-Start EMA & Pacer Warmup Fix
+- Seeds the base frametime EMA on cold start and skips adaptive slew-clamping during the initial warmup frames, cutting Adaptive FG cold-start jitter by **48–62%** in synthetic stress verification (Case 39: `0.73 ms → 0.32 ms`).
 
 ---
 
@@ -31,7 +28,7 @@
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
 | Toolchain & Binary Audit | DXC `1.8.2502.8` pin + `objdump -p` zero-MinGW audit (10/10 binaries) | **AUDIT PASS** |
-| Synthetic DX12 GPU Suites | RDNA 3 `6×`, RDNA 2 `FAST`, OptiScaler DLSSG (`FazB.B7c`), Cross-Engine Stress (48 cases) | **VERIFIED** |
+| Synthetic DX12 GPU Suites | RDNA 3 `6×`, RDNA 2 `FAST`, OptiScaler DLSSG, Cross-Engine Stress (48/48 cases) | **12/12 PASS (`devRem=0x00000000`)** |
 
 </details>
 
