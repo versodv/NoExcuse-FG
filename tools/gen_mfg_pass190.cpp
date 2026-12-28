@@ -2960,6 +2960,8 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                         uv.x < generationRectMinUV.x || uv.y < generationRectMinUV.y);
 
     half4 hudPack = half4(0.0h, 0.0h, 0.0h, 0.0h);
+    half3 curRgbH = half3(0.0h, 0.0h, 0.0h);
+    bool  hasCurRgb = false;
     [branch]
     if (hudlessAttachedFactor != 0) {
         float3 hudUi = r_hudless_ui.Load(int3(tid.xy, 0)).rgb;
@@ -2967,6 +2969,8 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
             hudPack = half4((half3)hudUi, 1.0h);
         } else {
             float3 curRgb = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+            curRgbH = (half3)curRgb;
+            hasCurRgb = true;
             hudPack = half4((half3)hudUi, (half)computeHudAlpha(curRgb, hudUi));
         }
     }
@@ -3061,12 +3065,12 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float4 w03; float w4;
     sampleMaskWeightsPar(uv, maskDim, w03, w4);
 
-    bool needSplat = WaveActiveAnyTrue(w03.x + w03.y > 1e-4f);
-    bool needFlow  = WaveActiveAnyTrue(w03.z + w03.w > 1e-4f);
-    bool needRaw   = WaveActiveAnyTrue(w4 > 1e-4f);
+    bool needSplat = WaveActiveAnyTrue(w03.x + w03.y > 0.001f);
+    bool needFlow  = WaveActiveAnyTrue(w03.z + w03.w > 0.001f);
+    bool needRaw   = WaveActiveAnyTrue(w4 > 0.001f);
 
-    float2 splat0 = float2(0.0f, 0.0f);
-    float2 splat1 = float2(0.0f, 0.0f);
+    float2 effS0 = float2(0.0f, 0.0f);
+    float2 effS1 = float2(0.0f, 0.0f);
     bool   ok0 = false;
     bool   ok1 = false;
     float  v0Valid = 0.0f;
@@ -3079,8 +3083,10 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         uint2 rawS1 = r_input_packed_splatted1to05.Load(int3(sc1, 0));
         ok0 = (rawS0.x != 2080340991u && rawS0.y >= 1u);
         ok1 = (rawS1.x != 2080340991u && rawS1.y >= 1u);
-        splat0 = unpackHalf2Safe(rawS0.x);
-        splat1 = unpackHalf2Safe(rawS1.x);
+        float2 splat0 = unpackHalf2Safe(rawS0.x);
+        float2 splat1 = unpackHalf2Safe(rawS1.x);
+        effS0 = ok0 ? splat0 : (ok1 ? -splat1 : float2(0.0f, 0.0f));
+        effS1 = ok1 ? splat1 : (ok0 ? -splat0 : float2(0.0f, 0.0f));
         if (WaveActiveAllTrue(ok0 && ok1)) {
             v1Valid = 1.0f;
             v0Valid = 1.0f;
@@ -3088,8 +3094,8 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
             v1Valid = 0.0f;
             v0Valid = 0.0f;
         } else {
-            v1Valid = (w03.x > 1e-4f) ? sampleSplatValidity(r_input_packed_splatted1to05, uv, splat1Dim) : 0.0f;
-            v0Valid = (w03.y > 1e-4f) ? sampleSplatValidity(r_input_packed_splatted0to05, uv, splat0Dim) : 0.0f;
+            v1Valid = (w03.x > 0.001f) ? sampleSplatValidity(r_input_packed_splatted1to05, uv, splat1Dim) : 0.0f;
+            v0Valid = (w03.y > 0.001f) ? sampleSplatValidity(r_input_packed_splatted0to05, uv, splat0Dim) : 0.0f;
         }
     }
 
@@ -3101,17 +3107,14 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         flow1 = sampleFlowScaled(rw_output_flow_1to05, uv, flowScale, flowMinU, flowMaxU);
     }
 
-    float3 raw0 = float3(0.0f, 0.0f, 0.0f);
-    float3 raw1 = float3(0.0f, 0.0f, 0.0f);
+    half3 raw0 = half3(0.0h, 0.0h, 0.0h);
+    half3 raw1 = half3(0.0h, 0.0h, 0.0h);
     [branch]
     if (needRaw) {
-        raw0 = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
-        raw1 = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+        raw0 = (half3)r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
+        raw1 = hasCurRgb ? curRgbH : (half3)r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
     }
 
-    // Mirror-safe per-side splats: exact AMD splat when valid, exact -splat_other when redirecting across a splat hole!
-    float2 effS0 = ok0 ? splat0 : (ok1 ? -splat1 : float2(0.0f, 0.0f));
-    float2 effS1 = ok1 ? splat1 : (ok0 ? -splat0 : float2(0.0f, 0.0f));
     float  vS0Px = length(2.0f * effS0 * imgDim);
     float  vS1Px = length(2.0f * effS1 * imgDim);
     float  vF0Px = length(2.0f * flow0 * imgDim);
@@ -3178,7 +3181,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     s += R"HLSL(
 
         [branch]
-        if (needSplat && (wsPair > 1e-4f)) {
+        if (needSplat && (wsPair > 0.001f)) {
             float2 uvS0Raw = uv - s0 * effS0;
             float2 uvS1Raw = uv - s1 * effS1;
             bool   oobS0 = isUvOob(uvS0Raw);
@@ -3239,17 +3242,21 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                 }
             }
 
-            bool   hasS0 = (ws0 > 1e-4f);
-            bool   hasS1 = (ws1 > 1e-4f);
+            bool   hasS0 = (ws0 > 0.001f);
+            bool   hasS1 = (ws1 > 0.001f);
             float3 sp0 = hasS0 ? r_input_rgb0.SampleLevel(g_sampler_linear, uvS0, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
             float3 sp1 = hasS1 ? r_input_rgb1.SampleLevel(g_sampler_linear, uvS1, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
 
             // Secondary photometric overshoot guard (+ opt-in Anti-Ghost for rotors/hair at all speeds & t=0.50)
             if (hasS0 && hasS1 && !oobS0 && !oobS1) {
                 float dPair = percepDiff3M(sp0, sp1);
-                float agBiasS = (antiGhost && ok0 && ok1 && dPair > 0.045f)
-                    ? (smoothstep(2.5f, 7.5f, length((splat0 + splat1) * imgDim)) * smoothstep(0.045f, 0.130f, dPair))
-                    : 0.0f;
+                float agBiasS = 0.0f;
+                [branch]
+                if (antiGhost) {
+                    agBiasS = (ok0 && ok1 && dPair > 0.045f)
+                        ? (smoothstep(2.5f, 7.5f, length((effS0 + effS1) * imgDim)) * smoothstep(0.045f, 0.130f, dPair))
+                        : 0.0f;
+                }
                 [branch]
                 if (agBiasS > 1e-3f) {
                     if (t <= 0.5f) { float sh = ws1 * (agBiasS * nearConfS0); ws1 -= sh; ws0 += sh; }
@@ -3349,22 +3356,26 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                 }
             }
 
-            bool   hasS0 = (ws0 > 1e-4f);
-            bool   hasS1 = (ws1 > 1e-4f);
+            bool   hasS0 = (ws0 > 0.001f);
+            bool   hasS1 = (ws1 > 0.001f);
             float3 sp0 = hasS0 ? r_input_rgb0.SampleLevel(g_sampler_linear, uvS0, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
             float3 sp1 = hasS1 ? r_input_rgb1.SampleLevel(g_sampler_linear, uvS1, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
 
             if (hasS0 && hasS1 && !oobS0 && !oobS1) {
                 float dPair = percepDiff3M(sp0, sp1);
-                float agBiasS = (antiGhost && ok0 && ok1 && dPair > 0.045f)
-                    ? (smoothstep(2.5f, 7.5f, length((splat0 + splat1) * imgDim)) * smoothstep(0.045f, 0.130f, dPair))
-                    : 0.0f;
+                float agBiasS = 0.0f;
+                [branch]
+                if (antiGhost) {
+                    agBiasS = (ok0 && ok1 && dPair > 0.045f)
+                        ? (smoothstep(2.5f, 7.5f, length((effS0 + effS1) * imgDim)) * smoothstep(0.045f, 0.130f, dPair))
+                        : 0.0f;
+                }
                 [branch]
                 if (agBiasS > 1e-3f) {
                     if (t <= 0.5f && occS0 < 0.15f)      { float sh = ws1 * (agBiasS * nearConfS0); ws1 -= sh; ws0 += sh; }
                     else if (t > 0.5f && occS1 < 0.15f)  { float sh = ws0 * (agBiasS * nearConfS1); ws0 -= sh; ws1 += sh; }
                 } else if (isOffMid && max(vS0Px, vS1Px) > 6.0f && dPair > 0.140f) {
-                    bool flatCoherentS = ok0 && ok1 && (occS0 < 0.05f) && (occS1 < 0.05f) && (length((splat0 + splat1) * imgDim) < 3.5f);
+                    bool flatCoherentS = ok0 && ok1 && (occS0 < 0.05f) && (occS1 < 0.05f) && (length((effS0 + effS1) * imgDim) < 3.5f);
                     float pStrS = flatCoherentS ? (0.45f * smoothstep(0.20f, 0.45f, dPair)) : smoothstep(0.140f, 0.28f, dPair);
                     float photoBias = pStrS * smoothstep(0.10f, 0.45f, offMidMag);
                     if (t < 0.5f && occS0 < 0.15f) {
@@ -3381,12 +3392,12 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
 )HLSL";
     }
     s += R"HLSL(
-            if (ws0 > 1e-4f) { acc += ws0 * sp0; sumW += ws0; }
-            if (ws1 > 1e-4f) { acc += ws1 * sp1; sumW += ws1; }
+            if (ws0 > 0.001f) { acc += ws0 * sp0; sumW += ws0; }
+            if (ws1 > 0.001f) { acc += ws1 * sp1; sumW += ws1; }
         }
 
         [branch]
-        if (needFlow && (wfPair > 1e-4f)) {
+        if (needFlow && (wfPair > 0.001f)) {
             float2 uvF0Raw = uv + s0 * flow0;
             float2 uvF1Raw = uv + s1 * flow1;
             bool   oobF0 = isUvOob(uvF0Raw);
@@ -3463,16 +3474,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                 }
             }
 
-            bool   hasF0 = (mw2 > 1e-4f);
-            bool   hasF1 = (mw3 > 1e-4f);
+            bool   hasF0 = (mw2 > 0.001f);
+            bool   hasF1 = (mw3 > 0.001f);
             float3 fl0 = hasF0 ? r_input_rgb0.SampleLevel(g_sampler_linear, uvF0, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
             float3 fl1 = hasF1 ? r_input_rgb1.SampleLevel(g_sampler_linear, uvF1, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
 
             if (hasF0 && hasF1 && !oobF0 && !oobF1) {
                 float dPair = percepDiff3M(fl0, fl1);
-                float agBiasF = (antiGhost && dPair > 0.040f)
-                    ? (smoothstep(3.0f, 9.0f, length((flow0 + flow1) * imgDim)) * smoothstep(0.040f, 0.120f, dPair))
-                    : 0.0f;
+                float agBiasF = 0.0f;
+                [branch]
+                if (antiGhost) {
+                    agBiasF = (dPair > 0.040f)
+                        ? (smoothstep(3.0f, 9.0f, length((flow0 + flow1) * imgDim)) * smoothstep(0.040f, 0.120f, dPair))
+                        : 0.0f;
+                }
                 [branch]
                 if (agBiasF > 1e-3f) {
                     if (t <= 0.5f) { float sh = mw3 * (agBiasF * nearConfF0); mw3 -= sh; mw2 += sh; }
@@ -3590,16 +3605,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                 }
             }
 
-            bool   hasF0 = (mw2 > 1e-4f);
-            bool   hasF1 = (mw3 > 1e-4f);
+            bool   hasF0 = (mw2 > 0.001f);
+            bool   hasF1 = (mw3 > 0.001f);
             float3 fl0 = hasF0 ? r_input_rgb0.SampleLevel(g_sampler_linear, uvF0, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
             float3 fl1 = hasF1 ? r_input_rgb1.SampleLevel(g_sampler_linear, uvF1, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
 
             if (hasF0 && hasF1 && !oobF0 && !oobF1) {
                 float dPair = percepDiff3M(fl0, fl1);
-                float agBiasF = (antiGhost && dPair > 0.040f)
-                    ? (smoothstep(3.0f, 9.0f, length((flow0 + flow1) * imgDim)) * smoothstep(0.040f, 0.120f, dPair))
-                    : 0.0f;
+                float agBiasF = 0.0f;
+                [branch]
+                if (antiGhost) {
+                    agBiasF = (dPair > 0.040f)
+                        ? (smoothstep(3.0f, 9.0f, length((flow0 + flow1) * imgDim)) * smoothstep(0.040f, 0.120f, dPair))
+                        : 0.0f;
+                }
                 [branch]
                 if (agBiasF > 1e-3f) {
                     if (t <= 0.5f && occF0 < 0.15f)      { float sh = mw3 * (agBiasF * nearConfF0); mw3 -= sh; mw2 += sh; }
@@ -3621,8 +3640,8 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
             }
             float3 flowContrib = float3(0.0f, 0.0f, 0.0f);
             float  flowW = 0.0f;
-            if (mw2 > 1e-4f) { flowContrib += mw2 * fl0; flowW += mw2; }
-            if (mw3 > 1e-4f) { flowContrib += mw3 * fl1; flowW += mw3; }
+            if (mw2 > 0.001f) { flowContrib += mw2 * fl0; flowW += mw2; }
+            if (mw3 > 0.001f) { flowContrib += mw3 * fl1; flowW += mw3; }
             // Ultra-light lazy flow->splat rescue: fires on depth-cliff FG hits (zBgHitF > 0)
             // OR (at isOffMid) when 1/8-res flow was bled down by stationary FG while full-res splat is fast!
             float zHitF = hasDepth ? zBgHitF : 0.0f;
@@ -3689,8 +3708,8 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         s += R"HLSL(
             float3 flowContrib = float3(0.0f, 0.0f, 0.0f);
             float  flowW = 0.0f;
-            if (mw2 > 1e-4f) { flowContrib += mw2 * fl0; flowW += mw2; }
-            if (mw3 > 1e-4f) { flowContrib += mw3 * fl1; flowW += mw3; }
+            if (mw2 > 0.001f) { flowContrib += mw2 * fl0; flowW += mw2; }
+            if (mw3 > 0.001f) { flowContrib += mw3 * fl1; flowW += mw3; }
             float vSMaxF = max(vS0Px, vS1Px);
             float vFMaxF = max(vF0Px, vF1Px);
             float bleedHitF = (isOffMid && (ok0 || ok1) && vSMaxF > 16.0f && vFMaxF < 0.65f * vSMaxF)
@@ -3719,10 +3738,13 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         }
 
         [branch]
-        if (needRaw && (w4 > 1e-4f)) {
+        if (needRaw && (w4 > 0.001f)) {
+            float3 r0f = (float3)raw0;
+            float3 r1f = (float3)raw1;
             float tRaw = t;
+            [branch]
             if (antiGhost) {
-                float dRaw = percepDiff3M(raw0, raw1);
+                float dRaw = percepDiff3M(r0f, r1f);
                 float agRaw = smoothstep(0.050f, 0.140f, dRaw);
                 tRaw = lerp(t, (t <= 0.5f) ? 0.0f : 1.0f, agRaw);
             }
@@ -3752,7 +3774,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                             float3 w4Rep = (w0Ok && w1Ok)
                                 ? lerp(spW0, spW1, (percepDiff3M(spW0, spW1) > 0.10f) ? tBgW4 : t)
                                 : (w0Ok ? spW0 : spW1);
-                            acc += w4 * lerp(lerp(raw0, raw1, tBgW4), w4Rep, zCliffW4);
+                            acc += w4 * lerp(lerp(r0f, r1f, tBgW4), w4Rep, zCliffW4);
                             sumW += w4;
                             handledW4 = true;
                         }
@@ -3769,11 +3791,11 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                 if (hasDepth && zDisoccMax > 0.25f) {
                     w4Eff *= (1.0f - smoothstep(0.25f, 0.70f, zDisoccMax));
                 } else if (!hasDepth) {
-                    float dRawM = percepDiff3M(raw0, raw1);
+                    float dRawM = percepDiff3M(r0f, r1f);
                     if (dRawM > 0.12f) {
                         float3 warpAvg = acc * rcp(sumW);
-                        float  d0W = percepDiff3M(warpAvg, raw0);
-                        float  d1W = percepDiff3M(warpAvg, raw1);
+                        float  d0W = percepDiff3M(warpAvg, r0f);
+                        float  d1W = percepDiff3M(warpAvg, r1f);
                         float  dMin = min(d0W, d1W);
                         float  dMax = max(d0W, d1W);
                         if (dMax > dMin + 0.08f) {
@@ -3783,8 +3805,8 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     }
                 }
             }
-            if (!handledW4 && w4Eff > 1e-4f) {
-                acc += w4Eff * lerp(raw0, raw1, tRaw);
+            if (!handledW4 && w4Eff > 0.001f) {
+                acc += w4Eff * lerp(r0f, r1f, tRaw);
                 sumW += w4Eff;
             }
 )HLSL";
@@ -3792,11 +3814,11 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         s += R"HLSL(
             float w4Eff = w4;
             if (isOffMid && w4 > 0.10f && sumW > 0.15f && max(max(vS0Px, vS1Px), max(vF0Px, vF1Px)) > 8.0f) {
-                float dRawM = percepDiff3M(raw0, raw1);
+                float dRawM = percepDiff3M(r0f, r1f);
                 if (dRawM > 0.12f) {
                     float3 warpAvg = acc * rcp(sumW);
-                    float  d0W = percepDiff3M(warpAvg, raw0);
-                    float  d1W = percepDiff3M(warpAvg, raw1);
+                    float  d0W = percepDiff3M(warpAvg, r0f);
+                    float  d1W = percepDiff3M(warpAvg, r1f);
                     float  dMin = min(d0W, d1W);
                     float  dMax = max(d0W, d1W);
                     if (dMax > dMin + 0.08f) {
@@ -3805,7 +3827,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     }
                 }
             }
-            acc += w4Eff * lerp(raw0, raw1, tRaw);
+            acc += w4Eff * lerp(r0f, r1f, tRaw);
             sumW += w4Eff;
 )HLSL";
     }
@@ -3814,7 +3836,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
 
         float3 outC = (sumW > 1e-3f)
             ? (acc * rcp(sumW))
-            : r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+            : (hasCurRgb ? (float3)curRgbH : r_input_rgb1.Load(int3(tid.xy, 0)).rgb);
         storeMultiOut(i, tid.xy, outC, hudPack);
     }
 }
@@ -5278,6 +5300,8 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                         uv.x < generationRectMinUV.x || uv.y < generationRectMinUV.y);
 
     half4 hudPack = half4(0.0h, 0.0h, 0.0h, 0.0h);
+    half3 curRgbH = half3(0.0h, 0.0h, 0.0h);
+    bool  hasCurRgb = false;
     [branch]
     if (hudlessAttachedFactor != 0) {
         float3 hudUi = r_hudless_ui.Load(int3(tid.xy, 0)).rgb;
@@ -5285,6 +5309,8 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
             hudPack = half4((half3)hudUi, 1.0h);
         } else {
             float3 curRgb = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+            curRgbH = (half3)curRgb;
+            hasCurRgb = true;
             hudPack = half4((half3)hudUi, (half)computeHudAlpha(curRgb, hudUi));
         }
     }
@@ -5469,7 +5495,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         float  sumW = 0.0f;
 
         [branch]
-        if (needSplat && (wsPair > 1e-4f)) {
+        if (needSplat && (wsPair > 0.001f)) {
             float2 uvS0Raw = uv - s0 * effS0;
             float2 uvS1Raw = uv - s1 * effS1;
             bool   oobS0 = isUvOob(uvS0Raw);
@@ -5586,12 +5612,12 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                 }
             }
 
-            if (ws0 > 1e-4f) { acc += ws0 * sp0; sumW += ws0; }
-            if (ws1 > 1e-4f) { acc += ws1 * sp1; sumW += ws1; }
+            if (ws0 > 0.001f) { acc += ws0 * sp0; sumW += ws0; }
+            if (ws1 > 0.001f) { acc += ws1 * sp1; sumW += ws1; }
         }
 
         [branch]
-        if (needFlow && (wfPair > 1e-4f)) {
+        if (needFlow && (wfPair > 0.001f)) {
             float2 uvF0Raw = uv + s0 * flow0;
             float2 uvF1Raw = uv + s1 * flow1;
             bool   oobF0 = isUvOob(uvF0Raw);
@@ -5670,16 +5696,20 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                 }
             }
 
-            bool   hasF0 = (mw2 > 1e-4f);
-            bool   hasF1 = (mw3 > 1e-4f);
+            bool   hasF0 = (mw2 > 0.001f);
+            bool   hasF1 = (mw3 > 0.001f);
             float3 fl0 = hasF0 ? r_input_rgb0.SampleLevel(g_sampler_linear, uvF0, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
             float3 fl1 = hasF1 ? r_input_rgb1.SampleLevel(g_sampler_linear, uvF1, 0.0f).rgb : float3(0.0f, 0.0f, 0.0f);
 
             if (hasF0 && hasF1 && !oobF0 && !oobF1) {
                 float dPair = percepDiff3M(fl0, fl1);
-                float agBiasF = (antiGhost && dPair > 0.040f)
-                    ? (smoothstep(3.0f, 9.0f, length((flow0 + flow1) * imgDim)) * smoothstep(0.040f, 0.120f, dPair))
-                    : 0.0f;
+                float agBiasF = 0.0f;
+                [branch]
+                if (antiGhost) {
+                    agBiasF = (dPair > 0.040f)
+                        ? (smoothstep(3.0f, 9.0f, length((flow0 + flow1) * imgDim)) * smoothstep(0.040f, 0.120f, dPair))
+                        : 0.0f;
+                }
                 [branch]
                 if (agBiasF > 1e-3f) {
                     if (t <= 0.5f && occF0 < 0.15f)     { float sh = mw3 * (agBiasF * nearConfF0); mw3 -= sh; mw2 += sh; }
@@ -5708,8 +5738,8 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
 
             float3 flowContrib = float3(0.0f, 0.0f, 0.0f);
             float  flowW = 0.0f;
-            if (mw2 > 1e-4f) { flowContrib += mw2 * fl0; flowW += mw2; }
-            if (mw3 > 1e-4f) { flowContrib += mw3 * fl1; flowW += mw3; }
+            if (mw2 > 0.001f) { flowContrib += mw2 * fl0; flowW += mw2; }
+            if (mw3 > 0.001f) { flowContrib += mw3 * fl1; flowW += mw3; }
             float zHitF = hasDepth ? zBgHitF : 0.0f;
             float vSMaxF = max(vS0Px, vS1Px);
             float vFMaxF = max(vF0Px, vF1Px);
@@ -7178,6 +7208,8 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
                         uv.x < generationRectMinUV.x || uv.y < generationRectMinUV.y);
 
     half4 hudPack = half4(0.0h, 0.0h, 0.0h, 0.0h);
+    half3 curRgbH = half3(0.0h, 0.0h, 0.0h);
+    bool  hasCurRgb = false;
     [branch]
     if (hudlessAttachedFactor != 0) {
         float3 hudUi = r_hudless_ui.Load(int3(tid.xy, 0)).rgb;
@@ -7185,6 +7217,8 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
             hudPack = half4((half3)hudUi, 1.0h);
         } else {
             float3 curRgb = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+            curRgbH = (half3)curRgb;
+            hasCurRgb = true;
             hudPack = half4((half3)hudUi, (half)computeHudAlpha(curRgb, hudUi));
         }
     }
@@ -7236,8 +7270,17 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
                 bool ok1 = (rawS1.x != 2080340991u && rawS1.y >= 1u);
                 float2 splat0 = ok0 ? unpackHalf2Safe(rawS0.x) : float2(0.0f, 0.0f);
                 float2 splat1 = ok1 ? unpackHalf2Safe(rawS1.x) : float2(0.0f, 0.0f);
-                float v0Valid = sampleSplatValidity(r_input_packed_splatted0to05, uv, splat0Dim);
-                float v1Valid = sampleSplatValidity(r_input_packed_splatted1to05, uv, splat1Dim);
+                float v0Valid, v1Valid;
+                if (WaveActiveAllTrue(ok0 && ok1)) {
+                    v0Valid = 1.0f;
+                    v1Valid = 1.0f;
+                } else if (WaveActiveAllTrue(!ok0 && !ok1)) {
+                    v0Valid = 0.0f;
+                    v1Valid = 0.0f;
+                } else {
+                    v0Valid = (w03.y > 0.004f) ? sampleSplatValidity(r_input_packed_splatted0to05, uv, splat0Dim) : 0.0f;
+                    v1Valid = (w03.x > 0.004f) ? sampleSplatValidity(r_input_packed_splatted1to05, uv, splat1Dim) : 0.0f;
+                }
 
                 float2 uvS0 = clamp(uv - splat0, generationRectMinUV, generationRectMaxUV);
                 float2 uvS1 = clamp(uv - splat1, generationRectMinUV, generationRectMaxUV);
@@ -7312,7 +7355,7 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
         if (WaveActiveAnyTrue(w4 > 0.004f)) {
             if (w4 > 0.004f) {
                 float3 raw0 = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
-                float3 raw1 = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+                float3 raw1 = hasCurRgb ? (float3)curRgbH : r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
 )HLSL";
     if (antiGhost) {
         s += R"HLSL(
@@ -7330,7 +7373,7 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
             }
         }
 
-        float3 synthRgb = (sumW > 1e-3f) ? (accumRgb * rcp(sumW)) : r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+        float3 synthRgb = (sumW > 1e-3f) ? (accumRgb * rcp(sumW)) : (hasCurRgb ? (float3)curRgbH : r_input_rgb1.Load(int3(tid.xy, 0)).rgb);
         outRgb = (hudPack.a > 0.001h) ? lerp(synthRgb, (float3)hudPack.rgb, (float)hudPack.a) : synthRgb;
     }
 

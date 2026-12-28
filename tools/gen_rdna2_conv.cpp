@@ -386,7 +386,7 @@ static std::string gen154() {
     os << "            sTile[r1 + 2u][p1] = u1.z; sTile[r1 + 3u][p1] = u1.w;\n";
     os << "        }\n";
     os << "        GroupMemoryBarrierWithGroupSync();\n";
-    os << "        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
     os << "            uint p = lane + dx;\n";
     os << "            TileB b;\n";
     os << "            b.lo.v0 = U2H2(sTile[0][p]); b.lo.v1 = U2H2(sTile[1][p]);\n";
@@ -396,7 +396,7 @@ static std::string gen154() {
     os << "            Gemm16Scalar(wRow + dx * 512u, b, c);\n";
     os << "        }\n";
     os << "        uint wIc1 = wRow + 4608u;\n";
-    os << "        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
     os << "            uint p = lane + dx;\n";
     os << "            H8 bLo;\n";
     os << "            bLo.v0 = U2H2(sTile[8][p]);  bLo.v1 = U2H2(sTile[9][p]);\n";
