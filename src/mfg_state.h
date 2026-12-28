@@ -107,6 +107,7 @@ struct EngineState {
     double adaptPhase = 0.0;
     double adaptLastT = 1.0;
     double adaptEmaRatio = 2.0;
+    bool   adaptRatioSeeded = false;
     bool   adaptCeilingLocked = false;
     bool   curDispatchAdaptive = false;
     int    curDispatchAdaptSynthCnt = 0;
@@ -372,6 +373,7 @@ struct EngineState {
     int64_t       lastGamePresentQpc = 0;
     int64_t       lastProxyExitQpc = 0;
     std::atomic<double> emaGameBaseDtMs{12.0};
+    std::atomic<bool>   emaGameBaseDtSeeded{false};
     double        dispEmaBaseDtMs = 12.0;
     double        prevGameDtMs = 0.0;
     int64_t       realPresentTargetQpc = 0;

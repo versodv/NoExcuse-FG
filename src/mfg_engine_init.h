@@ -460,6 +460,7 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.adaptPhase = 0.0;
         g_mfg.adaptLastT = 1.0;
         g_mfg.adaptEmaRatio = 2.0;
+        g_mfg.adaptRatioSeeded = false;
         g_mfg.adaptCeilingLocked = false;
         g_mfg.adaptSwallowNextCase2 = false;
         g_mfg.pacerPrevAdaptK = 2;
@@ -846,6 +847,10 @@ static void releasePresentGpuResources() {
     g_mfg.adaptSwallowNextCase2 = false;
     g_mfg.adaptPhase = 0.0;
     g_mfg.adaptLastT = 1.0;
+    g_mfg.adaptRatioSeeded = false;
+    g_mfg.emaGameBaseDtSeeded.store(false, std::memory_order_release);
+    g_mfg.emaGameBaseDtMs.store(12.0, std::memory_order_relaxed);
+    g_mfg.dispEmaBaseDtMs = 12.0;
     g_mfg.pacerPrevAdaptK = 2;
     g_mfg.pacerPrevAdaptD1T = -1;
     g_mfg.pacerPrevAdaptStepT = 0;

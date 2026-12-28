@@ -577,12 +577,21 @@ static uint32_t dispatchFrameGenMfg(
             }
         }
         const double rawR    = std::clamp(effBaseMs / outMs, minR, 6.0);
+        const bool emaSeeded = g_mfg.emaGameBaseDtSeeded.load(std::memory_order_acquire);
         if (fgJustResumed || g_mfg.adaptEmaRatio < 0.5) {
             g_mfg.adaptEmaRatio = rawR;
+            g_mfg.adaptRatioSeeded = emaSeeded;
             g_mfg.adaptPhase    = 0.0;
             g_mfg.adaptLastT    = 1.0;
             g_mfg.adaptCeilingLocked = false;
             g_mfg.emaAdaptR2gExcessMs.store(0.0f, std::memory_order_relaxed);
+        } else if (!g_mfg.adaptRatioSeeded && emaSeeded) {
+            // Re-seed once the first real base frametime arrives so Adaptive never ramps up from the 12ms default.
+            g_mfg.adaptEmaRatio = rawR;
+            g_mfg.adaptRatioSeeded = true;
+            g_mfg.adaptPhase    = 0.0;
+            g_mfg.adaptLastT    = 1.0;
+            g_mfg.adaptCeilingLocked = false;
         } else {
             // Downward-favored EMA (0.22 up / 0.30 down): eliminates upward ratchet during K/K+1 alternation
             // while unwinding promptly when scene load drops or Presenter backpressure is stripped.
@@ -663,6 +672,7 @@ static uint32_t dispatchFrameGenMfg(
     } else if (isResetFrame) {
         g_mfg.adaptPhase = 0.0;
         g_mfg.adaptLastT = 1.0;
+        g_mfg.adaptRatioSeeded = false;
         g_mfg.adaptCeilingLocked = false;
         g_mfg.emaAdaptR2gExcessMs.store(0.0f, std::memory_order_relaxed);
     }

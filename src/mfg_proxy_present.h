@@ -495,19 +495,26 @@ static HRESULT handleProxyPresent(
         // Update pacing EMA symmetrically for normal frames (< 100 ms; ignores 1-2 frame loading/shader/traversal hitches!)
         // Symmetric alpha prevents downward bias under +-3ms GPU variance (which previously inflated DFG curBaseFps +11%!).
         if (dtMs > 2.0 && dtMs < 100.0) {
-            double oldEma = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
-            const bool rawSpike = (oldEma >= 4.0 && dtMs > oldEma * 2.2 && dtMs > 45.0);
-            bool isHitchSpike = false;
-            if (rawSpike) {
-                if (++g_mfg.emaHitchStreak <= 2) {
-                    isHitchSpike = true;
-                }
+            const bool seeded = g_mfg.emaGameBaseDtSeeded.load(std::memory_order_relaxed);
+            if (!seeded) {
+                g_mfg.emaGameBaseDtMs.store(dtMs, std::memory_order_relaxed);
+                g_mfg.dispEmaBaseDtMs = dtMs;
+                g_mfg.emaGameBaseDtSeeded.store(true, std::memory_order_release);
             } else {
-                g_mfg.emaHitchStreak = 0;
-            }
-            if (!isHitchSpike) {
-                double ema = oldEma * 0.85 + dtMs * 0.15;
-                g_mfg.emaGameBaseDtMs.store(ema, std::memory_order_relaxed);
+                double oldEma = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
+                const bool rawSpike = (oldEma >= 4.0 && dtMs > oldEma * 2.2 && dtMs > 45.0);
+                bool isHitchSpike = false;
+                if (rawSpike) {
+                    if (++g_mfg.emaHitchStreak <= 2) {
+                        isHitchSpike = true;
+                    }
+                } else {
+                    g_mfg.emaHitchStreak = 0;
+                }
+                if (!isHitchSpike) {
+                    double ema = oldEma * 0.85 + dtMs * 0.15;
+                    g_mfg.emaGameBaseDtMs.store(ema, std::memory_order_relaxed);
+                }
             }
         }
         // Always update overlay telemetry (even during stalls up to 1000 ms, and down to 0.25 ms matching outDtMs!) so overlay NEVER lies!
@@ -1789,8 +1796,14 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
         dtMs = double(enterQpc - g_mfg.directPrevRealTickQpc) / qpcMs;
         if (dtMs >= 100.0) g_mfg.dfgLastStallTick = nowTick;
         if (dtMs > 2.0 && dtMs < 100.0) {
-            double oldEma = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
-            g_mfg.emaGameBaseDtMs.store(oldEma * 0.85 + dtMs * 0.15, std::memory_order_relaxed);
+            if (!g_mfg.emaGameBaseDtSeeded.load(std::memory_order_relaxed)) {
+                g_mfg.emaGameBaseDtMs.store(dtMs, std::memory_order_relaxed);
+                g_mfg.dispEmaBaseDtMs = dtMs;
+                g_mfg.emaGameBaseDtSeeded.store(true, std::memory_order_release);
+            } else {
+                double oldEma = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
+                g_mfg.emaGameBaseDtMs.store(oldEma * 0.85 + dtMs * 0.15, std::memory_order_relaxed);
+            }
         }
         if (dtMs > 0.25 && dtMs < 1000.0) {
             double dispAlpha = (dtMs > 45.0) ? 0.30 : 0.15;
