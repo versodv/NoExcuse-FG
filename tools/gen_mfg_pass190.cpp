@@ -7400,6 +7400,14 @@ Texture2D<float4> r_input_rgb0     : register(t1);
 Texture2D<float4> r_input_rgb1     : register(t2);
 RWByteAddressBuffer ScratchBuffer  : register(u0);
 
+float3 sanitizeRgb3(float3 c) {
+    return float3(isfinite(c.x) ? c.x : 0.0f, isfinite(c.y) ? c.y : 0.0f, isfinite(c.z) ? c.z : 0.0f);
+}
+
+float3 sampleRgbSafe(Texture2D<float4> tex, float2 uv) {
+    return sanitizeRgb3(tex.SampleLevel(g_sampler_linear, uv, 0.0f).rgb);
+}
+
 float3 linearToPq(float3 rgb, float2 minMaxLum) {
     float minL = minMaxLum.x * 0.0125f;
     float span = (minMaxLum.y - minMaxLum.x) * 0.0125f;
@@ -7436,17 +7444,17 @@ void mlfi_4k_pass0(uint3 tid : SV_DispatchThreadID) {
         float2 uv10 = clamp(uv + float2( dUv.x, -dUv.y), generationRectMinUV, generationRectMaxUV);
         float2 uv01 = clamp(uv + float2(-dUv.x,  dUv.y), generationRectMinUV, generationRectMaxUV);
         float2 uv11 = clamp(uv + float2( dUv.x,  dUv.y), generationRectMinUV, generationRectMaxUV);
-        c0 = 0.25f * (r_input_rgb0.SampleLevel(g_sampler_linear, uv00, 0.0f).rgb +
-                      r_input_rgb0.SampleLevel(g_sampler_linear, uv10, 0.0f).rgb +
-                      r_input_rgb0.SampleLevel(g_sampler_linear, uv01, 0.0f).rgb +
-                      r_input_rgb0.SampleLevel(g_sampler_linear, uv11, 0.0f).rgb);
-        c1 = 0.25f * (r_input_rgb1.SampleLevel(g_sampler_linear, uv00, 0.0f).rgb +
-                      r_input_rgb1.SampleLevel(g_sampler_linear, uv10, 0.0f).rgb +
-                      r_input_rgb1.SampleLevel(g_sampler_linear, uv01, 0.0f).rgb +
-                      r_input_rgb1.SampleLevel(g_sampler_linear, uv11, 0.0f).rgb);
+        c0 = 0.25f * (sampleRgbSafe(r_input_rgb0, uv00) +
+                      sampleRgbSafe(r_input_rgb0, uv10) +
+                      sampleRgbSafe(r_input_rgb0, uv01) +
+                      sampleRgbSafe(r_input_rgb0, uv11));
+        c1 = 0.25f * (sampleRgbSafe(r_input_rgb1, uv00) +
+                      sampleRgbSafe(r_input_rgb1, uv10) +
+                      sampleRgbSafe(r_input_rgb1, uv01) +
+                      sampleRgbSafe(r_input_rgb1, uv11));
         if (backBufferTransferFunction == 2u) {
-            c0 = linearToPq(c0, minMaxLuminance);
-            c1 = linearToPq(c1, minMaxLuminance);
+            c0 = sanitizeRgb3(linearToPq(c0, minMaxLuminance));
+            c1 = sanitizeRgb3(linearToPq(c1, minMaxLuminance));
         }
     }
 
@@ -7522,11 +7530,11 @@ float3 linearToPq(float3 rgb, float2 minMaxLum) {
 }
 
 float3 sampleRgb(Texture2D<float4> tex, float2 uv) {
-    float3 c = tex.SampleLevel(g_sampler_linear, uv, 0.0f).rgb;
+    float3 c = sanitizeRgb3(tex.SampleLevel(g_sampler_linear, uv, 0.0f).rgb);
     if (backBufferTransferFunction == 2u) {
         c = linearToPq(c, minMaxLuminance);
     }
-    return c;
+    return sanitizeRgb3(c);
 }
 
 float2 sampleFlowScaled(Texture2D<half2> tex, float2 uvIn, float2 flowScale, float2 flowMinU, float2 flowMaxU) {

@@ -1035,12 +1035,12 @@ static bool loadR2Int8ShaderPack(int mode) {
     if (packMode == 2) {
         if (g_r2Int8HybLoaded) return !g_r2Int8HybShaders.empty();
         g_r2Int8HybLoaded = true;
-        return loadExternalShaderPack("rdna2_int8_static_shaders.bin", 0x32533252u, "RDNA2 INT8-HYBRID shader pack (BALANCED/FAST)", g_r2Int8HybDecompBuf, g_r2Int8HybShaders);
+        return loadExternalShaderPack("rdna2_int8_static_shaders.bin", 0x33533252u, "RDNA2 INT8-HYBRID shader pack (BALANCED/FAST)", g_r2Int8HybDecompBuf, g_r2Int8HybShaders);
     }
     if (packMode == 1) {
         if (g_r2Int8DynLoaded) return !g_r2Int8DynShaders.empty();
         g_r2Int8DynLoaded = true;
-        return loadExternalShaderPack("rdna2_int8_shaders.bin", 0x38493252u, "RDNA2 INT8-DYN shader pack (QUALITY)", g_r2Int8DynDecompBuf, g_r2Int8DynShaders);
+        return loadExternalShaderPack("rdna2_int8_shaders.bin", 0x39493252u, "RDNA2 INT8-DYN shader pack (QUALITY)", g_r2Int8DynDecompBuf, g_r2Int8DynShaders);
     }
     return false;
 }

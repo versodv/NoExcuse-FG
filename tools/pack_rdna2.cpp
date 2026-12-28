@@ -24,7 +24,7 @@ struct PackEntry {
     uint32_t size;
 };
 struct PackHeader {
-    uint32_t magic;      // 'R2SH' / 'R2I8' / 'R2S2'
+    uint32_t magic;      // 'R2SH' / 'R2I9' / 'R2S3'
     uint32_t count;
     uint32_t rawSize;
     uint32_t compSize;
@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
     }
 
     PackHeader hdr;
-    hdr.magic    = (int8Mode == 2) ? 0x32533252u : ((int8Mode == 1) ? 0x38493252u : 0x48533252u); // 'R2S2', 'R2I8', or 'R2SH'
+    hdr.magic    = (int8Mode == 2) ? 0x33533252u : ((int8Mode == 1) ? 0x39493252u : 0x48533252u); // 'R2S3', 'R2I9', or 'R2SH'
     hdr.count    = (uint32_t)entries.size();
     hdr.rawSize  = (uint32_t)raw.size();
     hdr.compSize = (uint32_t)comp.size();

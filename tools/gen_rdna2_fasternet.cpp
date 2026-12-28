@@ -503,10 +503,10 @@ uint4 QuantU8ToI8(uint4 u0, uint4 u1, float invS) {
     int16_t2 b2 = int16_t2(round(U2H2(u1.z) * hInv));
     int16_t2 b3 = int16_t2(round(U2H2(u1.w) * hInv));
     return uint4(
-        pack_s8(int4(a0.x, a0.y, a1.x, a1.y)),
-        pack_s8(int4(a2.x, a2.y, a3.x, a3.y)),
-        pack_s8(int4(b0.x, b0.y, b1.x, b1.y)),
-        pack_s8(int4(b2.x, b2.y, b3.x, b3.y)));
+        pack_clamp_s8(int4(a0.x, a0.y, a1.x, a1.y)),
+        pack_clamp_s8(int4(a2.x, a2.y, a3.x, a3.y)),
+        pack_clamp_s8(int4(b0.x, b0.y, b1.x, b1.y)),
+        pack_clamp_s8(int4(b2.x, b2.y, b3.x, b3.y)));
 }
 
 float MaxAbsAcc16(WM16 c) {
@@ -518,19 +518,19 @@ float MaxAbsAcc16(WM16 c) {
 }
 
 uint4 QuantAcc16ToI8(WM16 c, float invS) {
-    uint p0 = pack_s8(int4(round(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS)));
-    uint p1 = pack_s8(int4(round(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS)));
-    uint p2 = pack_s8(int4(round(float4(c.r8,  c.r9,  c.r10, c.r11) * invS)));
-    uint p3 = pack_s8(int4(round(float4(c.r12, c.r13, c.r14, c.r15) * invS)));
+    uint p0 = pack_clamp_s8(int4(round(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS)));
+    uint p1 = pack_clamp_s8(int4(round(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS)));
+    uint p2 = pack_clamp_s8(int4(round(float4(c.r8,  c.r9,  c.r10, c.r11) * invS)));
+    uint p3 = pack_clamp_s8(int4(round(float4(c.r12, c.r13, c.r14, c.r15) * invS)));
     return uint4(p0, p1, p2, p3);
 }
 
 // Fast ReLU (>= 0) quantization: single fused FMA (* invS + 0.5f) -> zero round() ops!
 uint4 QuantReluAcc16ToI8(WM16 c, float invS) {
-    uint p0 = pack_s8(int4(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS + 0.5f));
-    uint p1 = pack_s8(int4(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS + 0.5f));
-    uint p2 = pack_s8(int4(float4(c.r8,  c.r9,  c.r10, c.r11) * invS + 0.5f));
-    uint p3 = pack_s8(int4(float4(c.r12, c.r13, c.r14, c.r15) * invS + 0.5f));
+    uint p0 = pack_clamp_s8(int4(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS + 0.5f));
+    uint p1 = pack_clamp_s8(int4(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS + 0.5f));
+    uint p2 = pack_clamp_s8(int4(float4(c.r8,  c.r9,  c.r10, c.r11) * invS + 0.5f));
+    uint p3 = pack_clamp_s8(int4(float4(c.r12, c.r13, c.r14, c.r15) * invS + 0.5f));
     return uint4(p0, p1, p2, p3);
 }
 
@@ -597,8 +597,9 @@ void ApplyWeightScaleAdd16(uint scaleOff, WM16 rowAcc, inout WM16 c) {
 void StoreScratchI8(uint scrFp16ByteOff, uint lane, WM16 c) {
     uint base = scrFp16ByteOff + lane * 32u;
     float m = MaxAbsAcc16(c);
-    float invS = (m > 1e-12f) ? (126.5f / m) : 0.0f;
-    float s = m * (1.0f / 126.5f);
+    bool ok = isfinite(m) && (m > 1e-12f);
+    float invS = ok ? (126.5f / m) : 0.0f;
+    float s = ok ? (m * (1.0f / 126.5f)) : 0.0f;
     ScratchBuffer.Store4(base, QuantAcc16ToI8(c, invS));
     ScratchBuffer.Store(base + 16u, asuint(s));
 }
@@ -644,10 +645,10 @@ uint4 QuantClampU8ToI8(uint4 u0, uint4 u1, float invS) {
     int16_t2 b2 = int16_t2(clamp(round(U2H2(u1.z) * hInv), lo, hi));
     int16_t2 b3 = int16_t2(clamp(round(U2H2(u1.w) * hInv), lo, hi));
     return uint4(
-        pack_s8(int4(a0.x, a0.y, a1.x, a1.y)),
-        pack_s8(int4(a2.x, a2.y, a3.x, a3.y)),
-        pack_s8(int4(b0.x, b0.y, b1.x, b1.y)),
-        pack_s8(int4(b2.x, b2.y, b3.x, b3.y)));
+        pack_clamp_s8(int4(a0.x, a0.y, a1.x, a1.y)),
+        pack_clamp_s8(int4(a2.x, a2.y, a3.x, a3.y)),
+        pack_clamp_s8(int4(b0.x, b0.y, b1.x, b1.y)),
+        pack_clamp_s8(int4(b2.x, b2.y, b3.x, b3.y)));
 }
 
 uint4 QuantClampAcc16ToI8(WM16 c, float invS) {
@@ -664,6 +665,16 @@ uint4 QuantClampReluAcc16ToI8(WM16 c, float invS) {
     uint p1 = pack_s8(int4(clamp(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS + 0.5f, 0.0f, 127.0f)));
     uint p2 = pack_s8(int4(clamp(float4(c.r8,  c.r9,  c.r10, c.r11) * invS + 0.5f, 0.0f, 127.0f)));
     uint p3 = pack_s8(int4(clamp(float4(c.r12, c.r13, c.r14, c.r15) * invS + 0.5f, 0.0f, 127.0f)));
+    return uint4(p0, p1, p2, p3);
+}
+
+// Fused ReLU + round-to-nearest + full signed range [-127, +127] (255 levels, +6 dB SQNR!)
+// Zero-point (+127 * s_comb * sum(W_q)) is pre-folded into PW2 FP32 bias on CPU (0 extra GPU loop cost!).
+uint4 QuantClampOffsetReluAcc16ToI8(WM16 c, float invS) {
+    uint p0 = pack_clamp_s8(int4(clamp(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS + 0.5f, 0.0f, 254.0f)) - 127);
+    uint p1 = pack_clamp_s8(int4(clamp(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS + 0.5f, 0.0f, 254.0f)) - 127);
+    uint p2 = pack_clamp_s8(int4(clamp(float4(c.r8,  c.r9,  c.r10, c.r11) * invS + 0.5f, 0.0f, 254.0f)) - 127);
+    uint p3 = pack_clamp_s8(int4(clamp(float4(c.r12, c.r13, c.r14, c.r15) * invS + 0.5f, 0.0f, 254.0f)) - 127);
     return uint4(p0, p1, p2, p3);
 }
 
@@ -1432,7 +1443,8 @@ static std::string gen48_int8_static_bcf(const FasterNetPass& p, const rdna2_int
     const float scFNH  = (p.passId >= 178) ? rdna2_int8::K_SCALE_FN48_UP_H : rdna2_int8::K_SCALE_FN48_H;
     const float invFN  = 127.0f / scFN;
     const float actFN  = scFN / 127.0f;
-    const float invFNH = 127.0f / scFNH;
+    const bool useOffsetRelu = (tl3->dstBiasOff != 0u);
+    const float invFNH = (useOffsetRelu ? 254.0f : 127.0f) / scFNH;
     std::ostringstream os;
     os.precision(9);
     os << "// Experimental INT8 DP4A v6 STATIC 0-Bank-Conflict PreQ=" << (readPreQ ? "1" : "0") << "->" << (writePreQ ? "1" : "0") << " FasterNet48 for mlfi_4k_pass" << p.passId << "\n";
@@ -1531,7 +1543,11 @@ static std::string gen48_int8_static_bcf(const FasterNetPass& p, const rdna2_int
     os << "        }\n";
     os << "        WM16 h = LoadBiasAcc16(" << (p.W0 + 7040u) << "u + oc * 64u);\n";
     os << "        DequantAdd16Static(" << tl2->dstScaleOff << "u + oc * 64u, ia2, h);\n";
-    os << "        uint4 hq = QuantClampReluAcc16ToI8(h, " << invFNH << "f);\n";
+    if (useOffsetRelu) {
+        os << "        uint4 hq = QuantClampOffsetReluAcc16ToI8(h, " << invFNH << "f);\n";
+    } else {
+        os << "        uint4 hq = QuantClampReluAcc16ToI8(h, " << invFNH << "f);\n";
+    }
     os << "        sHq[oc][0][lane] = hq.x; sHq[oc][1][lane] = hq.y; sHq[oc][2][lane] = hq.z; sHq[oc][3][lane] = hq.w;\n";
     os << "    }\n";
     os << "    GroupMemoryBarrierWithGroupSync();\n";
@@ -1542,7 +1558,7 @@ static std::string gen48_int8_static_bcf(const FasterNetPass& p, const rdna2_int
     os << "        uint4 hq = uint4(sHq[oc][0][lane], sHq[oc][1][lane], sHq[oc][2][lane], sHq[oc][3][lane]);\n";
     os << "        Gemm16Int8(w2Plane + oc * 256u, hq, ia3);\n";
     os << "    }\n";
-    os << "    WM16 outZ = LoadBiasAcc16(" << (p.W0 + 12032u) << "u + z * 64u);\n";
+    os << "    WM16 outZ = LoadBiasAcc16(" << (useOffsetRelu ? tl3->dstBiasOff : (p.W0 + 12032u)) << "u + z * 64u);\n";
     os << "    DequantAdd16Static(" << tl3->dstScaleOff << "u + z * 64u, ia3, outZ);\n";
     os << "    uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
     os << "    uint px = (gx << 4u) | lane;\n";
