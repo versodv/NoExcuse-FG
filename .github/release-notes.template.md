@@ -1,19 +1,20 @@
-# NoExcuse-FG __TAG__ (Pre-Release) — PoE 2 Isometric Halo & 2× Fused Depth Fix (#11), DLSSG Inverted-Depth Fix (#16) & RDNA 2/3 INT8 Precision
+# NoExcuse-FG __TAG__ (Pre-Release) — OptiScaler DLSSG Flag/Camera Fixes, Ghosting Revert & Diablo IV VFX Fix (#16), PoE 2 Halo (#11)
 
 > [!IMPORTANT]
-> **One-Time RDNA 2 Shader Pack Refresh:** Because this preview upgrades the RDNA 2 INT8 shader pack format (`R2I9` / `R2S3`) with higher quantization precision and GPU optimizations, `install_game.bat` / `setup_shaders.bat` will automatically refresh your local `%LOCALAPPDATA%\RDNA3-MLFG\` shader packs once (~15 seconds).
+> **One-Time RDNA 2 Shader Pack Refresh:** Because the `v1.7.3` previews upgrade the RDNA 2 INT8 shader pack format (`R2I9` / `R2S3`) with higher quantization precision and GPU optimizations, `install_game.bat` / `setup_shaders.bat` will automatically refresh your local `%LOCALAPPDATA%\RDNA3-MLFG\` shader packs once (~15 seconds).
 
 ## What's New in __TAG__ (vs `v1.7.2`)
 
-### 1. Path of Exile 2 Isometric Character Halo, 2× Fused Depth-Aware & Tonemap HUDLess Guard (#11)
+### 1. OptiScaler DLSSG Bridge, `pass190_multi` Ghosting Revert & Diablo IV VFX Fix (#16)
+- **Fixed Scrambled AMD FFX `CreateContext` Flag Bits (`fgFlags`):** Corrected `NVSDK_NGX_D3D12_EvaluateFeature` to use official AMD `ffx_framegeneration.h` bit positions (`1<<1` `DISPLAY_RESOLUTION_MOTION_VECTORS`, `1<<2` `MOTION_VECTORS_JITTER_CANCELLATION`, `1<<3` `DEPTH_INVERTED`, `1<<4` `DEPTH_INFINITE`, `1<<5` `HIGH_DYNAMIC_RANGE`). Previously `HIGH_DYNAMIC_RANGE` was mapped to `1<<1` (`DISPLAY_RESOLUTION_MOTION_VECTORS`), causing upscaled HDR games like *Dead Space Remake* (`1080p → 4K`) to sample motion vectors at the wrong resolution and *AILA* to accidentally enable `JITTER_CANCELLATION`.
+- **Smart FlipMeter Static Dummy Camera Filter (`CameraBasisTracker`):** Rejects OptiScaler FlipMeter's static `Pos=(0,0,0)` placeholder camera basis (`Up=(0,0,1), Right=(0,1,0), Fwd=(1,0,0)`) while passing real world-space (`Pos != 0`) or live-rotating cameras, plus exact `DEPTH_INVERTED` / `DEPTH_INFINITE` (`FLT_MAX`) plane resolution and `DXGI_FORMAT_R24G8_TYPELESS` → `FFX_API_SURFACE_FORMAT_R32_UINT` mapping.
+- **Reverted `v1.7.2` Non-Depth `pass190_multi` Heuristics (`DepthAware=0`):** Restored clean `v1.7.1`-level character/arm motion quality on `DepthAware=0` (*Death Stranding Director's Cut*, *AILA*, etc.) by removing aggressive non-depth splat/flow overrides, `bleedHitF`, and `w4Eff` attenuation while keeping `wsSym`/`wfSym` symmetry and locking `DepthAware=1` / `FgGuard=1` rescues strictly to real depth cliffs.
+- **Diablo IV Low-FPS Skill Projectile / VFX Fix (`pass190_nohud_post`):** Protects flow-tracked 3D animations and bright/saturated VFX particles (`sat > 0.28, lum > 0.18`) from being snapped to base FPS (`rgb1`) by the static-camera 2D cursor filter, and adds emissive VFX protection to moving-camera ghost erasure while keeping sharp neutral 2D mouse cursor snap intact.
+
+### 2. Path of Exile 2 Isometric Character Halo, 2× Fused Depth-Aware & Tonemap HUDLess Guard (#11)
 - **2× Fused Depth-Aware & Halo Guard (`wantFused2x`, Zero Extra VRAM):** Routes `2×` mode through the fused 1-dispatch adaptive pipeline (`synthCnt=1, extraCnt=0`) and enables `onPrepareDispatchDepth` at `2×` whenever `DepthAwareMfg=1`, `FgGuardMfg=1`, or `HUDLess=NO + AntiGhostMfg=1` is enabled (zero overhead when opt-in guards are OFF; `+0.47 dB` PSNR in 1440p 3D 2× benchmark).
 - **Isometric / 3rd-Person Depth-Aware Thresholds:** Tunes `applyDepthOcc` (`dzMax: 0.08–0.10`) and bidirectional `canFgRescue` (`fgLead`/`bgLead > 0.08`, `3.5 px` motion gate) so distant isometric camera-locked characters (*Path of Exile 2*, `Δlog2(z) ≈ 0.08–0.15`) are protected cleanly without 1st-person regressions.
 - **Tonemap / Post-Process Mismatch `AUTO-HUDLESS-GUARD`:** Automatically detaches incompatible `HUDLess` textures (such as OptiScaler Extended HUDFix capturing a pre-tonemap stage with `hiCnt >= 20/25`, `midCnt >= 22/25`, `meanDiff >= 0.045` during active motion) so `pass190` never silently falls back to 100% duplicate-frame bypass.
-
-### 2. OptiScaler DLSSG Bridge Inverted & Infinite Depth Fix (#16)
-- **Restored `DEPTH_INVERTED` `cameraNear`/`cameraFar` Swap:** Fixes the `v1.7.2` regression in `NVSDK_NGX_D3D12_EvaluateFeature` where inverted-depth games on the OptiScaler `dlssg` bridge (*Dead Space Remake*, *Death Stranding Director's Cut*, *AILA*, etc.) received reversed depth planes — causing corruption and severe character/arm ghosting.
-- **Exact `DEPTH_INFINITE` (`FLT_MAX`) Handling:** Maps infinite far planes (`0.0` / `+inf`) to `FLT_MAX` per the AMD FFX SDK contract instead of clamping `camFar = camNear + 1.0`, while preventing double-swaps if a caller pre-swaps inverted planes.
-- **Validated Optional Camera Basis:** Validates finiteness, unit length, and orthogonality of `DLSSG.CameraPos/Up/Right/Fwd` before forwarding to `FfxDispatchPrepV2Desc` (falling back cleanly to depth + MV when incomplete or degenerate).
 
 ### 3. RDNA 2 / RDNA 3 INT8 Quantization Precision & NaN Safety
 - **Dead-Channel Masking (`pass115` / `pass117` / `pass145`):** Masks unused channels `24..31` on RDNA 2 to match RDNA 3 and prevent garbage values from corrupting downstream quantization scales.
@@ -37,8 +38,8 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Toolchain & Binary Audit | DXC `1.8.2502.8` pin + `objdump -p` zero-MinGW audit (10/10 binaries) | **AUDIT PASS** |
-| Synthetic DX12 GPU Suites | Procedural 3D, MPI Sintel, OptiScaler DLSSG, Cross-Engine Stress (51/51 cases) | **13/13 PASS (`devRem=0x00000000`)** |
+| Toolchain & Binary Audit | DXC `1.8.2502.8` shader compilation + `objdump -p` zero-MinGW audit (10/10 binaries) | **CI AUDIT PASS** |
+| Unit & Regression Tests | `dlssg_bridge` flags/format/camera-basis checks (25/25) + Cross-Engine Stress Suite (52 scenarios incl. Case 49/50/52) | **UPDATED FOR __TAG__** |
 
 </details>
 

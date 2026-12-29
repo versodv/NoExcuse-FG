@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.7.3-preview.2";
+static constexpr const char* kProductVersion = "1.7.3-preview.3";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -686,7 +686,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.7.3-preview.2 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.7.3-preview.3 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -2858,6 +2858,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_CreateFeature(
     dlssg_bridge::g_dlssg.lastFrameId = 0xFFFFFFFFu;
     dlssg_bridge::g_dlssg.lastEvalQpc = 0;
     dlssg_bridge::g_dlssg.emaEvalDtMs = 0.0;
+    dlssg_bridge::g_dlssg.camTracker.reset();
     *OutHandle = &dlssg_bridge::g_dlssg.handle;
     logMsg("[RDNA-MLFG] DLSSG-BRIDGE: NVSDK_NGX_D3D12_CreateFeature OK (fmt=%u, handle=0x%X)\n",
            bbFmt, dlssg_bridge::g_dlssg.handle.Id);
@@ -3033,12 +3034,8 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         dispResMVs = (mvDilated != 0u);
     }
 
-    uint32_t fgFlags = 0u;
-    if (hdrFlag)    fgFlags |= (1u << 1); // FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE
-    if (dispResMVs) fgFlags |= (1u << 2); // FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS
-    if (depthInv)   fgFlags |= (1u << 3); // FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED
-    if (infDepth)   fgFlags |= (1u << 4); // FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE
-    if (mvJitter)   fgFlags |= (1u << 5); // FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION
+    const uint32_t fgFlags = dlssg_bridge::buildFfxCreateFlags(
+        dispResMVs, mvJitter != 0u, depthInv != 0u, infDepth, hdrFlag != 0u);
 
     const uint32_t wantMaxRenderW = std::max(dispW, (uint32_t)rW);
     const uint32_t wantMaxRenderH = std::max(dispH, (uint32_t)rH);
@@ -3131,6 +3128,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     cfg.frameID = fId;
     ffxConfigure(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&cfg));
 
+    bool camBasisOk = false;
     // 2. Dispatch Prepare V2 (depth & motion vectors in COPY_DEST state; FFX-swapped near/far for inverted depth!)
     if (depth && mvecs) {
         dlssg_bridge::FfxDispatchPrepV2Desc prep{};
@@ -3161,9 +3159,10 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdX",   cFwd[0],   0.0f);
         dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdY",   cFwd[1],   0.0f);
         dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdZ",   cFwd[2],   0.0f);
-        dlssg_bridge::sanitizeFfxCameraBasis(
+        camBasisOk = dlssg_bridge::sanitizeFfxCameraBasis(
             cPos, cUp, cRight, cFwd,
-            prep.cameraPosition, prep.cameraUp, prep.cameraRight, prep.cameraForward);
+            prep.cameraPosition, prep.cameraUp, prep.cameraRight, prep.cameraForward,
+            &dlssg_bridge::g_dlssg.camTracker);
         ffxDispatch(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&prep));
     }
 
@@ -3199,13 +3198,13 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         return dlssg_bridge::NGX_FAIL_PLATFORM_ERROR;
     }
     if (fId == 1ULL) {
-        logMsg("[RDNA-MLFG] DLSSG-BRIDGE: First EvaluateFeature OK (disp=%ux%u fmt=%u->ffx=%u outFmt=%u uav=%d depthFmt=%u mvFmt=%u hudless=%d mult=%dx near=%.4g far=%.4g inv=%u inf=%u)\n",
+        logMsg("[RDNA-MLFG] DLSSG-BRIDGE: First EvaluateFeature OK (disp=%ux%u fmt=%u->ffx=%u outFmt=%u uav=%d depthFmt=%u mvFmt=%u hudless=%d mult=%dx near=%.4g far=%.4g inv=%u inf=%u cam=%d)\n",
                dispW, dispH, (unsigned)dispFmt, dlssg_bridge::dxgiToFfxFormat(dispFmt),
                (unsigned)outDesc.Format, outHasUav ? 1 : 0,
                depth ? (unsigned)depth->GetDesc().Format : 0u,
                mvecs ? (unsigned)mvecs->GetDesc().Format : 0u,
                hudless ? 1 : 0, targetMult,
-               ffxCamNear, ffxCamFar, depthInv ? 1u : 0u, infDepth ? 1u : 0u);
+               ffxCamNear, ffxCamFar, depthInv ? 1u : 0u, infDepth ? 1u : 0u, camBasisOk ? 1 : 0);
     }
 
     if (!outHasUav) {

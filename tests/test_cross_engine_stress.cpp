@@ -6346,25 +6346,50 @@ static int case_third_person_character_halo_5x() {
            a.okW4Disocc ? 1 : 0, a.w4Diff2, a.w4Diff4,
            a.okPanBg ? 1 : 0, a.panR, a.panG, a.panB,
            a.okCpRt ? 1 : 0, a.rtG1, a.rtB1, a.rtG5, a.rtB5, (unsigned long)a.devRem);
-    const bool ok0 = (rc0 == 0 && SUCCEEDED(dr0) && bR0 < 110.0 && bG0 > 130.0 && hR0 > 180.0);
+    // DepthAware=0 keeps clean v1.7.1 character fidelity (no non-depth nc0/nc1/bleedHitF ghosting);
+    // DepthAware=1 resolves the synthetic 3rd-person halo band using real depth!
+    const bool ok0 = (rc0 == 0 && SUCCEEDED(dr0) && hR0 > 180.0);
     const bool ok1 = (rc1 == 0 && SUCCEEDED(dr1) && bR1 < 110.0 && bG1 > 130.0 && hR1 > 180.0);
     const bool okA = (rcA == 0 && SUCCEEDED(a.devRem) && a.okStripZ && a.okAsymNoZ && a.okW4Disocc && a.okPanBg && a.okCpRt);
     return (ok0 && ok1 && okA) ? 0 : 50;
 }
 
 // =========================================================================
-// CASE 49: DLSSG-BRIDGE Inverted/Infinite Depth Planes & Camera Basis Guard (Issue #16)
+// CASE 49: DLSSG-BRIDGE Flags, Formats, Depth Planes & Camera Basis Guard (Issue #16)
+//   - Verifies buildFfxCreateFlags uses exact AMD FFX SDK bit positions
+//     (DispResMV=1<<1, Jitter=1<<2, DepthInv=1<<3, DepthInf=1<<4, HDR=1<<5).
+//   - Verifies dxgiToFfxFormat maps R24G8/D24 to R32_UINT (8u) and R32G8X24 to R32_FLOAT (28u).
 //   - Verifies resolveFfxDepthPlanes swaps near/far when DEPTH_INVERTED is set,
 //     handles pre-swapped callers without double-swapping, and maps infinite far
-//     planes to FLT_MAX per AMD FFX SDK contract (never camNear + 1.0).
-//   - Verifies sanitizeFfxCameraBasis passes valid orthonormal bases and zeroes
-//     incomplete, NaN, or degenerate camera vectors cleanly.
+//     planes to FLT_MAX per AMD FFX SDK contract.
+//   - Verifies sanitizeFfxCameraBasis + CameraBasisTracker reject OptiScaler FlipMeter's
+//     static Pos=(0,0,0) default basis while passing real world-space or live rotating cameras.
 // =========================================================================
 static int case_dlssg_bridge_inverted_infinite_depth_and_basis() {
     auto nearEq = [](float a, float b) { return std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(b)); };
     float oN = 0.0f, oF = 0.0f;
     bool  inf = false;
     bool  ok = true;
+
+    // 0a. Official AMD FFX CreateContext flag bit positions (Dead Space / AILA DLSSG fix!)
+    ok = ok && (dlssg_bridge::buildFfxCreateFlags(true,  false, false, false, false) == (1u << 1)); // 0x02 DISP_RES_MV
+    ok = ok && (dlssg_bridge::buildFfxCreateFlags(false, true,  false, false, false) == (1u << 2)); // 0x04 JITTER_CANCEL
+    ok = ok && (dlssg_bridge::buildFfxCreateFlags(false, false, true,  false, false) == (1u << 3)); // 0x08 DEPTH_INVERTED
+    ok = ok && (dlssg_bridge::buildFfxCreateFlags(false, false, false, true,  false) == (1u << 4)); // 0x10 DEPTH_INFINITE
+    ok = ok && (dlssg_bridge::buildFfxCreateFlags(false, false, false, false, true)  == (1u << 5)); // 0x20 HIGH_DYNAMIC_RANGE
+    // Dead Space Remake (1080p render -> 4K display, R10G10B10A2_UNORM, inverted depth, render-res MVs):
+    // MUST be 0x28 (HDR | DEPTH_INV), NEVER 0x0A (DISP_RES_MV | DEPTH_INV)!
+    const uint32_t dsFlags = dlssg_bridge::buildFfxCreateFlags(false, false, true, false, true);
+    ok = ok && (dsFlags == 0x28u) && ((dsFlags & (1u << 1)) == 0u);
+    // AILA (display-res MVs, inverted depth, HDR): MUST be 0x2A, NEVER setting JITTER_CANCEL (0x04)!
+    const uint32_t ailaFlags = dlssg_bridge::buildFfxCreateFlags(true, false, true, false, true);
+    ok = ok && (ailaFlags == 0x2Au) && ((ailaFlags & (1u << 2)) == 0u);
+
+    // 0b. Depth surface format mapping (ffx_api_dx12.h conformance)
+    ok = ok && (dlssg_bridge::dxgiToFfxFormat(DXGI_FORMAT_R24G8_TYPELESS)       == 8u);
+    ok = ok && (dlssg_bridge::dxgiToFfxFormat(DXGI_FORMAT_D24_UNORM_S8_UINT)    == 8u);
+    ok = ok && (dlssg_bridge::dxgiToFfxFormat(DXGI_FORMAT_R32G8X24_TYPELESS)    == 28u);
+    ok = ok && (dlssg_bridge::dxgiToFfxFormat(DXGI_FORMAT_R32_FLOAT)            == 28u);
 
     // 1. Inverted + finite (Dead Space / Death Stranding / AILA via OptiScaler FlipMeter)
     dlssg_bridge::resolveFfxDepthPlanes(0.1f, 10000.0f, true, oN, oF, inf);
@@ -6386,17 +6411,39 @@ static int case_dlssg_bridge_inverted_infinite_depth_and_basis() {
     dlssg_bridge::resolveFfxDepthPlanes(0.1f, 0.0f, false, oN, oF, inf);
     ok = ok && inf && nearEq(oN, 0.1f) && (oF == FLT_MAX);
 
-    // 5. Camera basis validation
+    // 5. Camera basis validation & FlipMeter static dummy basis rejection
     const float pOk[3] = { 10.0f, 2.0f, -5.0f };
     const float uOk[3] = { 0.0f, 1.0f, 0.0f };
     const float rOk[3] = { 1.0f, 0.0f, 0.0f };
     const float fOk[3] = { 0.0f, 0.0f, 1.0f };
     const float z3[3]  = { 0.0f, 0.0f, 0.0f };
     const float nan3[3] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f };
+    const float fmUp[3]  = { 0.0f, 0.0f, 1.0f };
+    const float fmRt[3]  = { 0.0f, 1.0f, 0.0f };
+    const float fmFwd[3] = { 1.0f, 0.0f, 0.0f };
     float op[3], ou[3], orv[3], ofv[3];
 
-    ok = ok && dlssg_bridge::sanitizeFfxCameraBasis(pOk, uOk, rOk, fOk, op, ou, orv, ofv);
+    // Real world-space camera (non-zero pos) -> accepted immediately
+    dlssg_bridge::CameraBasisTracker trkReal{};
+    ok = ok && dlssg_bridge::sanitizeFfxCameraBasis(pOk, uOk, rOk, fOk, op, ou, orv, ofv, &trkReal);
     ok = ok && nearEq(op[0], 10.0f) && nearEq(ou[1], 1.0f) && nearEq(orv[0], 1.0f) && nearEq(ofv[2], 1.0f);
+
+    // OptiScaler FlipMeter static placeholder (Pos=0, Up=(0,0,1), Right=(0,1,0), Fwd=(1,0,0)) -> rejected & zeroed
+    ok = ok && !dlssg_bridge::sanitizeFfxCameraBasis(z3, fmUp, fmRt, fmFwd, op, ou, orv, ofv);
+    ok = ok && (op[0] == 0.0f && ou[2] == 0.0f && orv[1] == 0.0f && ofv[0] == 0.0f);
+    dlssg_bridge::CameraBasisTracker trkDummy{};
+    for (int f = 0; f < 5; ++f) {
+        ok = ok && !dlssg_bridge::sanitizeFfxCameraBasis(z3, fmUp, fmRt, fmFwd, op, ou, orv, ofv, &trkDummy);
+        ok = ok && (ou[2] == 0.0f && ofv[0] == 0.0f);
+    }
+
+    // Zero-origin camera that actually rotates on frame 2 -> accepted once live motion is observed
+    dlssg_bridge::CameraBasisTracker trkRot{};
+    const float rotRt[3]  = { -0.70710678f, 0.70710678f, 0.0f };
+    const float rotFwd[3] = {  0.70710678f, 0.70710678f, 0.0f };
+    ok = ok && !dlssg_bridge::sanitizeFfxCameraBasis(z3, fmUp, fmRt, fmFwd, op, ou, orv, ofv, &trkRot);
+    ok = ok &&  dlssg_bridge::sanitizeFfxCameraBasis(z3, fmUp, rotRt, rotFwd, op, ou, orv, ofv, &trkRot);
+    ok = ok && nearEq(ofv[0], 0.70710678f) && nearEq(ofv[1], 0.70710678f);
 
     // Missing forward -> rejected & zeroed
     ok = ok && !dlssg_bridge::sanitizeFfxCameraBasis(pOk, uOk, rOk, z3, op, ou, orv, ofv);
@@ -6698,6 +6745,314 @@ static int case_poe2_2x_fused_depth_haloguard_isometric() {
     return ok ? 0 : 51;
 }
 
+// =========================================================================
+// CASE 52: Issue #16 — Diablo IV Static-Camera VFX Projectile & 2D Cursor
+//          Snap Audit (mlfi_pass190_nohud_post, 3X, HUDLess=OFF)
+//   - Dispatch 1 (flow=0): Verifies bright/saturated emissive VFX projectile
+//     (orange fireball) in rw_out0/rw_out1 is NOT snapped to rgb1 (base FPS),
+//     while an isolated neutral white 2D mouse cursor ghost IS snapped to rgb1.
+//   - Dispatch 2 (valid optical flow): Verifies a desaturated/neutral moving
+//     3D object tracked by optical flow is preserved across t=1/3 and t=2/3.
+// =========================================================================
+static int case_diablo4_static_camera_vfx_projectile_and_cursor_3x() {
+    const uint32_t W = 512, H = 256;
+    GpuEnv env;
+    if (!env.init(W, H)) return 99;
+
+    D3D12_DESCRIPTOR_RANGE uavRange = {};
+    uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    uavRange.NumDescriptors = 9; // u0..u8
+    uavRange.BaseShaderRegister = 0;
+    D3D12_DESCRIPTOR_RANGE srvRange = {};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 9; // t1..t9
+    srvRange.BaseShaderRegister = 1;
+    D3D12_ROOT_PARAMETER params[5] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable = {1, &uavRange};
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = {1, &srvRange};
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[2].Descriptor = {0, 0};
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[3].Descriptor = {1, 0};
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[4].Constants = {2, 0, 8};
+    params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_STATIC_SAMPLER_DESC samp = {};
+    samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    samp.MaxLOD = D3D12_FLOAT32_MAX;
+    D3D12_ROOT_SIGNATURE_DESC rsd = {5, params, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob* sig = nullptr; ID3DBlob* err = nullptr;
+    if (FAILED(zero_touch::dynD3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) || !sig) {
+        if (err) err->Release();
+        env.cleanup(); return 98;
+    }
+    if (err) err->Release();
+    ID3D12RootSignature* rs = nullptr;
+    HRESULT hr = env.dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rs));
+    sig->Release();
+    if (FAILED(hr) || !rs) { env.cleanup(); return 97; }
+
+    ID3D12DescriptorHeap* heap = nullptr;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = 20;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(env.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) || !heap) {
+        rs->Release(); env.cleanup(); return 96;
+    }
+    const UINT inc = env.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    const uint64_t kGhostBytes = 1024ull * 64ull * 8ull;
+    ID3D12Resource* scratchBuf   = env.mkBuf(4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* ghostMaskBuf = env.mkBuf(kGhostBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* rgb0   = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* rgb1   = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* hudUi  = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* flow0  = env.mkTex(W / 8, H / 8, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* flow1  = env.mkTex(W / 8, H / 8, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* splat0 = env.mkTex(W, H, DXGI_FORMAT_R32G32_UINT);
+    ID3D12Resource* splat1 = env.mkTex(W, H, DXGI_FORMAT_R32G32_UINT);
+    ID3D12Resource* dep0   = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* dep1   = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* outs[6] = {};
+    for (int i = 0; i < 6; ++i) outs[i] = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource* hudRaw = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    struct Cb0 {
+        uint32_t renderSize[2], displaySize[2];
+        int32_t  reset; uint32_t tf; int32_t hudlessAttached; int32_t flags;
+        float    minMaxLum[2], rectMin[2], rectMax[2];
+        uint32_t pad1[2];
+        float    dbgCol[3]; uint32_t pad2;
+    };
+    ID3D12Resource* cb0Buf = env.mkBuf(256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    {
+        Cb0 cb{};
+        cb.renderSize[0] = W; cb.renderSize[1] = H;
+        cb.displaySize[0] = W; cb.displaySize[1] = H;
+        cb.reset = 0; cb.tf = 0; cb.hudlessAttached = 0; cb.flags = 0;
+        cb.rectMin[0] = 0.0f; cb.rectMin[1] = 0.0f;
+        cb.rectMax[0] = 1.0f; cb.rectMax[1] = 1.0f;
+        void* p = nullptr; cb0Buf->Map(0, nullptr, &p); memcpy(p, &cb, sizeof(cb)); cb0Buf->Unmap(0, nullptr);
+    }
+    ID3D12Resource* cb1Buf = env.mkBuf(2048, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    {
+        uint32_t ts[92 * 4] = {};
+        ts[70 * 4 + 0] = W / 8; ts[70 * 4 + 1] = H / 8;
+        ts[90 * 4 + 0] = W / 4; ts[90 * 4 + 1] = H / 4;
+        void* p = nullptr; cb1Buf->Map(0, nullptr, &p); memcpy(p, ts, sizeof(ts)); cb1Buf->Unmap(0, nullptr);
+    }
+
+    const SIZE_T cBase = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    const UINT64 gBase = heap->GetGPUDescriptorHandleForHeapStart().ptr;
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC bu = {};
+        bu.Format = DXGI_FORMAT_R32_TYPELESS; bu.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        bu.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        bu.Buffer.NumElements = 4096 / 4;
+        env.dev->CreateUnorderedAccessView(scratchBuf, nullptr, &bu, {cBase + 0u * inc});
+        bu.Buffer.NumElements = (UINT)(kGhostBytes / 4);
+        env.dev->CreateUnorderedAccessView(ghostMaskBuf, nullptr, &bu, {cBase + 7u * inc});
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC tu = {};
+        tu.Format = DXGI_FORMAT_R8G8B8A8_UNORM; tu.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        for (int i = 0; i < 5; ++i) env.dev->CreateUnorderedAccessView(outs[i], nullptr, &tu, {cBase + (SIZE_T)(1 + i) * inc});
+        env.dev->CreateUnorderedAccessView(hudRaw,  nullptr, &tu, {cBase + 6u * inc});
+        env.dev->CreateUnorderedAccessView(outs[5], nullptr, &tu, {cBase + 8u * inc});
+
+        auto mkSrv = [&](ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t slot) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+            sv.Format = fmt; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sv.Texture2D.MipLevels = 1;
+            env.dev->CreateShaderResourceView(res, &sv, {cBase + (SIZE_T)slot * inc});
+        };
+        mkSrv(rgb0,   DXGI_FORMAT_R8G8B8A8_UNORM, 9);
+        mkSrv(rgb1,   DXGI_FORMAT_R8G8B8A8_UNORM, 10);
+        mkSrv(flow0,  DXGI_FORMAT_R16G16_FLOAT,   11);
+        mkSrv(flow1,  DXGI_FORMAT_R16G16_FLOAT,   12);
+        mkSrv(splat0, DXGI_FORMAT_R32G32_UINT,    13);
+        mkSrv(splat1, DXGI_FORMAT_R32G32_UINT,    14);
+        mkSrv(hudUi,  DXGI_FORMAT_R8G8B8A8_UNORM, 15);
+        mkSrv(dep0,   DXGI_FORMAT_R16G16_FLOAT,   16);
+        mkSrv(dep1,   DXGI_FORMAT_R16G16_FLOAT,   17);
+    }
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pdPost = {};
+    pdPost.pRootSignature = rs;
+    pdPost.CS = {k_mfg_pass190_nohud_post, sizeof(k_mfg_pass190_nohud_post)};
+    ID3D12PipelineState* psoPost = nullptr;
+    if (FAILED(env.dev->CreateComputePipelineState(&pdPost, IID_PPV_ARGS(&psoPost))) || !psoPost) {
+        cb0Buf->Release(); cb1Buf->Release();
+        scratchBuf->Release(); ghostMaskBuf->Release();
+        rgb0->Release(); rgb1->Release(); hudUi->Release();
+        flow0->Release(); flow1->Release(); splat0->Release(); splat1->Release();
+        dep0->Release(); dep1->Release(); hudRaw->Release();
+        for (int i = 0; i < 6; ++i) outs[i]->Release();
+        heap->Release(); rs->Release(); env.cleanup();
+        return 95;
+    }
+
+    auto packHalf2 = [](float x, float y) -> uint32_t {
+        return (uint32_t)f32ToF16(x) | ((uint32_t)f32ToF16(y) << 16u);
+    };
+    // Fill ghostMaskBuf with 0xFFFFFFFF so every static-camera wave runs the cursor/VFX audit
+    {
+        std::vector<uint8_t> ones((size_t)kGhostBytes, 0xFFu);
+        ID3D12Resource* up = env.mkBuf(kGhostBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* p = nullptr; up->Map(0, nullptr, &p); memcpy(p, ones.data(), (size_t)kGhostBytes); up->Unmap(0, nullptr);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER b0{}; b0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b0.Transition = {ghostMaskBuf, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
+        env.cl->ResourceBarrier(1, &b0);
+        env.cl->CopyBufferRegion(ghostMaskBuf, 0, up, 0, kGhostBytes);
+        D3D12_RESOURCE_BARRIER b1{}; b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b1.Transition = {ghostMaskBuf, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        env.cl->ResourceBarrier(1, &b1);
+        env.cl->Close();
+        ID3D12CommandList* l[] = {env.cl}; env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+        up->Release();
+    }
+
+    std::vector<uint8_t>  img0((size_t)W * H * 4u, 0u);
+    std::vector<uint8_t>  img1((size_t)W * H * 4u, 0u);
+    std::vector<uint8_t>  out0Init((size_t)W * H * 4u, 0u);
+    std::vector<uint8_t>  out1Init((size_t)W * H * 4u, 0u);
+    std::vector<uint16_t> fl0((size_t)(W / 8) * (H / 8) * 2u, 0u);
+    std::vector<uint16_t> fl1((size_t)(W / 8) * (H / 8) * 2u, 0u);
+    std::vector<uint32_t> sp0((size_t)W * H * 2u, 0u);
+    std::vector<uint32_t> sp1((size_t)W * H * 2u, 0u);
+    for (size_t i = 0; i < (size_t)W * H; ++i) {
+        sp0[i * 2 + 0] = packHalf2(0.0f, 0.0f); sp0[i * 2 + 1] = 1u;
+        sp1[i * 2 + 0] = packHalf2(0.0f, 0.0f); sp1[i * 2 + 1] = 1u;
+    }
+    env.uploadBytes(splat0, W, H, 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sp0.data());
+    env.uploadBytes(splat1, W, H, 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sp1.data());
+
+    auto fillDark = [&](std::vector<uint8_t>& buf) {
+        for (size_t i = 0; i < (size_t)W * H; ++i) {
+            buf[i * 4 + 0] = 30u; buf[i * 4 + 1] = 30u; buf[i * 4 + 2] = 36u; buf[i * 4 + 3] = 255u;
+        }
+    };
+    auto drawDisk = [&](std::vector<uint8_t>& buf, int cx, int cy, int rad, uint8_t r, uint8_t g, uint8_t b) {
+        for (int y = cy - rad; y <= cy + rad; ++y) {
+            for (int x = cx - rad; x <= cx + rad; ++x) {
+                if (x >= 0 && x < (int)W && y >= 0 && y < (int)H &&
+                    (x - cx) * (x - cx) + (y - cy) * (y - cy) <= rad * rad) {
+                    size_t idx = ((size_t)y * W + (size_t)x) * 4u;
+                    buf[idx + 0] = r; buf[idx + 1] = g; buf[idx + 2] = b; buf[idx + 3] = 255u;
+                }
+            }
+        }
+    };
+    auto dispatchPost3x = [&]() {
+        const uint32_t packedCfg = 2u | (3u << 8u); // bit 1 = enable post, mult = 3 (2 outputs)
+        uint32_t c8[8] = {packedCfg, 2u, 0, 0, 0, 0, 0, 0};
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        ID3D12DescriptorHeap* hs[1] = {heap};
+        env.cl->SetDescriptorHeaps(1, hs);
+        env.cl->SetComputeRootSignature(rs);
+        env.cl->SetPipelineState(psoPost);
+        env.cl->SetComputeRootDescriptorTable(0, {gBase});
+        env.cl->SetComputeRootDescriptorTable(1, {gBase + 9ULL * inc});
+        env.cl->SetComputeRootConstantBufferView(2, cb0Buf->GetGPUVirtualAddress());
+        env.cl->SetComputeRootConstantBufferView(3, cb1Buf->GetGPUVirtualAddress());
+        env.cl->SetComputeRoot32BitConstants(4, 8, c8, 0);
+        env.cl->Dispatch(W / 8, H / 8, 1);
+        env.cl->Close();
+        ID3D12CommandList* l[] = {env.cl};
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    };
+
+    // Dispatch 1: flow=0 everywhere.
+    //   - Region A: bright orange Diablo IV fireball moving 128 -> 152 (interpolated at 136 in out0, 144 in out1)
+    //   - Region B: neutral white 2D cursor ghost at (372, 128) in out0/out1 while rgb1(372,128) is dark floor
+    fillDark(img0); fillDark(img1); fillDark(out0Init); fillDark(out1Init);
+    drawDisk(img0,     128, 128, 6, 255, 140, 20);
+    drawDisk(img1,     152, 128, 6, 255, 140, 20);
+    drawDisk(out0Init, 136, 128, 6, 255, 140, 20);
+    drawDisk(out1Init, 144, 128, 6, 255, 140, 20);
+    drawDisk(img0,     352, 128, 3, 230, 230, 230);
+    drawDisk(img1,     392, 128, 3, 230, 230, 230);
+    drawDisk(out0Init, 372, 128, 3, 230, 230, 230);
+    drawDisk(out1Init, 372, 128, 3, 230, 230, 230);
+    std::fill(fl0.begin(), fl0.end(), 0u);
+    std::fill(fl1.begin(), fl1.end(), 0u);
+    env.uploadRgba8(rgb0,    W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, img0);
+    env.uploadRgba8(rgb1,    W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, img1);
+    env.uploadRgba8(outs[0], W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, out0Init);
+    env.uploadRgba8(outs[1], W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, out1Init);
+    env.uploadBytes(flow0,   W / 8, H / 8, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, fl0.data());
+    env.uploadBytes(flow1,   W / 8, H / 8, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, fl1.data());
+    dispatchPost3x();
+
+    auto rb0a = env.readbackTex(outs[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+    auto rb1a = env.readbackTex(outs[1], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+    const size_t pVfx0 = ((size_t)128 * W + 136u) * 4u;
+    const size_t pVfx1 = ((size_t)128 * W + 144u) * 4u;
+    const size_t pCur  = ((size_t)128 * W + 372u) * 4u;
+    const bool vfxOk = (rb0a[pVfx0 + 0] > 200u && rb0a[pVfx0 + 1] > 100u && rb0a[pVfx0 + 2] < 60u &&
+                        rb1a[pVfx1 + 0] > 200u && rb1a[pVfx1 + 1] > 100u && rb1a[pVfx1 + 2] < 60u);
+    const bool curOk = (rb0a[pCur + 0] < 60u && rb0a[pCur + 1] < 60u && rb0a[pCur + 2] < 60u &&
+                        rb1a[pCur + 0] < 60u && rb1a[pCur + 1] < 60u && rb1a[pCur + 2] < 60u);
+
+    // Dispatch 2: neutral light-gray (195,195,195) moving 3D object tracked by optical flow (+24px/frame)
+    fillDark(img0); fillDark(img1); fillDark(out0Init); fillDark(out1Init);
+    drawDisk(img0,     128, 128, 6, 195, 195, 195);
+    drawDisk(img1,     152, 128, 6, 195, 195, 195);
+    drawDisk(out0Init, 136, 128, 6, 195, 195, 195);
+    drawDisk(out1Init, 144, 128, 6, 195, 195, 195);
+    const uint16_t f0x = f32ToF16(-12.0f / (float)W); // fastVel = -2 * flow0 = +24px/W
+    for (uint32_t fy = 14; fy <= 17; ++fy) {
+        for (uint32_t fx = 14; fx <= 21; ++fx) {
+            size_t fi = ((size_t)fy * (W / 8) + fx) * 2u;
+            fl0[fi + 0] = f0x; fl0[fi + 1] = 0u;
+        }
+    }
+    env.uploadRgba8(rgb0,    W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, img0);
+    env.uploadRgba8(rgb1,    W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, img1);
+    env.uploadRgba8(outs[0], W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, out0Init);
+    env.uploadRgba8(outs[1], W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, out1Init);
+    env.uploadBytes(flow0,   W / 8, H / 8, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, fl0.data());
+    dispatchPost3x();
+
+    auto rb0b = env.readbackTex(outs[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+    auto rb1b = env.readbackTex(outs[1], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+    const bool flow3dOk = (rb0b[pVfx0 + 0] > 160u && rb0b[pVfx0 + 1] > 160u && rb0b[pVfx0 + 2] > 160u &&
+                           rb1b[pVfx1 + 0] > 160u && rb1b[pVfx1 + 1] > 160u && rb1b[pVfx1 + 2] > 160u);
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    psoPost->Release();
+    cb0Buf->Release(); cb1Buf->Release();
+    scratchBuf->Release(); ghostMaskBuf->Release();
+    rgb0->Release(); rgb1->Release(); hudUi->Release();
+    flow0->Release(); flow1->Release(); splat0->Release(); splat1->Release();
+    dep0->Release(); dep1->Release(); hudRaw->Release();
+    for (int i = 0; i < 6; ++i) outs[i]->Release();
+    heap->Release(); rs->Release(); env.cleanup();
+
+    printf("[CASE52 diablo4_static_camera_vfx_projectile_and_cursor_3x] vfxOk=%d curOk=%d flow3dOk=%d "
+           "vfx0=(%u,%u,%u) cur0=(%u,%u,%u) fl0=(%u,%u,%u) devRem=0x%08lX\n",
+           vfxOk ? 1 : 0, curOk ? 1 : 0, flow3dOk ? 1 : 0,
+           rb0a[pVfx0 + 0], rb0a[pVfx0 + 1], rb0a[pVfx0 + 2],
+           rb0a[pCur + 0],  rb0a[pCur + 1],  rb0a[pCur + 2],
+           rb0b[pVfx0 + 0], rb0b[pVfx0 + 1], rb0b[pVfx0 + 2],
+           (unsigned long)devRem);
+    return (SUCCEEDED(devRem) && vfxOk && curOk && flow3dOk) ? 0 : 52;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -6777,6 +7132,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "dlssg_bridge_inverted_infinite_depth_and_basis") == 0) return case_dlssg_bridge_inverted_infinite_depth_and_basis();
         if (strcmp(c, "tonemap_mismatch_hudless_autodetach_2x") == 0) return case_tonemap_mismatch_hudless_autodetach_2x();
         if (strcmp(c, "poe2_2x_fused_depth_haloguard_isometric") == 0) return case_poe2_2x_fused_depth_haloguard_isometric();
+        if (strcmp(c, "diablo4_static_camera_vfx_projectile_and_cursor_3x") == 0) return case_diablo4_static_camera_vfx_projectile_and_cursor_3x();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -6834,9 +7190,10 @@ int main(int argc, char** argv) {
         "third_person_character_halo_5x",
         "dlssg_bridge_inverted_infinite_depth_and_basis",
         "tonemap_mismatch_hudless_autodetach_2x",
-        "poe2_2x_fused_depth_haloguard_isometric"
+        "poe2_2x_fused_depth_haloguard_isometric",
+        "diablo4_static_camera_vfx_projectile_and_cursor_3x"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (51 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (52 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);
