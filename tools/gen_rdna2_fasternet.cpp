@@ -503,10 +503,10 @@ uint4 QuantU8ToI8(uint4 u0, uint4 u1, float invS) {
     int16_t2 b2 = int16_t2(round(U2H2(u1.z) * hInv));
     int16_t2 b3 = int16_t2(round(U2H2(u1.w) * hInv));
     return uint4(
-        pack_s8(int4(a0.x, a0.y, a1.x, a1.y)),
-        pack_s8(int4(a2.x, a2.y, a3.x, a3.y)),
-        pack_s8(int4(b0.x, b0.y, b1.x, b1.y)),
-        pack_s8(int4(b2.x, b2.y, b3.x, b3.y)));
+        pack_clamp_s8(int4(a0.x, a0.y, a1.x, a1.y)),
+        pack_clamp_s8(int4(a2.x, a2.y, a3.x, a3.y)),
+        pack_clamp_s8(int4(b0.x, b0.y, b1.x, b1.y)),
+        pack_clamp_s8(int4(b2.x, b2.y, b3.x, b3.y)));
 }
 
 float MaxAbsAcc16(WM16 c) {
@@ -518,19 +518,19 @@ float MaxAbsAcc16(WM16 c) {
 }
 
 uint4 QuantAcc16ToI8(WM16 c, float invS) {
-    uint p0 = pack_s8(int4(round(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS)));
-    uint p1 = pack_s8(int4(round(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS)));
-    uint p2 = pack_s8(int4(round(float4(c.r8,  c.r9,  c.r10, c.r11) * invS)));
-    uint p3 = pack_s8(int4(round(float4(c.r12, c.r13, c.r14, c.r15) * invS)));
+    uint p0 = pack_clamp_s8(int4(round(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS)));
+    uint p1 = pack_clamp_s8(int4(round(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS)));
+    uint p2 = pack_clamp_s8(int4(round(float4(c.r8,  c.r9,  c.r10, c.r11) * invS)));
+    uint p3 = pack_clamp_s8(int4(round(float4(c.r12, c.r13, c.r14, c.r15) * invS)));
     return uint4(p0, p1, p2, p3);
 }
 
 // Fast ReLU (>= 0) quantization: single fused FMA (* invS + 0.5f) -> zero round() ops!
 uint4 QuantReluAcc16ToI8(WM16 c, float invS) {
-    uint p0 = pack_s8(int4(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS + 0.5f));
-    uint p1 = pack_s8(int4(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS + 0.5f));
-    uint p2 = pack_s8(int4(float4(c.r8,  c.r9,  c.r10, c.r11) * invS + 0.5f));
-    uint p3 = pack_s8(int4(float4(c.r12, c.r13, c.r14, c.r15) * invS + 0.5f));
+    uint p0 = pack_clamp_s8(int4(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS + 0.5f));
+    uint p1 = pack_clamp_s8(int4(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS + 0.5f));
+    uint p2 = pack_clamp_s8(int4(float4(c.r8,  c.r9,  c.r10, c.r11) * invS + 0.5f));
+    uint p3 = pack_clamp_s8(int4(float4(c.r12, c.r13, c.r14, c.r15) * invS + 0.5f));
     return uint4(p0, p1, p2, p3);
 }
 
@@ -597,8 +597,9 @@ void ApplyWeightScaleAdd16(uint scaleOff, WM16 rowAcc, inout WM16 c) {
 void StoreScratchI8(uint scrFp16ByteOff, uint lane, WM16 c) {
     uint base = scrFp16ByteOff + lane * 32u;
     float m = MaxAbsAcc16(c);
-    float invS = (m > 1e-12f) ? (126.5f / m) : 0.0f;
-    float s = m * (1.0f / 126.5f);
+    bool ok = isfinite(m) && (m > 1e-12f);
+    float invS = ok ? (126.5f / m) : 0.0f;
+    float s = ok ? (m * (1.0f / 126.5f)) : 0.0f;
     ScratchBuffer.Store4(base, QuantAcc16ToI8(c, invS));
     ScratchBuffer.Store(base + 16u, asuint(s));
 }
@@ -644,10 +645,10 @@ uint4 QuantClampU8ToI8(uint4 u0, uint4 u1, float invS) {
     int16_t2 b2 = int16_t2(clamp(round(U2H2(u1.z) * hInv), lo, hi));
     int16_t2 b3 = int16_t2(clamp(round(U2H2(u1.w) * hInv), lo, hi));
     return uint4(
-        pack_s8(int4(a0.x, a0.y, a1.x, a1.y)),
-        pack_s8(int4(a2.x, a2.y, a3.x, a3.y)),
-        pack_s8(int4(b0.x, b0.y, b1.x, b1.y)),
-        pack_s8(int4(b2.x, b2.y, b3.x, b3.y)));
+        pack_clamp_s8(int4(a0.x, a0.y, a1.x, a1.y)),
+        pack_clamp_s8(int4(a2.x, a2.y, a3.x, a3.y)),
+        pack_clamp_s8(int4(b0.x, b0.y, b1.x, b1.y)),
+        pack_clamp_s8(int4(b2.x, b2.y, b3.x, b3.y)));
 }
 
 uint4 QuantClampAcc16ToI8(WM16 c, float invS) {
@@ -664,6 +665,16 @@ uint4 QuantClampReluAcc16ToI8(WM16 c, float invS) {
     uint p1 = pack_s8(int4(clamp(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS + 0.5f, 0.0f, 127.0f)));
     uint p2 = pack_s8(int4(clamp(float4(c.r8,  c.r9,  c.r10, c.r11) * invS + 0.5f, 0.0f, 127.0f)));
     uint p3 = pack_s8(int4(clamp(float4(c.r12, c.r13, c.r14, c.r15) * invS + 0.5f, 0.0f, 127.0f)));
+    return uint4(p0, p1, p2, p3);
+}
+
+// Fused ReLU + round-to-nearest + full signed range [-127, +127] (255 levels, +6 dB SQNR!)
+// Zero-point (+127 * s_comb * sum(W_q)) is pre-folded into PW2 FP32 bias on CPU (0 extra GPU loop cost!).
+uint4 QuantClampOffsetReluAcc16ToI8(WM16 c, float invS) {
+    uint p0 = pack_clamp_s8(int4(clamp(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS + 0.5f, 0.0f, 254.0f)) - 127);
+    uint p1 = pack_clamp_s8(int4(clamp(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS + 0.5f, 0.0f, 254.0f)) - 127);
+    uint p2 = pack_clamp_s8(int4(clamp(float4(c.r8,  c.r9,  c.r10, c.r11) * invS + 0.5f, 0.0f, 254.0f)) - 127);
+    uint p3 = pack_clamp_s8(int4(clamp(float4(c.r12, c.r13, c.r14, c.r15) * invS + 0.5f, 0.0f, 254.0f)) - 127);
     return uint4(p0, p1, p2, p3);
 }
 
@@ -931,10 +942,10 @@ static void emitBody64_int8(std::ostringstream& os, int passId, uint32_t W0, uin
     }
     os << "    if (icIdx == 1u) {\n";
     os << "        uint s = ocIdx << 2u;\n";
-    os << "        sHq[s + 0u][lane] = asuint(float4(p.r0, p.r1, p.r2, p.r3));\n";
-    os << "        sHq[s + 1u][lane] = asuint(float4(p.r4, p.r5, p.r6, p.r7));\n";
-    os << "        sHq[s + 2u][lane] = asuint(float4(p.r8, p.r9, p.r10, p.r11));\n";
-    os << "        sHq[s + 3u][lane] = asuint(float4(p.r12, p.r13, p.r14, p.r15));\n";
+    os << "        sHq[s + 0u][0][lane] = asuint(float2(p.r0, p.r1));   sHq[s + 0u][1][lane] = asuint(float2(p.r2, p.r3));\n";
+    os << "        sHq[s + 1u][0][lane] = asuint(float2(p.r4, p.r5));   sHq[s + 1u][1][lane] = asuint(float2(p.r6, p.r7));\n";
+    os << "        sHq[s + 2u][0][lane] = asuint(float2(p.r8, p.r9));   sHq[s + 2u][1][lane] = asuint(float2(p.r10, p.r11));\n";
+    os << "        sHq[s + 3u][0][lane] = asuint(float2(p.r12, p.r13)); sHq[s + 3u][1][lane] = asuint(float2(p.r14, p.r15));\n";
     os << "    }\n";
     os << "    GroupMemoryBarrierWithGroupSync();\n";
     if (!readPreQ) {
@@ -944,10 +955,10 @@ static void emitBody64_int8(std::ostringstream& os, int passId, uint32_t W0, uin
     }
     os << "    if (icIdx == 0u) {\n";
     os << "        uint s = ocIdx << 2u;\n";
-    os << "        float4 a0 = asfloat(sHq[s + 0u][lane]);\n";
-    os << "        float4 a1 = asfloat(sHq[s + 1u][lane]);\n";
-    os << "        float4 a2 = asfloat(sHq[s + 2u][lane]);\n";
-    os << "        float4 a3 = asfloat(sHq[s + 3u][lane]);\n";
+    os << "        float4 a0 = asfloat(uint4(sHq[s + 0u][0][lane], sHq[s + 0u][1][lane]));\n";
+    os << "        float4 a1 = asfloat(uint4(sHq[s + 1u][0][lane], sHq[s + 1u][1][lane]));\n";
+    os << "        float4 a2 = asfloat(uint4(sHq[s + 2u][0][lane], sHq[s + 2u][1][lane]));\n";
+    os << "        float4 a3 = asfloat(uint4(sHq[s + 3u][0][lane], sHq[s + 3u][1][lane]));\n";
     os << "        p.r0 += a0.x; p.r1 += a0.y; p.r2 += a0.z; p.r3 += a0.w;\n";
     os << "        p.r4 += a1.x; p.r5 += a1.y; p.r6 += a1.z; p.r7 += a1.w;\n";
     os << "        p.r8 += a2.x; p.r9 += a2.y; p.r10 += a2.z; p.r11 += a2.w;\n";
@@ -972,18 +983,20 @@ static void emitBody64_int8(std::ostringstream& os, int passId, uint32_t W0, uin
     os << "        float safeMax = max(gMax, 0.0026f);\n";
     os << "        float invY = (gMax > 1e-12f) ? (126.5f / safeMax) : 0.0f;\n";
     os << "        if (icIdx == 0u) {\n";
-    os << "            sYq[ocIdx][lane] = QuantAcc16ToI8(p, invY);\n";
+    os << "            uint4 qy = QuantAcc16ToI8(p, invY);\n";
+    os << "            sYq[ocIdx][0][lane] = qy.xy; sYq[ocIdx][1][lane] = qy.zw;\n";
     os << "            if (ocIdx == 0u) sScale[lane] = (gMax > 1e-12f) ? (safeMax * (1.0f / 126.5f)) : 0.0f;\n";
     os << "        } else {\n";
     if (!readPreQ) {
-        os << "            sYq[2u + ocIdx][lane] = QuantU8ToI8(yU0, yU1, invY);\n";
+        os << "            uint4 qy = QuantU8ToI8(yU0, yU1, invY);\n";
     } else {
-        os << "            sYq[2u + ocIdx][lane] = RescaleI8(yQ, yS * invY);\n";
+        os << "            uint4 qy = RescaleI8(yQ, yS * invY);\n";
     }
+    os << "            sYq[2u + ocIdx][0][lane] = qy.xy; sYq[2u + ocIdx][1][lane] = qy.zw;\n";
     os << "        }\n";
     os << "    }\n";
     os << "    GroupMemoryBarrierWithGroupSync();\n";
-    // Stage 2: 4-wave parallel PW1 (64->128) compact [loop] + 8-VGPR packed h0
+    // Stage 2: 4-wave parallel PW1 (64->128) compact [loop] + 8-VGPR packed h0 + 0-BC ds_read_b64
     os << "    float actY = sScale[lane];\n";
     os << "    uint oc0 = z << 1u, oc1 = oc0 + 1u;\n";
     os << "    uint4 h0Lo, h0Hi;\n";
@@ -991,7 +1004,7 @@ static void emitBody64_int8(std::ostringstream& os, int passId, uint32_t W0, uin
     os << "    {\n";
     os << "        IM16 ia2a = ZeroIAcc16();\n";
     os << "        uint w1a = " << tl2->dstWeightOff << "u + oc0 * 1024u;\n";
-    os << "        [loop] for (uint ic = 0u; ic < 4u; ++ic) Gemm16Int8(w1a + ic * 256u, sYq[ic][lane], ia2a);\n";
+    os << "        [loop] for (uint ic = 0u; ic < 4u; ++ic) Gemm16Int8(w1a + ic * 256u, uint4(sYq[ic][0][lane], sYq[ic][1][lane]), ia2a);\n";
     os << "        WM16 h0 = LoadBiasAcc16(" << (W0 + 17536u) << "u + oc0 * 64u);\n";
     os << "        DequantAdd16(" << tl2->dstScaleOff << "u + oc0 * 64u, actY, ia2a, h0);\n";
     os << "        h0 = ReluAcc16(h0);\n";
@@ -1002,7 +1015,7 @@ static void emitBody64_int8(std::ostringstream& os, int passId, uint32_t W0, uin
     os << "    {\n";
     os << "        IM16 ia2b = ZeroIAcc16();\n";
     os << "        uint w1b = " << tl2->dstWeightOff << "u + oc1 * 1024u;\n";
-    os << "        [loop] for (uint ic = 0u; ic < 4u; ++ic) Gemm16Int8(w1b + ic * 256u, sYq[ic][lane], ia2b);\n";
+    os << "        [loop] for (uint ic = 0u; ic < 4u; ++ic) Gemm16Int8(w1b + ic * 256u, uint4(sYq[ic][0][lane], sYq[ic][1][lane]), ia2b);\n";
     os << "        h1 = LoadBiasAcc16(" << (W0 + 17536u) << "u + oc1 * 64u);\n";
     os << "        DequantAdd16(" << tl2->dstScaleOff << "u + oc1 * 64u, actY, ia2b, h1);\n";
     os << "        h1 = ReluAcc16(h1);\n";
@@ -1014,15 +1027,17 @@ static void emitBody64_int8(std::ostringstream& os, int passId, uint32_t W0, uin
     os << "        float safeMax = max(gMax, 0.0026f);\n";
     os << "        float invH = (gMax > 1e-12f) ? (126.5f / safeMax) : 0.0f;\n";
     os << "        if (z == 0u) sScale[lane] = (gMax > 1e-12f) ? (safeMax * (1.0f / 126.5f)) : 0.0f;\n";
-    os << "        sHq[oc0][lane] = QuantU8ToI8(h0Lo, h0Hi, invH);\n";
-    os << "        sHq[oc1][lane] = QuantReluAcc16ToI8(h1, invH);\n";
+    os << "        uint4 qh0 = QuantU8ToI8(h0Lo, h0Hi, invH);\n";
+    os << "        uint4 qh1 = QuantReluAcc16ToI8(h1, invH);\n";
+    os << "        sHq[oc0][0][lane] = qh0.xy; sHq[oc0][1][lane] = qh0.zw;\n";
+    os << "        sHq[oc1][0][lane] = qh1.xy; sHq[oc1][1][lane] = qh1.zw;\n";
     os << "    }\n";
     os << "    GroupMemoryBarrierWithGroupSync();\n";
-    // Stage 3: 4-wave parallel PW2 (128->64)
+    // Stage 3: 4-wave parallel PW2 (128->64) -> 0-BC ds_read_b64
     os << "    IM16 ia3 = ZeroIAcc16();\n";
     os << "    uint w2Plane = " << tl3->dstWeightOff << "u + z * 2048u;\n";
     os << "    [loop] for (uint oc = 0u; oc < 8u; ++oc) {\n";
-    os << "        Gemm16Int8(w2Plane + oc * 256u, sHq[oc][lane], ia3);\n";
+    os << "        Gemm16Int8(w2Plane + oc * 256u, uint4(sHq[oc][0][lane], sHq[oc][1][lane]), ia3);\n";
     os << "    }\n";
     os << "    WM16 outZ = LoadBiasAcc16(" << (W0 + 26240u) << "u + z * 64u);\n";
     os << "    DequantAdd16(" << tl3->dstScaleOff << "u + z * 64u, sScale[lane], ia3, outZ);\n";
@@ -1037,10 +1052,10 @@ static std::string gen64_int8(const FasterNetPass& p, const rdna2_int8::ArenaLay
     std::ostringstream os;
     os << "// Experimental INT8 DP4A v5 (Pre-Quantized Stage1+PW1+PW2) for mlfi_4k_pass" << p.passId << "\n";
     os << kRdna2Header << kRdna2Int8Extra << "\n";
-    os << "groupshared uint4 sYq[4][32];\n";
-    os << "groupshared uint4 sHq[8][32];\n";
-    os << "groupshared float sMax[4][32];\n";
-    os << "groupshared float sScale[32];\n\n";
+    os << "groupshared uint2 sYq[4][2][33];\n";
+    os << "groupshared uint2 sHq[8][2][33];\n";
+    os << "groupshared float sMax[4][33];\n";
+    os << "groupshared float sScale[33];\n\n";
     os << "[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
     os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
     os << "    uint gx = _gid.x;\n";
@@ -1067,10 +1082,10 @@ static std::string gen176_int8(const rdna2_int8::ArenaLayout& arena) {
     std::ostringstream os;
     os << "// Experimental INT8 DP4A v5 4-Wave Pre-Quantized FasterNet + 2x2 Upsample for mlfi_4k_pass176\n";
     os << kRdna2Header << kRdna2Int8Extra << "\n";
-    os << "groupshared uint4 sYq[4][32];\n";
-    os << "groupshared uint4 sHq[8][32];\n";
-    os << "groupshared float sMax[4][32];\n";
-    os << "groupshared float sScale[32];\n\n";
+    os << "groupshared uint2 sYq[4][2][33];\n";
+    os << "groupshared uint2 sHq[8][2][33];\n";
+    os << "groupshared float sMax[4][33];\n";
+    os << "groupshared float sScale[33];\n\n";
     os << "[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
     os << "void mlfi_4k_pass176(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
     os << "    uint gx = _gid.x;\n";
@@ -1081,12 +1096,15 @@ static std::string gen176_int8(const rdna2_int8::ArenaLayout& arena) {
     os << "    GroupMemoryBarrierWithGroupSync();\n";
     os << "    {\n";
     os << "        float gMax = max(max(sMax[0][lane], sMax[1][lane]), max(sMax[2][lane], sMax[3][lane]));\n";
-    os << "        float invU = (gMax > 1e-12f) ? (126.5f / gMax) : 0.0f;\n";
-    os << "        sYq[z][lane] = QuantAcc16ToI8(outZ, invU);\n";
-    os << "        if (z == 0u) sScale[lane] = gMax * (1.0f / 126.5f);\n";
+    os << "        bool ok = isfinite(gMax) && (gMax > 1e-12f);\n";
+    os << "        float safeMax = max(gMax, 0.0026f);\n";
+    os << "        float invU = ok ? (126.5f / safeMax) : 0.0f;\n";
+    os << "        uint4 qOut = QuantAcc16ToI8(outZ, invU);\n";
+    os << "        sYq[z][0][lane] = qOut.xy; sYq[z][1][lane] = qOut.zw;\n";
+    os << "        if (z == 0u) sScale[lane] = ok ? (safeMax * (1.0f / 126.5f)) : 0.0f;\n";
     os << "    }\n";
     os << "    GroupMemoryBarrierWithGroupSync();\n";
-    // Stage 4: 4-wave parallel 2x2 upsample in pure int32 DP4A!
+    // Stage 4: 4-wave parallel 2x2 upsample in pure int32 DP4A (0-BC ds_read_b64)!
     os << "    float actU = sScale[lane];\n";
     os << "    uint4 tsz = tensorSizes[84u];\n";
     os << "    uint uxBase = (gx << 5u), uyBase = (gy << 1u);\n";
@@ -1103,7 +1121,7 @@ static std::string gen176_int8(const rdna2_int8::ArenaLayout& arena) {
     os << "        IM16 ia4 = ZeroIAcc16();\n";
     os << "        uint wPl = " << tl4->dstWeightOff << "u + g * 1024u;\n";
     os << "        [loop] for (uint ic = 0u; ic < 4u; ++ic) {\n";
-    os << "            Gemm16Int8(wPl + ic * 256u, sYq[ic][lane], ia4);\n";
+    os << "            Gemm16Int8(wPl + ic * 256u, uint4(sYq[ic][0][lane], sYq[ic][1][lane]), ia4);\n";
     os << "        }\n";
     os << "        WM16 a = LoadBiasAcc16(10592128u + pl * 64u);\n";
     os << "        DequantAdd16(" << tl4->dstScaleOff << "u + g * 64u, actU, ia4, a);\n";
@@ -1432,7 +1450,8 @@ static std::string gen48_int8_static_bcf(const FasterNetPass& p, const rdna2_int
     const float scFNH  = (p.passId >= 178) ? rdna2_int8::K_SCALE_FN48_UP_H : rdna2_int8::K_SCALE_FN48_H;
     const float invFN  = 127.0f / scFN;
     const float actFN  = scFN / 127.0f;
-    const float invFNH = 127.0f / scFNH;
+    const bool useOffsetRelu = (tl3->dstBiasOff != 0u);
+    const float invFNH = (useOffsetRelu ? 254.0f : 127.0f) / scFNH;
     std::ostringstream os;
     os.precision(9);
     os << "// Experimental INT8 DP4A v6 STATIC 0-Bank-Conflict PreQ=" << (readPreQ ? "1" : "0") << "->" << (writePreQ ? "1" : "0") << " FasterNet48 for mlfi_4k_pass" << p.passId << "\n";
@@ -1531,7 +1550,11 @@ static std::string gen48_int8_static_bcf(const FasterNetPass& p, const rdna2_int
     os << "        }\n";
     os << "        WM16 h = LoadBiasAcc16(" << (p.W0 + 7040u) << "u + oc * 64u);\n";
     os << "        DequantAdd16Static(" << tl2->dstScaleOff << "u + oc * 64u, ia2, h);\n";
-    os << "        uint4 hq = QuantClampReluAcc16ToI8(h, " << invFNH << "f);\n";
+    if (useOffsetRelu) {
+        os << "        uint4 hq = QuantClampOffsetReluAcc16ToI8(h, " << invFNH << "f);\n";
+    } else {
+        os << "        uint4 hq = QuantClampReluAcc16ToI8(h, " << invFNH << "f);\n";
+    }
     os << "        sHq[oc][0][lane] = hq.x; sHq[oc][1][lane] = hq.y; sHq[oc][2][lane] = hq.z; sHq[oc][3][lane] = hq.w;\n";
     os << "    }\n";
     os << "    GroupMemoryBarrierWithGroupSync();\n";
@@ -1542,7 +1565,7 @@ static std::string gen48_int8_static_bcf(const FasterNetPass& p, const rdna2_int
     os << "        uint4 hq = uint4(sHq[oc][0][lane], sHq[oc][1][lane], sHq[oc][2][lane], sHq[oc][3][lane]);\n";
     os << "        Gemm16Int8(w2Plane + oc * 256u, hq, ia3);\n";
     os << "    }\n";
-    os << "    WM16 outZ = LoadBiasAcc16(" << (p.W0 + 12032u) << "u + z * 64u);\n";
+    os << "    WM16 outZ = LoadBiasAcc16(" << (useOffsetRelu ? tl3->dstBiasOff : (p.W0 + 12032u)) << "u + z * 64u);\n";
     os << "    DequantAdd16Static(" << tl3->dstScaleOff << "u + z * 64u, ia3, outZ);\n";
     os << "    uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
     os << "    uint px = (gx << 4u) | lane;\n";

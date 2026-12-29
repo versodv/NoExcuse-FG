@@ -6,7 +6,7 @@
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.7.2", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.7.3", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false, bool enableDebugPacingLines = false)
 {
     g_mfg.log = logFn;
@@ -460,6 +460,7 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.adaptPhase = 0.0;
         g_mfg.adaptLastT = 1.0;
         g_mfg.adaptEmaRatio = 2.0;
+        g_mfg.adaptRatioSeeded = false;
         g_mfg.adaptCeilingLocked = false;
         g_mfg.adaptSwallowNextCase2 = false;
         g_mfg.pacerPrevAdaptK = 2;
@@ -846,6 +847,10 @@ static void releasePresentGpuResources() {
     g_mfg.adaptSwallowNextCase2 = false;
     g_mfg.adaptPhase = 0.0;
     g_mfg.adaptLastT = 1.0;
+    g_mfg.adaptRatioSeeded = false;
+    g_mfg.emaGameBaseDtSeeded.store(false, std::memory_order_release);
+    g_mfg.emaGameBaseDtMs.store(12.0, std::memory_order_relaxed);
+    g_mfg.dispEmaBaseDtMs = 12.0;
     g_mfg.pacerPrevAdaptK = 2;
     g_mfg.pacerPrevAdaptD1T = -1;
     g_mfg.pacerPrevAdaptStepT = 0;
@@ -1217,8 +1222,6 @@ static void launchDepthPrewarmAsync(ID3D12Device* dev) {
 
 static void onPrepareDispatchDepth(const void* prepDesc) {
     if (!prepDesc || !isDepthAwareWanted() || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return;
-    if (g_mfg.multiplier.load(std::memory_order_relaxed) <= 2 &&
-        g_mfg.adaptiveActive.load(std::memory_order_relaxed) == 0) return;
 
     const uint8_t* pr = (const uint8_t*)prepDesc;
     const uint64_t prepFrameId = *(const uint64_t*)(pr + 16);

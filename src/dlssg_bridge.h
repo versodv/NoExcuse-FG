@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <cfloat>
 #include <algorithm>
 #include <mutex>
 #include <new>
@@ -445,10 +446,10 @@ static uint32_t dxgiToFfxFormat(DXGI_FORMAT fmt) {
         case DXGI_FORMAT_R32_TYPELESS:
         case DXGI_FORMAT_R32G8X24_TYPELESS:
         case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: return 28u; // FFX_API_SURFACE_FORMAT_R32_FLOAT
         case DXGI_FORMAT_R24G8_TYPELESS:
         case DXGI_FORMAT_D24_UNORM_S8_UINT:
-        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:   return 28u; // FFX_API_SURFACE_FORMAT_R32_FLOAT
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:    return 8u;  // FFX_API_SURFACE_FORMAT_R32_UINT (matches ffx_api_dx12.h)
         case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:      return 29u; // FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP
         case DXGI_FORMAT_R32G32_UINT:             return 38u; // FFX_API_SURFACE_FORMAT_R32G32_UINT
         case DXGI_FORMAT_R8_SNORM:                return 39u; // FFX_API_SURFACE_FORMAT_R8_SNORM
@@ -631,6 +632,25 @@ static inline bool safeCopyTexture(
     return true;
 }
 
+// Track camera basis across frames to reject static dummy bases (such as OptiScaler FlipMeter's
+// Pos=(0,0,0), Up=(0,0,1), Right=(0,1,0), Fwd=(1,0,0) fallback when a game supplies no camera vectors).
+struct CameraBasisTracker {
+    bool  hasPrev = false;
+    bool  confirmedLive = false;
+    float prevPos[3]   = {};
+    float prevUp[3]    = {};
+    float prevRight[3] = {};
+    float prevFwd[3]   = {};
+
+    void reset() {
+        hasPrev = false;
+        confirmedLive = false;
+        for (int i = 0; i < 3; ++i) {
+            prevPos[i] = 0.0f; prevUp[i] = 0.0f; prevRight[i] = 0.0f; prevFwd[i] = 0.0f;
+        }
+    }
+};
+
 struct BridgeState {
     std::mutex      mtx;
     ID3D12Device*   device = nullptr;
@@ -657,6 +677,7 @@ struct BridgeState {
     bool            hudlessMismatchLogged = false;
     uint32_t        lastFrameId = 0xFFFFFFFFu;
     uint32_t        lastMult = 2;
+    CameraBasisTracker camTracker{};
 };
 
 static BridgeState g_dlssg;
@@ -703,6 +724,172 @@ static ID3D12Resource* ensureG0ScratchLocked(uint32_t w, uint32_t h, DXGI_FORMAT
         return g_dlssg.g0Scratch;
     }
     return nullptr;
+}
+
+// Official AMD FidelityFX SDK FfxApiCreateContextFramegenerationFlags (ffx_framegeneration.h):
+//   bit 0 (0x01) = ENABLE_ASYNC_WORKLOAD_SUPPORT
+//   bit 1 (0x02) = ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS
+//   bit 2 (0x04) = ENABLE_MOTION_VECTORS_JITTER_CANCELLATION
+//   bit 3 (0x08) = ENABLE_DEPTH_INVERTED
+//   bit 4 (0x10) = ENABLE_DEPTH_INFINITE
+//   bit 5 (0x20) = ENABLE_HIGH_DYNAMIC_RANGE
+static constexpr uint32_t FFX_FG_CREATE_FLAG_ASYNC_WORKLOAD         = (1u << 0);
+static constexpr uint32_t FFX_FG_CREATE_FLAG_DISPLAY_RES_MV         = (1u << 1);
+static constexpr uint32_t FFX_FG_CREATE_FLAG_MV_JITTER_CANCELLATION = (1u << 2);
+static constexpr uint32_t FFX_FG_CREATE_FLAG_DEPTH_INVERTED         = (1u << 3);
+static constexpr uint32_t FFX_FG_CREATE_FLAG_DEPTH_INFINITE         = (1u << 4);
+static constexpr uint32_t FFX_FG_CREATE_FLAG_HIGH_DYNAMIC_RANGE     = (1u << 5);
+
+static inline uint32_t buildFfxCreateFlags(
+    bool dispResMVs, bool mvJitter, bool depthInv, bool infDepth, bool hdrFlag)
+{
+    uint32_t flags = 0u;
+    if (dispResMVs) flags |= FFX_FG_CREATE_FLAG_DISPLAY_RES_MV;
+    if (mvJitter)   flags |= FFX_FG_CREATE_FLAG_MV_JITTER_CANCELLATION;
+    if (depthInv)   flags |= FFX_FG_CREATE_FLAG_DEPTH_INVERTED;
+    if (infDepth)   flags |= FFX_FG_CREATE_FLAG_DEPTH_INFINITE;
+    if (hdrFlag)    flags |= FFX_FG_CREATE_FLAG_HIGH_DYNAMIC_RANGE;
+    return flags;
+}
+
+// Normalize DLSSG cameraNear/cameraFar into AMD FFX FrameGeneration PrepareV2 convention:
+// - DLSSG callers (OptiScaler FlipMeter / Streamline) pass un-swapped physical planes (near < far),
+//   even when DLSSG.DepthInverted == 1, and may pass far == 0 or +inf for infinite far planes.
+// - AMD FFX SDK expects cameraNear/cameraFar SWAPPED when FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED is set:
+//     * inverted + finite:   cameraNear = far,     cameraFar = near
+//     * inverted + infinite: cameraNear = FLT_MAX, cameraFar = near
+//     * standard + infinite: cameraNear = near,    cameraFar = FLT_MAX
+//     * standard + finite:   cameraNear = near,    cameraFar = far
+// - Also handles callers that already pre-swapped inverted planes without double-swapping.
+static inline void resolveFfxDepthPlanes(
+    float rawNear, float rawFar, bool depthInv,
+    float& outNear, float& outFar, bool& outInfDepth)
+{
+    const bool nearFin = std::isfinite(rawNear) && rawNear > 0.0f && rawNear <= 1e10f;
+    const bool farFin  = std::isfinite(rawFar)  && rawFar  > 0.0f && rawFar  <= 1e10f;
+    const bool nearInf = !std::isfinite(rawNear) || rawNear > 1e10f || (depthInv && rawNear == 0.0f && farFin);
+    const bool farInf  = !std::isfinite(rawFar)  || rawFar  > 1e10f || (rawFar == 0.0f && nearFin);
+
+    float physNear = 0.1f;
+    float physFar  = 1000.0f;
+    outInfDepth    = false;
+
+    if (depthInv && nearInf && farFin) {
+        physNear    = rawFar;
+        outInfDepth = true;
+    } else if (farInf && nearFin) {
+        physNear    = rawNear;
+        outInfDepth = true;
+    } else if (nearFin && farFin) {
+        physNear = std::min(rawNear, rawFar);
+        physFar  = std::max(rawNear, rawFar);
+        if (physFar <= physNear * 1.001f) {
+            physFar = physNear + 1000.0f;
+        }
+    } else if (nearFin) {
+        physNear    = rawNear;
+        outInfDepth = true;
+    } else if (farFin && depthInv) {
+        physNear    = rawFar;
+        outInfDepth = true;
+    }
+
+    if (outInfDepth) {
+        outNear = depthInv ? FLT_MAX : physNear;
+        outFar  = depthInv ? physNear : FLT_MAX;
+    } else {
+        outNear = depthInv ? physFar : physNear;
+        outFar  = depthInv ? physNear : physFar;
+    }
+}
+
+// Validate & normalize optional DLSSG camera basis vectors before passing to FfxDispatchPrepV2Desc.
+// Rejects missing, non-finite, zero-length, non-orthogonal, AND OptiScaler FlipMeter's static
+// placeholder basis (Pos=(0,0,0) with fixed axis-aligned Up=(0,0,1), Right=(0,1,0), Fwd=(1,0,0)
+// or any zero-origin basis that has not demonstrated live camera motion across frames).
+// When rejected, zeros all 4 vectors so AMD MLFG falls back cleanly to depth + motion vectors.
+static inline bool sanitizeFfxCameraBasis(
+    const float inPos[3], const float inUp[3], const float inRight[3], const float inFwd[3],
+    float outPos[3], float outUp[3], float outRight[3], float outFwd[3],
+    CameraBasisTracker* tracker = nullptr)
+{
+    auto zeroAll = [&]() {
+        for (int i = 0; i < 3; ++i) {
+            outPos[i] = 0.0f; outUp[i] = 0.0f; outRight[i] = 0.0f; outFwd[i] = 0.0f;
+        }
+    };
+    auto finite3 = [](const float v[3]) {
+        return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+    };
+    auto len3 = [](const float v[3]) {
+        return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    };
+    auto isAxisUnit = [](const float v[3]) {
+        const float ax = std::fabs(v[0]), ay = std::fabs(v[1]), az = std::fabs(v[2]);
+        const float mx = std::max(ax, std::max(ay, az));
+        const float sm = ax + ay + az;
+        return (mx > 0.9999f) && ((sm - mx) < 1e-4f);
+    };
+    if (!finite3(inPos) || !finite3(inUp) || !finite3(inRight) || !finite3(inFwd)) {
+        zeroAll();
+        return false;
+    }
+    const float lu = len3(inUp), lr = len3(inRight), lf = len3(inFwd);
+    if (lu < 0.5f || lu > 2.0f || lr < 0.5f || lr > 2.0f || lf < 0.5f || lf > 2.0f) {
+        zeroAll();
+        return false;
+    }
+    float u[3] = { inUp[0] / lu,    inUp[1] / lu,    inUp[2] / lu };
+    float r[3] = { inRight[0] / lr, inRight[1] / lr, inRight[2] / lr };
+    float f[3] = { inFwd[0] / lf,   inFwd[1] / lf,   inFwd[2] / lf };
+    auto dot3 = [](const float a[3], const float b[3]) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    };
+    if (std::fabs(dot3(u, r)) > 0.1f || std::fabs(dot3(u, f)) > 0.1f || std::fabs(dot3(r, f)) > 0.1f) {
+        zeroAll();
+        return false;
+    }
+
+    const bool posIsZero = (std::fabs(inPos[0]) < 1e-6f && std::fabs(inPos[1]) < 1e-6f && std::fabs(inPos[2]) < 1e-6f);
+    const bool isDefaultAxisPlaceholder = posIsZero && isAxisUnit(u) && isAxisUnit(r) && isAxisUnit(f);
+
+    if (tracker) {
+        auto diff3 = [](const float a[3], const float b[3]) {
+            return std::fabs(a[0] - b[0]) + std::fabs(a[1] - b[1]) + std::fabs(a[2] - b[2]);
+        };
+        if (tracker->hasPrev) {
+            const float dPos = diff3(inPos, tracker->prevPos);
+            const float dRot = diff3(u, tracker->prevUp) + diff3(r, tracker->prevRight) + diff3(f, tracker->prevFwd);
+            if (dPos > 1e-5f || dRot > 1e-4f) {
+                tracker->confirmedLive = true;
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            tracker->prevPos[i]   = inPos[i];
+            tracker->prevUp[i]    = u[i];
+            tracker->prevRight[i] = r[i];
+            tracker->prevFwd[i]   = f[i];
+        }
+        tracker->hasPrev = true;
+
+        // If Pos is non-zero, the host is providing real world-space camera coordinates.
+        // If Pos is (0,0,0), require live motion before trusting the basis (blocks FlipMeter & static placeholders).
+        if (posIsZero && !tracker->confirmedLive) {
+            zeroAll();
+            return false;
+        }
+    } else if (isDefaultAxisPlaceholder) {
+        zeroAll();
+        return false;
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        outPos[i]   = inPos[i];
+        outUp[i]    = u[i];
+        outRight[i] = r[i];
+        outFwd[i]   = f[i];
+    }
+    return true;
 }
 
 } // namespace dlssg_bridge

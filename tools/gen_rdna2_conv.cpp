@@ -386,7 +386,7 @@ static std::string gen154() {
     os << "            sTile[r1 + 2u][p1] = u1.z; sTile[r1 + 3u][p1] = u1.w;\n";
     os << "        }\n";
     os << "        GroupMemoryBarrierWithGroupSync();\n";
-    os << "        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
     os << "            uint p = lane + dx;\n";
     os << "            TileB b;\n";
     os << "            b.lo.v0 = U2H2(sTile[0][p]); b.lo.v1 = U2H2(sTile[1][p]);\n";
@@ -396,7 +396,7 @@ static std::string gen154() {
     os << "            Gemm16Scalar(wRow + dx * 512u, b, c);\n";
     os << "        }\n";
     os << "        uint wIc1 = wRow + 4608u;\n";
-    os << "        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
     os << "            uint p = lane + dx;\n";
     os << "            H8 bLo;\n";
     os << "            bLo.v0 = U2H2(sTile[8][p]);  bLo.v1 = U2H2(sTile[9][p]);\n";
@@ -744,6 +744,9 @@ static std::string genConv32(const Conv32& p) {
     emitSplitKAdd16(os, "        ", "ocRel * 512u + lane");
     os << "        WM16 bias = LoadBiasAcc16(" << p.Bias0 << "u + (oc << 6u));\n";
     os << "        c = LeakyRelu02Acc16(AddAcc16(c, bias));\n";
+    if (p.passId == 117) {
+        os << "        if (oc == 1u) { c.r8=0.0f; c.r9=0.0f; c.r10=0.0f; c.r11=0.0f; c.r12=0.0f; c.r13=0.0f; c.r14=0.0f; c.r15=0.0f; }\n";
+    }
     os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
     os << "        uint px = (gx << 5u) | lane;\n";
     os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
@@ -871,6 +874,7 @@ static std::string gen115() {
     emitSplitKAdd16(os, "        ", "ocRel * 512u + lane");
     os << "        WM16 bias = LoadBiasAcc16(9972864u + (oc << 6u));\n";
     os << "        c = LeakyRelu02Acc16(AddAcc16(c, bias));\n";
+    os << "        if (oc == 1u) { c.r8=0.0f; c.r9=0.0f; c.r10=0.0f; c.r11=0.0f; c.r12=0.0f; c.r13=0.0f; c.r14=0.0f; c.r15=0.0f; }\n";
     os << "        uint4 tsz = tensorSizes[56u];\n";
     os << "        uint px = (gx << 5u) | lane;\n";
     os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
@@ -1051,7 +1055,7 @@ static std::string gen188() {
     os << "    if (oob) { o0 = 0.0f; o1 = 0.0f; o2 = 0.0f; o3 = 0.0f; o4 = 0.0f; }\n";
     os << "    o0 = f16tof32(f32tof16(o0)); o1 = f16tof32(f32tof16(o1)); o2 = f16tof32(f32tof16(o2));\n";
     os << "    o3 = f16tof32(f32tof16(o3)); o4 = f16tof32(f32tof16(o4));\n";
-    os << "    float m = max(max(max(max(max(o0, 0.0f), o1), o2), o3), o4);\n";
+    os << "    float m = max(max(max(max(o0, o1), o2), o3), o4);\n";
     os << "    float e0 = exp2((o0 - m) * 1.442695022e+00f);\n";
     os << "    float e1 = exp2((o1 - m) * 1.442695022e+00f);\n";
     os << "    float e2 = exp2((o2 - m) * 1.442695022e+00f);\n";
@@ -1059,11 +1063,11 @@ static std::string gen188() {
     os << "    float e4 = exp2((o4 - m) * 1.442695022e+00f);\n";
     os << "    float inv = 1.0f / (e0 + e1 + e2 + e3 + e4);\n";
     os << "    bool clip = (px > 959u);\n";
-    os << "    uint h0 = f32tof16(clip ? 0.0f : f16tof32(f32tof16(inv * e0)));\n";
-    os << "    uint h1 = f32tof16(clip ? 0.0f : f16tof32(f32tof16(inv * e1)));\n";
-    os << "    uint h2 = f32tof16(clip ? 0.0f : f16tof32(f32tof16(inv * e2)));\n";
-    os << "    uint h3 = f32tof16(clip ? 0.0f : f16tof32(f32tof16(inv * e3)));\n";
-    os << "    uint h4 = f32tof16(clip ? 0.0f : f16tof32(f32tof16(inv * e4)));\n";
+    os << "    uint h0 = clip ? 0u : f32tof16(inv * e0);\n";
+    os << "    uint h1 = clip ? 0u : f32tof16(inv * e1);\n";
+    os << "    uint h2 = clip ? 0u : f32tof16(inv * e2);\n";
+    os << "    uint h3 = clip ? 0u : f32tof16(inv * e3);\n";
+    os << "    uint h4 = clip ? 0u : f32tof16(inv * e4);\n";
     os << "    uint outOff = 11544u * (gy + 1u) + px * 12u + 12u + (gz << 5u);\n";
     os << "    ScratchBuffer.Store3(outOff, uint3(h0 | (h1 << 16u), h2 | (h3 << 16u), h4));\n";
     os << "}\n";
@@ -1101,10 +1105,10 @@ uint4 QuantU8ToI8(uint4 u0, uint4 u1, float invS) {
     int16_t2 b2 = int16_t2(round(U2H2(u1.z) * hInv));
     int16_t2 b3 = int16_t2(round(U2H2(u1.w) * hInv));
     return uint4(
-        pack_s8(int4(a0.x, a0.y, a1.x, a1.y)),
-        pack_s8(int4(a2.x, a2.y, a3.x, a3.y)),
-        pack_s8(int4(b0.x, b0.y, b1.x, b1.y)),
-        pack_s8(int4(b2.x, b2.y, b3.x, b3.y)));
+        pack_clamp_s8(int4(a0.x, a0.y, a1.x, a1.y)),
+        pack_clamp_s8(int4(a2.x, a2.y, a3.x, a3.y)),
+        pack_clamp_s8(int4(b0.x, b0.y, b1.x, b1.y)),
+        pack_clamp_s8(int4(b2.x, b2.y, b3.x, b3.y)));
 }
 
 void Dot4RowsI8(uint w0, uint w1, uint w2, uint w3, uint4 b,
@@ -1215,18 +1219,19 @@ float MaxAbsAcc16(WM16 c) {
 }
 
 uint4 QuantAcc16ToI8(WM16 c, float invS) {
-    uint p0 = pack_s8(int4(round(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS)));
-    uint p1 = pack_s8(int4(round(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS)));
-    uint p2 = pack_s8(int4(round(float4(c.r8,  c.r9,  c.r10, c.r11) * invS)));
-    uint p3 = pack_s8(int4(round(float4(c.r12, c.r13, c.r14, c.r15) * invS)));
+    uint p0 = pack_clamp_s8(int4(round(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS)));
+    uint p1 = pack_clamp_s8(int4(round(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS)));
+    uint p2 = pack_clamp_s8(int4(round(float4(c.r8,  c.r9,  c.r10, c.r11) * invS)));
+    uint p3 = pack_clamp_s8(int4(round(float4(c.r12, c.r13, c.r14, c.r15) * invS)));
     return uint4(p0, p1, p2, p3);
 }
 
 void StoreScratchI8(uint byteOff, uint lane, WM16 c) {
     uint base = byteOff + lane * 32u;
     float m = MaxAbsAcc16(c);
-    float invS = (m > 1e-12f) ? (126.5f / m) : 0.0f;
-    float s = m * (1.0f / 126.5f);
+    bool ok = isfinite(m) && (m > 1e-12f);
+    float invS = ok ? (126.5f / m) : 0.0f;
+    float s = ok ? (m * (1.0f / 126.5f)) : 0.0f;
     ScratchBuffer.Store4(base, QuantAcc16ToI8(c, invS));
     ScratchBuffer.Store(base + 16u, asuint(s));
 }
@@ -1279,10 +1284,10 @@ uint4 QuantClampU8ToI8(uint4 u0, uint4 u1, float invS) {
     int16_t2 b2 = int16_t2(clamp(round(U2H2(u1.z) * hInv), lo, hi));
     int16_t2 b3 = int16_t2(clamp(round(U2H2(u1.w) * hInv), lo, hi));
     return uint4(
-        pack_s8(int4(a0.x, a0.y, a1.x, a1.y)),
-        pack_s8(int4(a2.x, a2.y, a3.x, a3.y)),
-        pack_s8(int4(b0.x, b0.y, b1.x, b1.y)),
-        pack_s8(int4(b2.x, b2.y, b3.x, b3.y)));
+        pack_clamp_s8(int4(a0.x, a0.y, a1.x, a1.y)),
+        pack_clamp_s8(int4(a2.x, a2.y, a3.x, a3.y)),
+        pack_clamp_s8(int4(b0.x, b0.y, b1.x, b1.y)),
+        pack_clamp_s8(int4(b2.x, b2.y, b3.x, b3.y)));
 }
 
 uint4 QuantClampAcc16ToI8(WM16 c, float invS) {
@@ -1565,42 +1570,37 @@ static std::string genStride2_int8(const Stride2Conv2x2& p, const rdna2_int8::Ar
 static std::string gen186_int8(const rdna2_int8::ArenaLayout& arena) {
     const auto* tl = arena.find(186, 0);
     std::ostringstream os;
-    os << "// Experimental INT8 DP4A 0-BC 4-Wave Shared-LDS 2x2 Upsample for mlfi_4k_pass186\n";
+    os << "// Experimental INT8 DP4A 0-BC 1-Barrier Per-Plane (16-ch) 4-Wave Shared-LDS 2x2 Upsample for mlfi_4k_pass186\n";
     os << kRdna2ConvHeader << kRdna2ConvInt8Extra;
-    os << "\ngroupshared uint sInQ[3][4][33];\ngroupshared float sMax[3][33];\ngroupshared float sScale[33];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "\ngroupshared uint sInQ[3][4][33];\ngroupshared float sScale[3][33];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
     os << "void mlfi_4k_pass186(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
     os << "    uint gx = _gid.x;\n";
     os << "    if ((gx & 1u) != 0u) return;\n";
     os << "    uint gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, sub = WaveReadLaneFirst(_gtid.z);\n";
     os << "    uint inOff = 7712u * (gy + 1u) + ((gx << 8u) | 16u) + 6292992u;\n";
-    os << "    uint4 u0 = uint4(0,0,0,0), u1 = uint4(0,0,0,0);\n";
     os << "    if (sub < 3u) {\n";
     os << "        uint bOff = ScrFp16(inOff + sub * 2097664u) + lane * 32u;\n";
-    os << "        u0 = ScratchBuffer.Load4(bOff);\n";
-    os << "        u1 = ScratchBuffer.Load4(bOff + 16u);\n";
-    os << "        sMax[sub][lane] = MaxAbsU8(u0, u1);\n";
-    os << "    }\n";
-    os << "    GroupMemoryBarrierWithGroupSync();\n";
-    os << "    {\n";
-    os << "        float gMax = max(sMax[0][lane], max(sMax[1][lane], sMax[2][lane]));\n";
-    os << "        float safeMax = max(gMax, 0.0026f);\n";
-    os << "        float invS = (gMax > 1e-12f) ? (126.5f / safeMax) : 0.0f;\n";
-    os << "        if (sub < 3u) {\n";
-    os << "            uint4 q = QuantU8ToI8(u0, u1, invS);\n";
-    os << "            sInQ[sub][0][lane] = q.x; sInQ[sub][1][lane] = q.y; sInQ[sub][2][lane] = q.z; sInQ[sub][3][lane] = q.w;\n";
-    os << "        }\n";
-    os << "        if (sub == 0u) sScale[lane] = (gMax > 1e-12f) ? (safeMax * (1.0f / 126.5f)) : 0.0f;\n";
+    os << "        uint4 u0 = ScratchBuffer.Load4(bOff);\n";
+    os << "        uint4 u1 = ScratchBuffer.Load4(bOff + 16u);\n";
+    os << "        float pMax = MaxAbsU8(u0, u1);\n";
+    os << "        bool ok = isfinite(pMax) && (pMax > 1e-12f);\n";
+    os << "        float safeMax = max(pMax, 0.0026f);\n";
+    os << "        float invS = ok ? (126.5f / safeMax) : 0.0f;\n";
+    os << "        uint4 q = QuantU8ToI8(u0, u1, invS);\n";
+    os << "        sInQ[sub][0][lane] = q.x; sInQ[sub][1][lane] = q.y; sInQ[sub][2][lane] = q.z; sInQ[sub][3][lane] = q.w;\n";
+    os << "        sScale[sub][lane] = ok ? (safeMax * (1.0f / 126.5f)) : 0.0f;\n";
     os << "    }\n";
     os << "    GroupMemoryBarrierWithGroupSync();\n";
     os << "    uint g = (gz << 2u) + sub;\n";
     os << "    uint wBase = " << tl->dstWeightOff << "u + g * 768u;\n";
-    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    uint sBase = " << tl->dstScaleOff << "u + g * 192u;\n";
+    os << "    WM16 a = LoadBiasAcc16(10647680u + (gz << 6u));\n";
     os << "    [loop] for (uint ic = 0u; ic < 3u; ++ic) {\n";
+    os << "        IM16 ia = ZeroIAcc16();\n";
     os << "        uint4 q = uint4(sInQ[ic][0][lane], sInQ[ic][1][lane], sInQ[ic][2][lane], sInQ[ic][3][lane]);\n";
     os << "        Gemm16Int8(wBase + ic * 256u, q, ia);\n";
+    os << "        DequantAdd16(sBase + ic * 64u, sScale[ic][lane], ia, a);\n";
     os << "    }\n";
-    os << "    WM16 a = LoadBiasAcc16(10647680u + (gz << 6u));\n";
-    os << "    DequantAdd16(" << tl->dstScaleOff << "u + g * 64u, sScale[lane], ia, a);\n";
     os << "    uint4 tsz = tensorSizes[89u];\n";
     os << "    bool inGrid = (lane < 16u) || (((gx + 1u) << 5u) < tsz.x);\n";
     os << "    if (inGrid) {\n";
@@ -1813,6 +1813,9 @@ static std::string genConv32_int8(const Conv32& p, const rdna2_int8::ArenaLayout
     emitSplitKAdd16(os, "        ", "ocRel * 512u + lane");
     os << "        WM16 bias = LoadBiasAcc16(" << p.Bias0 << "u + (oc << 6u));\n";
     os << "        c = LeakyRelu02Acc16(AddAcc16(c, bias));\n";
+    if (p.passId == 117) {
+        os << "        if (oc == 1u) { c.r8=0.0f; c.r9=0.0f; c.r10=0.0f; c.r11=0.0f; c.r12=0.0f; c.r13=0.0f; c.r14=0.0f; c.r15=0.0f; }\n";
+    }
     os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
     os << "        uint px = (gx << 5u) | lane;\n";
     os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
@@ -1969,6 +1972,7 @@ static std::string gen115_int8(const rdna2_int8::ArenaLayout& arena) {
     emitSplitKAdd16(os, "        ", "ocRel * 512u + lane");
     os << "        WM16 bias = LoadBiasAcc16(9972864u + (oc << 6u));\n";
     os << "        c = LeakyRelu02Acc16(AddAcc16(c, bias));\n";
+    os << "        if (oc == 1u) { c.r8=0.0f; c.r9=0.0f; c.r10=0.0f; c.r11=0.0f; c.r12=0.0f; c.r13=0.0f; c.r14=0.0f; c.r15=0.0f; }\n";
     os << "        uint4 tsz = tensorSizes[56u];\n";
     os << "        uint px = (gx << 5u) | lane;\n";
     os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
@@ -2685,6 +2689,9 @@ static std::string genConv32_static(const Conv32& p, const rdna2_int8::ArenaLayo
     os << "        WM16 c = LoadBiasAcc16(" << p.Bias0 << "u + (oc << 6u));\n";
     os << "        DequantAdd16Static(" << tl->dstScaleOff << "u + oc * 64u, ia, c);\n";
     os << "        c = LeakyRelu02Acc16(c);\n";
+    if (p.passId == 117) {
+        os << "        if (oc == 1u) { c.r8=0.0f; c.r9=0.0f; c.r10=0.0f; c.r11=0.0f; c.r12=0.0f; c.r13=0.0f; c.r14=0.0f; c.r15=0.0f; }\n";
+    }
     os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
     os << "        uint px = (gx << 5u) | lane;\n";
     os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
@@ -2826,6 +2833,7 @@ static std::string gen115_static(const rdna2_int8::ArenaLayout& arena) {
     os << "        WM16 c = LoadBiasAcc16(9972864u + (oc << 6u));\n";
     os << "        DequantAdd16Static(" << tl->dstScaleOff << "u + oc * 64u, ia, c);\n";
     os << "        c = LeakyRelu02Acc16(c);\n";
+    os << "        if (oc == 1u) { c.r8=0.0f; c.r9=0.0f; c.r10=0.0f; c.r11=0.0f; c.r12=0.0f; c.r13=0.0f; c.r14=0.0f; c.r15=0.0f; }\n";
     os << "        uint4 tsz = tensorSizes[56u];\n";
     os << "        uint px = (gx << 5u) | lane;\n";
     os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
@@ -3433,6 +3441,7 @@ static std::string gen145() {
     os << "        Gemm16Scalar(wBase + ic * 2048u, LoadScratchTileB(inBase + ic * 307840u, lane), a);\n";
     os << "    }\n";
     os << "    a = LeakyRelu02Acc16(a);\n";
+    os << "    if (gz == 1u) { a.r8=0.0f; a.r9=0.0f; a.r10=0.0f; a.r11=0.0f; a.r12=0.0f; a.r13=0.0f; a.r14=0.0f; a.r15=0.0f; }\n";
     os << "    uint4 tsz = tensorSizes[67u];\n";
     os << "    bool inGrid = (lane < 16u) || (((gx + 1u) << 5u) < tsz.x);\n";
     os << "    if (inGrid) {\n";
@@ -3474,6 +3483,7 @@ static std::string gen145_static(const rdna2_int8::ArenaLayout& arena) {
     os << "    WM16 a = LoadBiasAcc16(10350208u + (gz << 6u));\n";
     os << "    DequantAdd16Static(" << tl->dstScaleOff << "u + g * 64u, ia, a);\n";
     os << "    a = LeakyRelu02Acc16(a);\n";
+    os << "    if (gz == 1u) { a.r8=0.0f; a.r9=0.0f; a.r10=0.0f; a.r11=0.0f; a.r12=0.0f; a.r13=0.0f; a.r14=0.0f; a.r15=0.0f; }\n";
     os << "    uint4 tsz = tensorSizes[67u];\n";
     os << "    bool inGrid = (lane < 16u) || (((gx + 1u) << 5u) < tsz.x);\n";
     os << "    if (inGrid) {\n";
@@ -3511,7 +3521,7 @@ int main(int argc, char** argv) {
         writeS(22,  gen22());   // Keep FP16: avoids -3.8 dB FastMotion cliff (~0.5 us delta)
         writeS(24,  gen24());   // Keep FP16: avoids FastMotion pyramid-entry cliff
         writeS(115, gen115_static(arena));
-        writeS(145, gen145_static(arena));
+        writeS(145, gen145());  // Keep FP16: avoids +-5.0 static clipping right before flow0/flow1 head (pass147)
         writeS(154, gen154());
         writeS(156, gen156());
         writeS(166, gen166());  // Keep FP16: avoids -3.9 dB HDR 1000-nit Softmax clipping

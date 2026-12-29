@@ -617,7 +617,7 @@ void mlfi_4k_pass188(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, 
     if (oob) { o0 = 0.0f; o1 = 0.0f; o2 = 0.0f; o3 = 0.0f; o4 = 0.0f; }
     o0 = f16tof32(f32tof16(o0)); o1 = f16tof32(f32tof16(o1)); o2 = f16tof32(f32tof16(o2));
     o3 = f16tof32(f32tof16(o3)); o4 = f16tof32(f32tof16(o4));
-    float m = max(max(max(max(max(o0, 0.0f), o1), o2), o3), o4);
+    float m = max(max(max(max(o0, o1), o2), o3), o4);
     float e0 = exp2((o0 - m) * 1.442695022e+00f);
     float e1 = exp2((o1 - m) * 1.442695022e+00f);
     float e2 = exp2((o2 - m) * 1.442695022e+00f);
@@ -625,11 +625,11 @@ void mlfi_4k_pass188(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, 
     float e4 = exp2((o4 - m) * 1.442695022e+00f);
     float inv = 1.0f / (e0 + e1 + e2 + e3 + e4);
     bool clip = (px > 959u);
-    uint h0 = f32tof16(clip ? 0.0f : f16tof32(f32tof16(inv * e0)));
-    uint h1 = f32tof16(clip ? 0.0f : f16tof32(f32tof16(inv * e1)));
-    uint h2 = f32tof16(clip ? 0.0f : f16tof32(f32tof16(inv * e2)));
-    uint h3 = f32tof16(clip ? 0.0f : f16tof32(f32tof16(inv * e3)));
-    uint h4 = f32tof16(clip ? 0.0f : f16tof32(f32tof16(inv * e4)));
+    uint h0 = clip ? 0u : f32tof16(inv * e0);
+    uint h1 = clip ? 0u : f32tof16(inv * e1);
+    uint h2 = clip ? 0u : f32tof16(inv * e2);
+    uint h3 = clip ? 0u : f32tof16(inv * e3);
+    uint h4 = clip ? 0u : f32tof16(inv * e4);
     uint outOff = 11544u * (gy + 1u) + px * 12u + 12u + (gz << 5u);
     ScratchBuffer.Store3(outOff, uint3(h0 | (h1 << 16u), h2 | (h3 << 16u), h4));
 }

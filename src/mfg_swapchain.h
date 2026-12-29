@@ -42,5 +42,6 @@ namespace mfg {
 #include "mfg_real_present.h"
 #include "mfg_direct_swapchain.h"
 #include "mfg_dispatch.h"
+#include "mfg_trace_capture.h"
 
 } // namespace mfg

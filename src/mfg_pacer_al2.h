@@ -607,8 +607,10 @@ static uint32_t handleAmdPacerHookImpl(
 
         // Asymmetric per-frame slew-rate limiter (+1.5% slowdown / -4.0% speedup per frame):
         // resists single-frame upward spikes while unwinding promptly when scene load drops.
+        // Skip slew-clamping during the first 2 cold-start frames (pacerRingCount < 3) so stepT snaps
+        // immediately to the real base cadence instead of crawling up from goalStepT for ~10 bursts.
         int64_t stepT = rawStepT;
-        if (g_mfg.pacerPrevAdaptStepT > 0) {
+        if (g_mfg.pacerPrevAdaptStepT > 0 && g_mfg.pacerRingCount >= 3) {
             const int64_t maxUpDelta   = std::max<int64_t>(1, (g_mfg.pacerPrevAdaptStepT * 15LL) / 1000LL);
             const int64_t maxDownDelta = std::max<int64_t>(1, (g_mfg.pacerPrevAdaptStepT * 40LL) / 1000LL);
             stepT = std::clamp(rawStepT, g_mfg.pacerPrevAdaptStepT - maxDownDelta, g_mfg.pacerPrevAdaptStepT + maxUpDelta);
