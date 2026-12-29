@@ -37,6 +37,9 @@
 - **12 Temalı `[Home]` Menüsü:** Oyun kapanmadan tüm FG, QueueCut, RDNA 2 profil ve (kuruluysa) **NoExcuse-SR** ayarlarını canlı değiştirebilirsiniz.
 - **İsteğe Bağlı OptiScaler v10+ Desteği:** Bağımsız kurulumda OptiScaler gerekmez; sadece DLSS veya eski FSR 3.0 destekli oyunlarda OptiScaler v10+ eklentisi (`[Insert]` → `PLUGINS → NoExcuse-FG`) olarak kullanılabilir.
 
+> [!TIP]
+> **OptiScaler v10+ ile kullanıyorsanız:** Oyun içi ayarlardan **FSR Frame Generation** yerine **DLSS Frame Generation** (`FGInput = DLSSG` → `FGOutput = FSRFG`, `Provider = NoExcuse-FG`) seçmeniz önerilir. Bu yol OptiScaler'ın FSR-input kaynaklı HUD bozulmalarını ve Anti-Lag 2 / Reflex pacing çakışmalarını önleyerek temiz HUDless ve akıcı kare zamanlaması sağlar.
+
 ### RDNA 2 (`RX 6000`) Canlı Hız Profilleri
 RDNA 3 ve RDNA 4 kartlar otomatik **`NATIVE`** modunda çalışır. **RDNA 2** kartlarda `[Home]` menüsünden **oyunu kapatmadan** 5 profil arasında geçiş yapabilirsiniz:
 
