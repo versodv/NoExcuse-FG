@@ -52,18 +52,19 @@ jobs:
         run: |
           .\scripts\build.ps1 -DxcPath "$env:DXC_PATH" -MingwBin "$env:MINGW_BIN"
 
-      - name: Compile DX12 SwapChain & Cross-Engine Stress verification harnesses
+      - name: Compile DX12 Bench, OptiScaler DLSSG & Cross-Engine Stress verification harnesses
         shell: pwsh
         run: |
           $env:PATH = "$env:MINGW_BIN;" + $env:PATH
-          g++ -O2 -std=c++17 -Isrc -Ibuild\generated -Ithird_party\ffx_sdk tests\test_mfg_swapchain.cpp -ld3d12 -ldxgi -luser32 -lgdi32 -ladvapi32 -static -static-libgcc -static-libstdc++ -o build\test_mfg_swapchain.exe
+          g++ -O2 -std=c++17 -Isrc -Ibuild\generated -Ithird_party\ffx_sdk tests\bench_proc3d.cpp -ld3d12 -ldxgi -ld3dcompiler -luser32 -lgdi32 -lkernel32 -lole32 -static -static-libgcc -static-libstdc++ -o build\bench_proc3d.exe
+          g++ -O2 -std=c++17 -Isrc -Ibuild\generated -Ithird_party\ffx_sdk tests\test_optiscaler_dlssg.cpp -ld3d12 -ldxgi -luser32 -lgdi32 -lkernel32 -lole32 -static -static-libgcc -static-libstdc++ -o build\test_optiscaler_dlssg.exe
           g++ -O2 -std=c++17 -Isrc -Ibuild\generated -Ithird_party\ffx_sdk tests\test_cross_engine_stress.cpp -ld3d12 -ldxgi -luser32 -lgdi32 -lkernel32 -lole32 -static -static-libgcc -static-libstdc++ -o build\test_cross_engine_stress.exe
 
       - name: Audit binary DLL imports (zero MinGW/pthread runtime dependencies)
         shell: pwsh
         run: |
           $objdump = Join-Path $env:MINGW_BIN "objdump.exe"
-          $bins = @((Get-Item "dist\amd_fidelityfx_framegeneration_dx12.dll")) + @(Get-ChildItem "dist\tools_bin\*.exe") + @((Get-Item "build\test_mfg_swapchain.exe"), (Get-Item "build\test_cross_engine_stress.exe"))
+          $bins = @((Get-Item "dist\amd_fidelityfx_framegeneration_dx12.dll")) + @(Get-ChildItem "dist\tools_bin\*.exe") + @((Get-Item "build\bench_proc3d.exe"), (Get-Item "build\test_optiscaler_dlssg.exe"), (Get-Item "build\test_cross_engine_stress.exe"))
           foreach ($b in $bins) {
             $deps = (& $objdump -p $b.FullName | Select-String "DLL Name:") -replace '^\s*DLL Name:\s*', '' | ForEach-Object { $_.Trim() }
             Write-Host ("{0,-42} -> {1}" -f $b.Name, ($deps -join ", "))

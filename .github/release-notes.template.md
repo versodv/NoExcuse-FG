@@ -1,7 +1,7 @@
-# NoExcuse-FG __TAG__ (Pre-Release) — OptiScaler DLSSG Flag/Camera Fixes, Ghosting Revert & Diablo IV VFX Fix (#16), PoE 2 Halo (#11)
+# NoExcuse-FG __TAG__ — OptiScaler DLSSG Fixes & Ghosting Revert (#16), PoE 2 2× Depth/Halo Guard (#11), RDNA 2/3 INT8 & Speedups
 
 > [!IMPORTANT]
-> **One-Time RDNA 2 Shader Pack Refresh:** Because the `v1.7.3` previews upgrade the RDNA 2 INT8 shader pack format (`R2I9` / `R2S3`) with higher quantization precision and GPU optimizations, `install_game.bat` / `setup_shaders.bat` will automatically refresh your local `%LOCALAPPDATA%\RDNA3-MLFG\` shader packs once (~15 seconds).
+> **One-Time RDNA 2 Shader Pack Refresh:** Because `v1.7.3` upgrades the RDNA 2 INT8 shader pack format (`R2I9` / `R2S3`) with higher quantization precision and GPU optimizations, `install_game.bat` / `setup_shaders.bat` will automatically refresh your local `%LOCALAPPDATA%\RDNA3-MLFG\` shader packs once (~15 seconds) when upgrading from `v1.7.2` or earlier (users already on `v1.7.3-preview.1–3` reuse their existing packs automatically).
 
 ## What's New in __TAG__ (vs `v1.7.2`)
 
@@ -38,8 +38,10 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Toolchain & Binary Audit | DXC `1.8.2502.8` shader compilation + `objdump -p` zero-MinGW audit (10/10 binaries) | **CI AUDIT PASS** |
-| Unit & Regression Tests | `dlssg_bridge` flags/format/camera-basis checks (25/25) + Cross-Engine Stress Suite (52 scenarios incl. Case 49/50/52) | **UPDATED FOR __TAG__** |
+| Toolchain & Binary Audit | DXC `1.8.2502.8` shader compilation + `objdump -p` zero-MinGW audit (10/10 binaries) | **PASS (10/10)** |
+| Procedural 1440p 3D Quality | RDNA 3 Native `4×` (`PSNR 33.94 dB`, `SSIM 0.9475`) & RDNA 2 `FAST 2×` (`PSNR 33.24 dB`, `SSIM 0.9395`) | **PASS (`devRem=0`)** |
+| MPI Sintel Ground-Truth Replay | RDNA 2 `FAST` (`alley_2`: `AvgPSNR 33.32 dB`, `AvgSSIM 0.9533`) | **PASS (`devRem=0`)** |
+| Cross-Engine & OptiScaler Suites | Cross-Engine Stress (**52/52** scenarios incl. #11/#16/#7) + OptiScaler Plugin v3 / DLSSG Bridge | **PASS (52/52 + ALL)** |
 
 </details>
 
