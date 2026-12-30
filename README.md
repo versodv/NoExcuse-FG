@@ -157,6 +157,10 @@ NoExcuse-FG works under Linux/Proton (`vkd3d-proton` + Mesa RADV) via manual mod
    ```bash
    DXIL_SPIRV_CONFIG=wmma_rdna3_workaround %command%
    ```
+4. **RDNA 2 GPUs (RX 6000):** Build the local shader packs natively, without Wine (needs `g++` and `curl`), then copy the `rdna2_*.bin` files next to `fsr402_core.dll`:
+   ```bash
+   scripts/setup_shaders.sh /path/to/official/amd_fidelityfx_framegeneration_dx12.dll ./packs
+   ```
 
 ---
 
