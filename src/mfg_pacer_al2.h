@@ -945,6 +945,8 @@ enum class Al2Source : int {
     DirectFallback  = 3
 };
 
+static bool isNativeAmdAntiLag2Ext(void* pExt, char* outModName = nullptr, size_t outModCap = 0);
+
 static void* acquireDirectAmdAntiLag2Ext() {
     if (g_mfg.al2DirectMarkFailed) return nullptr;
     ID3D12Device* dev = g_mfg.presentDev;
@@ -980,6 +982,15 @@ static void* acquireDirectAmdAntiLag2Ext() {
         }
     }
     if (SUCCEEDED(hrExt) && ext) {
+        char modName[64] = {};
+        if (!isNativeAmdAntiLag2Ext(ext, modName, sizeof(modName))) {
+            if (g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: Rejecting non-native direct IAmdExtAntiLagApi (%p mod=%s) — never caching proxy AL2 pointer\n",
+                    ext, modName[0] ? modName : "unknown");
+            }
+            ((IUnknown*)ext)->Release();
+            return nullptr;
+        }
         g_mfg.al2DirectExt = ext;
         if (g_mfg.log) {
             g_mfg.log("[RDNA-MLFG] MFG: Acquired direct IAmdExtAntiLagApi (%p) from amdxc64.dll -> fallback Delag keepalive armed (al2Tags unchanged until PrivateData active)\n", ext);
@@ -992,7 +1003,7 @@ static void* acquireDirectAmdAntiLag2Ext() {
     return nullptr;
 }
 
-static bool isNativeAmdAntiLag2Ext(void* pExt, char* outModName = nullptr, size_t outModCap = 0) {
+static bool isNativeAmdAntiLag2Ext(void* pExt, char* outModName, size_t outModCap) {
     if (outModName && outModCap > 0) outModName[0] = '\0';
     if (!pExt) return false;
     void** vt = *(void***)pExt;
@@ -1030,8 +1041,9 @@ static bool isUsableAmdAntiLag2Ext(void* pExt, bool* outIsNative = nullptr, char
            ((*(void***)pExt)[3] != nullptr);
 }
 
-static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nullptr, bool allowDirectFallback = true) {
+static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nullptr, bool allowDirectFallback = true, bool* outIsNative = nullptr) {
     if (outSource) *outSource = Al2Source::None;
+    if (outIsNative) *outIsNative = false;
     if (!sc) return nullptr;
     const uint64_t nowTick = GetTickCount64();
     const bool negCached = (sc == g_mfg.al2NegCachedSc && (nowTick - g_mfg.al2NegProbeTick) < 1000ULL);
@@ -1050,12 +1062,14 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
                 if (!sTeleNotified.exchange(true, std::memory_order_relaxed)) {
                     g_mfg.tele.onAntiLag2Detected();
                     if (!isNative && g_mfg.log) {
-                        g_mfg.log("[RDNA-MLFG] MFG: Using OptiScaler-hooked Anti-Lag 2 interface on realSC (ext=%p mod=%s)\n",
+                        g_mfg.log("[RDNA-MLFG] MFG: Using OptiScaler-hooked Anti-Lag 2 interface on realSC (ext=%p mod=%s, uncached & no QC vtable hook)\n",
                             pExt, modName[0] ? modName : "unknown");
                     }
                 }
                 if (outSource) *outSource = Al2Source::RealScPrivData;
-                g_mfg.qc.attachExt(pExt, true);
+                if (outIsNative) *outIsNative = isNative;
+                if (isNative) g_mfg.qc.attachExt(pExt, true);
+                else          g_mfg.qc.notifyExternalAl2State(true);
                 return pExt;
             }
             g_mfg.qc.notifyExternalAl2State(true);
@@ -1084,12 +1098,15 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
                     if (!sLoggedPxy.exchange(true, std::memory_order_relaxed)) {
                         g_mfg.tele.onAntiLag2Detected();
                         if (g_mfg.log) {
-                            g_mfg.log("[RDNA-MLFG] MFG: Detected AMD Anti-Lag 2 PrivateData on proxySC (ctx=%p mod=%s)!\n",
-                                pdata.pCtx, modName[0] ? modName : "amdxc64.dll");
+                            g_mfg.log("[RDNA-MLFG] MFG: Detected AMD Anti-Lag 2 PrivateData on proxySC (ctx=%p mod=%s%s)!\n",
+                                pdata.pCtx, modName[0] ? modName : "amdxc64.dll",
+                                isNative ? "" : ", uncached & no QC vtable hook");
                         }
                     }
                     if (outSource) *outSource = Al2Source::ProxyScPrivData;
-                    g_mfg.qc.attachExt(pExt, true);
+                    if (outIsNative) *outIsNative = isNative;
+                    if (isNative) g_mfg.qc.attachExt(pExt, true);
+                    else          g_mfg.qc.notifyExternalAl2State(true);
                     return pExt;
                 }
                 g_mfg.qc.notifyExternalAl2State(true);
@@ -1126,7 +1143,9 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
                     }
                 }
                 if (outSource) *outSource = Al2Source::DirectFallback;
-                g_mfg.qc.attachExt(directExt, false);
+                if (outIsNative) *outIsNative = isNative;
+                if (isNative) g_mfg.qc.attachExt(directExt, false);
+                else          g_mfg.qc.notifyExternalAl2State(true);
                 return directExt;
             }
             static std::atomic<bool> sLoggedNonNativeDir{false};

@@ -30,6 +30,7 @@
 #include "noexcuse_qc.h"
 #include "mfg_pass190_shaders.h"
 #include "dlssg_bridge.h"
+#include "optiscaler_plugin.h"
 
 struct FfxCreateSCForHwnd {
     ffxCreateContextDescHeader       header;
@@ -7053,6 +7054,253 @@ static int case_diablo4_static_camera_vfx_projectile_and_cursor_3x() {
     return (SUCCEEDED(devRem) && vfxOk && curOk && flow3dOk) ? 0 : 52;
 }
 
+// =========================================================================
+// CASE 53: Intel Arc XMX (ForceVulkanXMX=1) DX12<->Vulkan Timeline Handoff
+//          Verifies 31-pass FP8 island [156..186] in 1 Vulkan CoopMat CB,
+//          75% Neural Scale, 4X MFG, and mid-stream reset with zero GPU hang.
+// =========================================================================
+static int case_intel_xmx_vulkan_handoff_4x_and_reset() {
+    writeIni("[Settings]\nFrameGenMode=4\nAutoVrrCap=2\nForceVulkanXMX=1\nNeuralScale=75\n");
+    const uint32_t W = 1920, H = 1080;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    g_capturedOut0 = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    std::vector<uint8_t> bb(W * H * 4, 175);
+    bool presentFailed = false;
+    for (int f = 1; f <= 16; ++f) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        if (f == 13) { g_cbForceReset = false; g_captureNextNonResetOut0 = true; }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, (f == 1 || f == 9));
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(8);
+    }
+    env.waitQueue(env.cq);
+    bool nonBlack = false;
+    if (!g_captureNextNonResetOut0) {
+        auto rb = env.readbackTex(g_capturedOut0, D3D12_RESOURCE_STATE_COPY_SOURCE, 4);
+        size_t o = ((size_t)(H / 2) * W + (W / 2)) * 4;
+        nonBlack = (rb[o+0] > 40 && rb[o+1] > 40 && rb[o+2] > 40);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_capturedOut0->Release(); g_capturedOut0 = nullptr;
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    if (log.find("ForceVulkanXMX=1 requested but Vulkan CoopMat probe failed") != std::string::npos) {
+        printf("[CASE53 intel_xmx_vulkan_handoff_4x_and_reset] SKIP (Vulkan CoopMat unavailable on host GPU) devRem=0x%08lX\n",
+               (unsigned long)devRem);
+        return (presentFailed || FAILED(devRem)) ? 53 : 0;
+    }
+    const bool hasBridge  = (log.find("INTEL-XMX: Vulkan bridge READY") != std::string::npos);
+    const bool hasHandoff = (log.find("INTEL-XMX: First DX12<->Vulkan timeline handoff ACTIVE (31 passes in 1 Vulkan CB") != std::string::npos);
+    const bool hasLabel   = (log.find("Backend=INTEL ARC [XMX-SCALE75]") != std::string::npos);
+    printf("[CASE53 intel_xmx_vulkan_handoff_4x_and_reset] bridge=%d handoff31=%d label75=%d captured=%d nonBlack=%d devRem=0x%08lX\n",
+           hasBridge ? 1 : 0, hasHandoff ? 1 : 0, hasLabel ? 1 : 0,
+           !g_captureNextNonResetOut0 ? 1 : 0, nonBlack ? 1 : 0, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || !nonBlack || !hasBridge || !hasHandoff || !hasLabel) ? 53 : 0;
+}
+
+// =========================================================================
+// CASE 54: OptiScaler v10+ AntiLag2::deinit UAF & SaveSettings Spam Guard
+//   1) Proves OptiPlugin drawTab emits ZERO SaveSettings/INI writes when idle,
+//      when a widget returns true without changing its value, or mid-slider drag,
+//      and writes exactly once on ItemDeactivatedAfterEdit and on Save Settings click.
+//   2) Proves non-native (OptiScaler-hooked) AL2 PrivateData is NEVER cached or
+//      vtable-patched by NoExcuse-QC, and freeing its backing memory page
+//      (VirtualFree -> simulating AntiLag2::deinit -> LatencyFleX switch) +
+//      toggling FG OFF->ON causes zero Access Violation (0xC0000005).
+// =========================================================================
+static std::atomic<int> g_c54FakeAl2Calls{0};
+static HRESULT STDMETHODCALLTYPE c54FakeAl2Update(void*, void*) {
+    g_c54FakeAl2Calls.fetch_add(1, std::memory_order_relaxed);
+    return S_OK;
+}
+struct C54MockOptiState {
+    OptiDrawTabFn drawFn = nullptr;
+    void* drawUser = nullptr;
+    int saveCalls = 0;
+    int phase = 0; // 0=idle, 1=buggyNoopCombo, 2=sliderDrag, 3=sliderRelease, 4=clickSave
+    int dragVal = 60;
+    bool lastWasBaseCap = false;
+};
+static C54MockOptiState g_c54Opti{};
+static bool c54RegisterTab(OptiPlugin*, const char*, const char*, OptiDrawTabFn draw, void* user) {
+    g_c54Opti.drawFn = draw; g_c54Opti.drawUser = user; return true;
+}
+static void c54NoopStr(const char*) {}
+static void c54NoopVoid(void) {}
+static void c54NoopBool(bool) {}
+static void c54NoopCol(float, float, float, float, const char*) {}
+static bool c54IsMenuOpen(void) { return true; }
+static bool c54ItemDeactivated(void) {
+    return (g_c54Opti.phase == 3 && g_c54Opti.lastWasBaseCap);
+}
+static bool c54Button(const char* label) {
+    g_c54Opti.lastWasBaseCap = false;
+    return (g_c54Opti.phase == 4 && label && strstr(label, "Save Settings") != nullptr);
+}
+static bool c54Checkbox(const char*, bool*) {
+    g_c54Opti.lastWasBaseCap = false;
+    return (g_c54Opti.phase == 1); // returns true WITHOUT changing *value
+}
+static bool c54SliderInt(const char* label, int32_t* val, int32_t, int32_t, const char*) {
+    const bool isBase = (label && strstr(label, "Base FPS Cap") != nullptr);
+    g_c54Opti.lastWasBaseCap = isBase;
+    if (isBase && g_c54Opti.phase == 2 && val) {
+        g_c54Opti.dragVal += 5;
+        *val = g_c54Opti.dragVal;
+        return true;
+    }
+    return false;
+}
+static bool c54Combo(const char*, int32_t*, const char* const*, int32_t, const bool*) {
+    g_c54Opti.lastWasBaseCap = false;
+    return (g_c54Opti.phase == 1); // returns true WITHOUT changing *current
+}
+static bool c54GetBool(OptiPlugin*, const char*, bool def) { return def; }
+static int32_t c54GetInt(OptiPlugin*, const char*, int32_t def) { return def; }
+static void c54SetBool(OptiPlugin*, const char*, bool) {}
+static void c54SetInt(OptiPlugin*, const char*, int32_t) {}
+static bool c54SaveSettings(OptiPlugin*) { g_c54Opti.saveCalls++; return true; }
+static void c54Log(OptiPlugin*, OptiLogLevel, const char*) {}
+static bool c54RegProvider(OptiPlugin*, const char*, OptiProviderKind, OptiGetProcFn, void*) { return true; }
+
+static int case_optiscaler_al2_uaf_and_savesettings_spam() {
+    writeIni("[Settings]\nFrameGenMode=4\nAutoVrrCap=2\nQueueCut=Auto\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    auto pOptiInit = (PFN_OptiPluginInit)GetProcAddress(g_api.h, "OptiPluginInit");
+    if (!pOptiInit) { printf("[CASE54] OptiPluginInit export missing!\n"); return 54; }
+
+    g_c54Opti = {};
+    OptiPluginApi api{};
+    api.size = sizeof(OptiPluginApi);
+    api.version = OPTI_PLUGIN_API_VERSION;
+    api.RegisterTab = c54RegisterTab;
+    api.Section = c54NoopStr;
+    api.Separator = c54NoopVoid;
+    api.SameLine = c54NoopVoid;
+    api.Spacing = c54NoopVoid;
+    api.Disabled = c54NoopBool;
+    api.ItemTooltip = c54NoopStr;
+    api.ItemDeactivatedAfterEdit = c54ItemDeactivated;
+    api.Text = c54NoopStr;
+    api.TextDisabled = c54NoopStr;
+    api.TextColored = c54NoopCol;
+    api.Button = c54Button;
+    api.Checkbox = c54Checkbox;
+    api.SliderInt = c54SliderInt;
+    api.Combo = c54Combo;
+    api.IsMenuOpen = c54IsMenuOpen;
+    api.GetBool = c54GetBool;
+    api.GetInt = c54GetInt;
+    api.SetBool = c54SetBool;
+    api.SetInt = c54SetInt;
+    api.SaveSettings = c54SaveSettings;
+    api.Log = c54Log;
+    api.RegisterProvider = c54RegProvider;
+
+    OptiPlugin* fakePlugin = reinterpret_cast<OptiPlugin*>(0x12345678);
+    if (!pOptiInit(&api, fakePlugin) || !g_c54Opti.drawFn) {
+        printf("[CASE54] OptiPluginInit failed!\n");
+        return 54;
+    }
+
+    // 1) SaveSettings spam guard checks
+    g_c54Opti.phase = 0;
+    for (int i = 0; i < 60; ++i) g_c54Opti.drawFn(g_c54Opti.drawUser);
+    const int savesAfterIdle = g_c54Opti.saveCalls;
+
+    g_c54Opti.phase = 1; // buggy widget returning true with no value change
+    for (int i = 0; i < 10; ++i) g_c54Opti.drawFn(g_c54Opti.drawUser);
+    const int savesAfterNoop = g_c54Opti.saveCalls;
+
+    g_c54Opti.phase = 2; // slider drag (ItemDeactivatedAfterEdit = false)
+    for (int i = 0; i < 5; ++i) g_c54Opti.drawFn(g_c54Opti.drawUser);
+    const int savesDuringDrag = g_c54Opti.saveCalls;
+
+    g_c54Opti.phase = 3; // slider released (ItemDeactivatedAfterEdit = true)
+    g_c54Opti.drawFn(g_c54Opti.drawUser);
+    const int savesAfterRelease = g_c54Opti.saveCalls;
+
+    g_c54Opti.phase = 4; // explicit Save Settings button click
+    g_c54Opti.drawFn(g_c54Opti.drawUser);
+    const int savesAfterClick = g_c54Opti.saveCalls;
+
+    // 2) Non-native AL2 deinit UAF guard check
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    std::vector<uint8_t> bb(W * H * 4, 150);
+
+    // Allocate fake non-native AL2 object & context on its own VirtualAlloc page so VirtualFree triggers instant AV on any UAF
+    struct FakeAl2Page {
+        void* vt[8];
+        void* objVtPtr;
+        void* ctxExtPtr;
+    };
+    auto* page = (FakeAl2Page*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    memset(page, 0, sizeof(FakeAl2Page));
+    page->vt[3] = reinterpret_cast<void*>(&c54FakeAl2Update);
+    page->objVtPtr = page->vt;
+    page->ctxExtPtr = &page->objVtPtr;
+
+    static const GUID kAl2Guid = { 0x5083AE5B, 0x8070, 0x4FCA, { 0x8E, 0xE5, 0x35, 0x82, 0xDD, 0x36, 0x7D, 0x13 } };
+    struct Al2Pd { void* pCtx; uint8_t enabled; uint8_t pad[7]; };
+    Al2Pd pd{}; pd.pCtx = &page->ctxExtPtr; pd.enabled = 1;
+    ffxSC->SetPrivateData(kAl2Guid, sizeof(pd), &pd);
+    g_c54FakeAl2Calls.store(0, std::memory_order_relaxed);
+
+    bool presentFailed = false;
+    bool vtUnpatched = true;
+    for (int f = 1; f <= 18; ++f) {
+        if (f == 9) {
+            // Verify NoExcuse-QC NEVER patched vt[3] of the non-native proxy before freeing it!
+            vtUnpatched = (page->vt[3] == reinterpret_cast<void*>(&c54FakeAl2Update));
+            // Simulate OptiScaler AntiLag2::deinit -> LatencyFleX switch: clear PrivateData & unmap page!
+            Al2Pd offPd{}; offPd.pCtx = nullptr; offPd.enabled = 0;
+            ffxSC->SetPrivateData(kAl2Guid, sizeof(offPd), &offPd);
+            VirtualFree(page, 0, MEM_RELEASE);
+            page = nullptr;
+        }
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        const bool fgOn = !(f >= 9 && f <= 11); // FG OFF for 3 frames then FG ON
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = fgOn;
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        if (fgOn) dispatchPrep(env, f, W, H, d, mv, W, H, (f == 1 || f == 12));
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(8);
+    }
+    env.waitQueue(env.cq);
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+    if (page) VirtualFree(page, 0, MEM_RELEASE);
+
+    const bool savesOk = (savesAfterIdle == 0 && savesAfterNoop == 0 && savesDuringDrag == 0 &&
+                          savesAfterRelease == 1 && savesAfterClick == 2);
+    printf("[CASE54 optiscaler_al2_uaf_and_savesettings_spam] saves=%d/%d/%d/%d/%d vtUnpatched=%d fakeAl2Calls=%d devRem=0x%08lX\n",
+           savesAfterIdle, savesAfterNoop, savesDuringDrag, savesAfterRelease, savesAfterClick,
+           vtUnpatched ? 1 : 0, g_c54FakeAl2Calls.load(), (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || !savesOk || !vtUnpatched) ? 54 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -7133,6 +7381,8 @@ int main(int argc, char** argv) {
         if (strcmp(c, "tonemap_mismatch_hudless_autodetach_2x") == 0) return case_tonemap_mismatch_hudless_autodetach_2x();
         if (strcmp(c, "poe2_2x_fused_depth_haloguard_isometric") == 0) return case_poe2_2x_fused_depth_haloguard_isometric();
         if (strcmp(c, "diablo4_static_camera_vfx_projectile_and_cursor_3x") == 0) return case_diablo4_static_camera_vfx_projectile_and_cursor_3x();
+        if (strcmp(c, "intel_xmx_vulkan_handoff_4x_and_reset") == 0) return case_intel_xmx_vulkan_handoff_4x_and_reset();
+        if (strcmp(c, "optiscaler_al2_uaf_and_savesettings_spam") == 0) return case_optiscaler_al2_uaf_and_savesettings_spam();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -7191,9 +7441,11 @@ int main(int argc, char** argv) {
         "dlssg_bridge_inverted_infinite_depth_and_basis",
         "tonemap_mismatch_hudless_autodetach_2x",
         "poe2_2x_fused_depth_haloguard_isometric",
-        "diablo4_static_camera_vfx_projectile_and_cursor_3x"
+        "diablo4_static_camera_vfx_projectile_and_cursor_3x",
+        "intel_xmx_vulkan_handoff_4x_and_reset",
+        "optiscaler_al2_uaf_and_savesettings_spam"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (52 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (54 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

@@ -1,11 +1,6 @@
 # NoExcuse-FG
 
-> [!NOTE]
-> **Solo Student Developer & Next Project (`NoExcuse-RR`):** The NoExcuse ecosystem is built and maintained by a single student developer in my spare time. I'm currently planning to start **NoExcuse-RR** (bringing neural **Ray Regeneration** to RDNA GPUs). If NoExcuse-FG has been useful to you and you'd like to help fund hardware/testing and keep development going, supporting via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** truly makes a difference — thank you!
-
-> **NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · **NoExcuse-FG (Auto / 2×–6× Frame Gen)** · [NoExcuse-SR (FSR4+ / FSR4−)](https://github.com/versodv/noexcuse-sr) · [NoExcuse-QC (QueueCut)](https://github.com/versodv/NoExcuse-QC) · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
-
-**FSR 4 ML Frame Generation (`Adaptive 1.0×–6.0×` & `2×–6×`) for AMD RDNA 4, RDNA 3, and RDNA 2 — No OptiScaler Required**
+**FSR 4 ML Frame Generation (`Adaptive 1.0×–6.0×` & `2×–6×`) for AMD RDNA 4, RDNA 3 / 3.5, and RDNA 2 — No OptiScaler Required**
 
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-fg?label=Latest%20Release&color=c266fa)](https://github.com/versodv/noexcuse-fg/releases/latest)
 [![CI Build & Audit](https://img.shields.io/github/actions/workflow/status/versodv/noexcuse-fg/ci.yml?label=CI%20Build%20%26%20Audit)](https://github.com/versodv/noexcuse-fg/actions/workflows/ci.yml)
@@ -14,22 +9,17 @@
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Support-EA4AAA?logo=github-sponsors&logoColor=white)](https://github.com/sponsors/versodv)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/umutcancil)
 
-> [!IMPORTANT]
-> **License (Source-Available — All Rights Reserved):** Building from source for your own **personal use is allowed**. Redistributing the source code, modified versions, or compiled binaries is **prohibited**. See [LICENSE](LICENSE) for full terms.
+**NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · **NoExcuse-FG (Auto / 2×–6× Frame Gen)** · [NoExcuse-SR (FSR4+ / FSR4−)](https://github.com/versodv/noexcuse-sr) · [NoExcuse-QC (QueueCut)](https://github.com/versodv/NoExcuse-QC) · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
+
+> **Solo Student Developer & Next Project (`NoExcuse-RR`):** Built and maintained by a single student developer in my spare time. I'm currently planning to start **NoExcuse-RR** (bringing neural **Ray Regeneration** to RDNA GPUs). If NoExcuse-FG has been useful to you and you'd like to help fund hardware/testing, supporting via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** truly makes a difference — thank you!
+
+---
 
 **NoExcuse-FG** brings AMD FSR 4.0.2 Machine-Learning Frame Generation, smooth **Fractional Adaptive (`1.0×–6.0×`)** and fixed **`2×–6×` Multi-Frame Generation**, and built-in **QueueCut** input-latency control to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean 12-theme in-game `[Home]` menu and one-click installer.
 
-> [!TIP]
-> **Always up to date:** See the latest features, fixes, and downloads on the **[Latest Release](https://github.com/versodv/noexcuse-fg/releases/latest)** page — or install & update all games in one click with **[NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher)**.
-
-> [!IMPORTANT]
-> **In-Game Setting Tip (e.g., *Cyberpunk 2077*):** Whenever a game lists **both** *FSR 3.1 Frame Generation* and *FSR 4 Frame Generation*, **always select FSR 3.1 Frame Generation**. NoExcuse-FG automatically upgrades it to full **FSR 4.0.2 MLFG + `Auto / 2×–6×` MFG** while keeping the game's clean `HUDLess` pipeline (zero HUD ghosting and faster GPU frame time).
-
 > [!CAUTION]
-> **Single-Player Games Only:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
-
-> [!NOTE]
-> **Future Official AMD MFG (`v2.0` Roadmap):** Once AMD releases an active native Multi-Frame Generation (MFG) backend for RX 9000 (RDNA 4), NoExcuse-FG plans to evaluate and port it to **RDNA 3 / 3.5 (RX 7000)** and **RDNA 2 (RX 6000)** via our existing local shader pipeline — while keeping **Fractional Adaptive FG**, **QueueCut**, **FSR 3.1 auto-upgrade**, and **HUD-FIX** on top.
+> **Single-Player Games Only & License:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.  
+> **Source-Available ([All Rights Reserved](LICENSE)):** Building from source for your own **personal use is allowed**; redistributing the source code, modified versions, or compiled binaries is **prohibited**.
 
 ---
 
@@ -63,6 +53,9 @@ Download **NoExcuse Launcher**, pick any detected game, check **NoExcuse-FG** (a
    - **Game setup:** Pick your game from Steam, Epic, GOG, Xbox, or any folder. Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
 3. **Play:** Launch your game, turn on **FSR 3.1 Frame Generation** in graphics settings, and press **`Home`** to control everything live.
 
+> [!TIP]
+> **In-Game Setting Tip (e.g., *Cyberpunk 2077*):** Whenever a game lists **both** *FSR 3.1 Frame Generation* and *FSR 4 Frame Generation*, **always select FSR 3.1 Frame Generation**. NoExcuse-FG automatically upgrades it to full **FSR 4.0.2 MLFG + `Auto / 2×–6×` MFG** while keeping the game's clean `HUDLess` pipeline (zero HUD ghosting and faster GPU frame time).
+
 ---
 
 ## Key Features
@@ -73,6 +66,9 @@ Download **NoExcuse Launcher**, pick any detected game, check **NoExcuse-FG** (a
 - **Built-In Low-Latency Control ([NoExcuse-QC / QueueCut](https://github.com/versodv/NoExcuse-QC)):** Cuts render-queue input lag automatically in DX12 games without native Anti-Lag 2, and steps aside with `0.00 ms` overhead whenever AMD Anti-Lag 2 is active.
 - **VRR, HDR & Built-In Tools:** Ready for FreeSync/VRR, HDR10/scRGB, a 1-line **`PageUp`** FPS/latency counter, **`F7`** benchmark recorder, and **`COLLECT LOG`** diagnostics.
 - **Standalone OR Optional OptiScaler v10+ Plugin:** Works completely standalone with zero extra tools, and also supports OptiScaler v10+ (`PLUGINS → NoExcuse-FG` tab) for DLSS-only or legacy FSR 3.0 games.
+
+> [!TIP]
+> **Using OptiScaler v10+?** Always select **DLSS Frame Generation** in-game (`FGInput = DLSSG` → `FGOutput = FSRFG`, `Provider = NoExcuse-FG`) rather than FSR Frame Generation input. This avoids OptiScaler FSR-input HUD artifacts and Anti-Lag 2 / Reflex pacing conflicts, giving clean HUDless passthrough and smooth frame pacing.
 
 ### RDNA 2 Live Speed Profiles (RX 6000)
 
@@ -134,9 +130,10 @@ On RDNA 2, switch between 5 profiles **live in-game** via the `[Home]` menu *(RD
 
 ---
 
-## Known Issues
+## Known Issues & Roadmap
 
 - **Ray-Traced Shadows (RT Shadows):** In games with Ray-Traced Shadows enabled (e.g., *Cyberpunk 2077* RT Psycho), moving or shifting RT shadows lack dedicated 3D motion vectors and can occasionally exhibit trailing or ghosting on generated frames.
+- **Future Official AMD MFG (`v2.0` Roadmap):** Once AMD releases an active native Multi-Frame Generation (MFG) backend for RX 9000 (RDNA 4), NoExcuse-FG plans to evaluate and port it to **RDNA 3 / 3.5 (RX 7000)** and **RDNA 2 (RX 6000)** via our existing local shader pipeline — while keeping **Fractional Adaptive FG**, **QueueCut**, **FSR 3.1 auto-upgrade**, and **HUD-FIX** on top.
 
 ---
 

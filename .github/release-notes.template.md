@@ -1,35 +1,20 @@
-# NoExcuse-FG __TAG__ — OptiScaler DLSSG Fixes & Ghosting Revert (#16), PoE 2 2× Depth/Halo Guard (#11), RDNA 2/3 INT8 & Speedups
+# NoExcuse-FG __TAG__ — Intel Arc XMX Phase 1 (Vulkan CoopMat Bridge) & OptiScaler v10+ Stability Fixes
 
-> [!IMPORTANT]
-> **One-Time RDNA 2 Shader Pack Refresh:** Because `v1.7.3` upgrades the RDNA 2 INT8 shader pack format (`R2I9` / `R2S3`) with higher quantization precision and GPU optimizations, `install_game.bat` / `setup_shaders.bat` will automatically refresh your local `%LOCALAPPDATA%\RDNA3-MLFG\` shader packs once (~15 seconds) when upgrading from `v1.7.2` or earlier (users already on `v1.7.3-preview.1–3` reuse their existing packs automatically).
+> [!NOTE]
+> **Pre-Release Preview (`__TAG__`):** This preview introduces **Intel Arc XMX Phase 1** hardware acceleration via a zero-static-dependency Vulkan `VK_KHR_cooperative_matrix` bridge alongside three **OptiScaler v10+** stability fixes. If you own a physical **Intel Arc** GPU (`Alchemist`, `Battlemage`, `Lunar Lake`, or `Panther Lake`), please test and share a **`COLLECT LOG`** bundle (`NoExcuse_Diag_*.zip`) so I can validate hardware behavior and prioritize Phase 2!
 
-## What's New in __TAG__ (vs `v1.7.2`)
+## What's New in __TAG__ (vs `v1.7.3`)
 
-### 1. OptiScaler DLSSG Bridge, `pass190_multi` Ghosting Revert & Diablo IV VFX Fix (#16)
-- **Fixed Scrambled AMD FFX `CreateContext` Flag Bits (`fgFlags`):** Corrected `NVSDK_NGX_D3D12_EvaluateFeature` to use official AMD `ffx_framegeneration.h` bit positions (`1<<1` `DISPLAY_RESOLUTION_MOTION_VECTORS`, `1<<2` `MOTION_VECTORS_JITTER_CANCELLATION`, `1<<3` `DEPTH_INVERTED`, `1<<4` `DEPTH_INFINITE`, `1<<5` `HIGH_DYNAMIC_RANGE`). Previously `HIGH_DYNAMIC_RANGE` was mapped to `1<<1` (`DISPLAY_RESOLUTION_MOTION_VECTORS`), causing upscaled HDR games like *Dead Space Remake* (`1080p → 4K`) to sample motion vectors at the wrong resolution and *AILA* to accidentally enable `JITTER_CANCELLATION`.
-- **Smart FlipMeter Static Dummy Camera Filter (`CameraBasisTracker`):** Rejects OptiScaler FlipMeter's static `Pos=(0,0,0)` placeholder camera basis (`Up=(0,0,1), Right=(0,1,0), Fwd=(1,0,0)`) while passing real world-space (`Pos != 0`) or live-rotating cameras, plus exact `DEPTH_INVERTED` / `DEPTH_INFINITE` (`FLT_MAX`) plane resolution and `DXGI_FORMAT_R24G8_TYPELESS` → `FFX_API_SURFACE_FORMAT_R32_UINT` mapping.
-- **Reverted `v1.7.2` Non-Depth `pass190_multi` Heuristics (`DepthAware=0`):** Restored clean `v1.7.1`-level character/arm motion quality on `DepthAware=0` (*Death Stranding Director's Cut*, *AILA*, etc.) by removing aggressive non-depth splat/flow overrides, `bleedHitF`, and `w4Eff` attenuation while keeping `wsSym`/`wfSym` symmetry and locking `DepthAware=1` / `FgGuard=1` rescues strictly to real depth cliffs.
-- **Diablo IV Low-FPS Skill Projectile / VFX Fix (`pass190_nohud_post`):** Protects flow-tracked 3D animations and bright/saturated VFX particles (`sat > 0.28, lum > 0.18`) from being snapped to base FPS (`rgb1`) by the static-camera 2D cursor filter, and adds emissive VFX protection to moving-camera ghost erasure while keeping sharp neutral 2D mouse cursor snap intact.
+### 1. Intel Arc XMX Support — Phase 1 (`GpuPath::INTEL_XMX`)
+- **Zero-Static-Dependency Vulkan `VK_KHR_cooperative_matrix` Bridge (`src/intel_xmx_bridge.h`):** Dynamically loads `vulkan-1.dll` at runtime (zero static Vulkan dependency; all 12 binaries pass `objdump -p` system-DLL-only audit). Shares DX12 `ScratchBuffer` + `InitializerBuffer` (lossless `FP8→FP16` unpack) over external VRAM handles with timeline `ID3D12Fence`↔`VkSemaphore` synchronization.
+- **Closed 31-Pass FP8 Island Handoff (`pass156..186`):** Executes the entire 31-pass FP8 neural island in a **single Vulkan command buffer** with automatic DX12 CL split/queue handoff (`src/intel_xmx_handoff.h`), supporting all three hardware tile shapes (`8×16×16` Alchemist/Battlemage, `8×8×16`, and `16×16×16`) generated locally via a pure-C++ SPIR-V 1.6 generator (`tools/gen_intel_xmx.cpp` + `tools/pack_intel_xmx.cpp` → `intel_xmx_shaders.bin`).
+- **Live Controls & Badges:** Adds `IntelXMX=Auto` + `ForceVulkanXMX=0` (`config/rdna3_mlfg.ini`), `INTEL ARC [XMX]` / `INTEL ARC [SM6.6]` badges in both the `[Home]` menu and OptiScaler v10+ plugin tab, live Neural Scale (`100% / 75% / 50%`), and automatic `NoExcuse-QC` low-latency support.
+- **Automatic Safe Fallback:** If Vulkan CoopMat is unavailable or disabled (`IntelXMX=0`), Intel GPUs seamlessly fall back to the Xe-tuned Pure-SM6.6 path.
 
-### 2. Path of Exile 2 Isometric Character Halo, 2× Fused Depth-Aware & Tonemap HUDLess Guard (#11)
-- **2× Fused Depth-Aware & Halo Guard (`wantFused2x`, Zero Extra VRAM):** Routes `2×` mode through the fused 1-dispatch adaptive pipeline (`synthCnt=1, extraCnt=0`) and enables `onPrepareDispatchDepth` at `2×` whenever `DepthAwareMfg=1`, `FgGuardMfg=1`, or `HUDLess=NO + AntiGhostMfg=1` is enabled (zero overhead when opt-in guards are OFF; `+0.47 dB` PSNR in 1440p 3D 2× benchmark).
-- **Isometric / 3rd-Person Depth-Aware Thresholds:** Tunes `applyDepthOcc` (`dzMax: 0.08–0.10`) and bidirectional `canFgRescue` (`fgLead`/`bgLead > 0.08`, `3.5 px` motion gate) so distant isometric camera-locked characters (*Path of Exile 2*, `Δlog2(z) ≈ 0.08–0.15`) are protected cleanly without 1st-person regressions.
-- **Tonemap / Post-Process Mismatch `AUTO-HUDLESS-GUARD`:** Automatically detaches incompatible `HUDLess` textures (such as OptiScaler Extended HUDFix capturing a pre-tonemap stage with `hiCnt >= 20/25`, `midCnt >= 22/25`, `meanDiff >= 0.045` during active motion) so `pass190` never silently falls back to 100% duplicate-frame bypass.
-
-### 3. RDNA 2 / RDNA 3 INT8 Quantization Precision & NaN Safety
-- **Dead-Channel Masking (`pass115` / `pass117` / `pass145`):** Masks unused channels `24..31` on RDNA 2 to match RDNA 3 and prevent garbage values from corrupting downstream quantization scales.
-- **Per-Plane Dynamic INT8 `pass186` & FP16 `pass145`:** Upgrades `pass186` to 16-channel per-plane dynamic INT8 with single-barrier LDS scales, and keeps `pass145` in FP16 on RDNA 2 `BALANCED` / `FAST` to avoid `±5.0` clipping before the optical-flow head.
-- **255-Level Offset-ReLU (`FN48-up` Stage 3, `pass178..184`):** Pre-folds biases on CPU and uses full 255-level unsigned Offset-ReLU quantization for sharper reconstruction.
-- **Zero-NaN Hardening:** Fixes all-negative Softmax `0/0` NaN in `pass188`, adds `pack_clamp_s8` + `isfinite` guards across RDNA 2 INT8 passes (including `gen176_int8`), and sanitizes RGB inputs in `pass0_scaled` / `pass152_scaled`.
-
-### 4. RDNA 2 `BALANCED` & `FAST` GPU Optimizations (Zero Quality Loss)
-- **Faster 4× Synthesis (`pass190_clean_m4` / `Depth`):** Eliminates live `splat0`/`splat1` VGPRs via `effS0`/`effS1` identity (`-4 VGPR`), packs `raw0`/`raw1` in `half3` with `curRgbH` reuse, raises the Softmax channel gate from `1e-4f` to `0.001f`, and branches uniformly on `antiGhost` (`-0.14` to `-0.17 ms` at 1440p 4× on RX 7800 XT; larger expected savings on physical RDNA 2).
-- **Faster `FAST 2×` Synthesis (`pass190_t50_clean`):** Adds a `WaveActiveAllTrue` fast path to skip redundant `Gather4` splat-validity taps plus `w03.y/x > 0.004f` guard (`~10%` faster `pass190`).
-- **RDNA 2 L1 I-Cache & LDS Improvements:** Converts `pass154` `dx=0..2` loops to `[loop]`, shrinking DXIL by **53.7%** (`32,056 B → 14,852 B`) to fit comfortably inside RDNA 2's 32 KB L1 I-cache, and converts `FN64` (`pass168..176`) LDS tiles to 0-bank-conflict `stride=33` `uint2` (`ds_read_b64`).
-- **Verified Visual Parity (1440p A/B):** `BALANCED 2×` is **bit-exact** (`0 / 3,686,400` pixel diff, `∞ dB`); `BALANCED 4×`, `FAST 2×`, and `FAST 4×` measure **`72.1–74.2 dB` PSNR** with `MaxDiff = 1/255` (±1 LSB).
-
-### 5. Adaptive FG Cold-Start EMA & Pacer Warmup Fix
-- Seeds the base frametime EMA on cold start and skips adaptive slew-clamping during the initial warmup frames, cutting Adaptive FG cold-start jitter by **48–62%** in synthetic stress verification (Case 39: `0.73 ms → 0.32 ms`).
+### 2. OptiScaler v10+ Stability & Compatibility Fixes
+- **Fixed `AntiLag2::deinit` Use-After-Free (`0xC0000005` @ `0xD510`):** When OptiScaler switches to LatencyFleX mid-game and frees its `dxgi.dll` Anti-Lag 2 proxy object, NoExcuse-FG no longer caches non-native AL2 pointers (`deferredBurst.al2Ext` / `al2DirectExt`) or patches their vtables in `NoExcuse-QC`. Deferred `G1..G4` sub-frames re-verify `GetPrivateData` live and clear AL2 state cleanly on `FG OFF`, `SwapChain` rebind, and `ResizeBuffers`.
+- **Blocked Spoofed FP8 WMMA Probe (`Fsr4GpuSupport = 1`):** Prevents OptiScaler's `Fsr4GpuSupport = 1` hook from tricking RDNA 3 / RDNA 2 GPUs (e.g. RX 7800 XT) into selecting `RDNA4 NATIVE [FP8]` and crashing the GPU on Windows. Known RDNA 3/3.5, RDNA 2, and non-AMD PCI IDs are safely routed to their native path while preserving Linux/Proton `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` and future RDNA 5+ IDs.
+- **Fixed OptiScaler Plugin Tab `SaveSettings` Spam:** Added real value-diff checks and `ItemDeactivatedAfterEdit()` handling for sliders in `drawOptiFgTab` so `rdna3_mlfg.ini` and `OptiScaler.ini` are written only once when an edit actually finishes (or when clicking **Save Settings**), eliminating per-frame `MFG: Settings saved` log spam.
 
 ---
 
@@ -38,10 +23,10 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Toolchain & Binary Audit | DXC `1.8.2502.8` shader compilation + `objdump -p` zero-MinGW audit (10/10 binaries) | **PASS (10/10)** |
-| Procedural 1440p 3D Quality | RDNA 3 Native `4×` (`PSNR 33.94 dB`, `SSIM 0.9475`) & RDNA 2 `FAST 2×` (`PSNR 33.24 dB`, `SSIM 0.9395`) | **PASS (`devRem=0`)** |
+| Toolchain & Binary Audit | DXC `1.8.2502.8` shader compilation + `objdump -p` zero-MinGW audit (12/12 binaries) | **PASS (12/12)** |
+| Procedural 1440p 3D Quality | RDNA 3 Native `4×` (`33.94 dB / 0.9475`), RDNA 2 `FAST 2×` (`33.24 dB / 0.9395`), Vulkan XMX `4×` (`33.94 dB / 0.9475`) | **PASS (`devRem=0`)** |
 | MPI Sintel Ground-Truth Replay | RDNA 2 `FAST` (`alley_2`: `AvgPSNR 33.32 dB`, `AvgSSIM 0.9533`) | **PASS (`devRem=0`)** |
-| Cross-Engine & OptiScaler Suites | Cross-Engine Stress (**52/52** scenarios incl. #11/#16/#7) + OptiScaler Plugin v3 / DLSSG Bridge | **PASS (52/52 + ALL)** |
+| Cross-Engine & OptiScaler Suites | Cross-Engine Stress (**54/54** incl. Case 53 `intel_xmx_vulkan_handoff` & Case 54 `optiscaler_al2_uaf_and_savesettings_spam`) + OptiScaler Plugin v3 / DLSSG Bridge | **PASS (54/54 + ALL)** |
 
 </details>
 

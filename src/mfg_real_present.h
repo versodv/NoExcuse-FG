@@ -229,6 +229,8 @@ static HRESULT handleRealPresent(
     //   - Else (synthesized G0 at t_0, or AL2=ON t_0=0.99): present bb0 (G0 with 0x0C) and swallow CASE 2!
     if (!directMode && ent.isGenerated && ent.isAdaptive && ent.totalFrames == 1 && g_mfg.presentQueue && sc4) {
         g_mfg.deferredBurst.active = false;
+        g_mfg.deferredBurst.al2Ext = nullptr;
+        g_mfg.deferredBurst.al2IsNonNative = false;
         if (ent.lastIsReal) {
             g_mfg.adaptSwallowNextCase2 = false;
             return S_OK;
@@ -281,6 +283,8 @@ static HRESULT handleRealPresent(
     if (!directMode && !ent.isGenerated && g_mfg.adaptSwallowNextCase2) {
         g_mfg.adaptSwallowNextCase2 = false;
         g_mfg.deferredBurst.active  = false;
+        g_mfg.deferredBurst.al2Ext  = nullptr;
+        g_mfg.deferredBurst.al2IsNonNative = false;
         const int64_t rawDelta = enterQpc.QuadPart - g_mfg.deferredBurst.tG0Qpc;
         const int64_t stepNow  = g_mfg.amdStepTicks.load(std::memory_order_acquire);
         if (rawDelta >= 0 && (stepNow <= 0 || rawDelta <= stepNow * 2LL)) {
@@ -445,7 +449,8 @@ static HRESULT handleRealPresent(
                 g0SigQpc = sq.QuadPart;
             }
             Al2Source al2Src = Al2Source::None;
-            void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true);
+            bool al2Native = false;
+            void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true, &al2Native);
             if (al2Ext && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
                 markAmdAntiLag2InterpolatedG0(al2Ext, al2Src);
             }
@@ -479,8 +484,9 @@ static HRESULT handleRealPresent(
                 db.call0Ms      = call0Ms;
                 db.g0PaceFv     = g0PaceFv;
                 db.g0SigQpc     = g0SigQpc;
-                db.al2Ext       = al2Ext;
-                db.al2Src       = (int)al2Src;
+                db.al2Ext         = al2Native ? al2Ext : nullptr;
+                db.al2Src         = (int)al2Src;
+                db.al2IsNonNative = (!al2Native && al2Ext != nullptr);
                 db.subFlags     = subFlags;
                 db.baseSubFlags = baseSubFlags;
                 db.doDiag       = doDiag;
@@ -517,6 +523,8 @@ static HRESULT handleRealPresent(
                 return hr;
             }
             g_mfg.deferredBurst.active = false;
+        g_mfg.deferredBurst.al2Ext = nullptr;
+        g_mfg.deferredBurst.al2IsNonNative = false;
 
             auto canContinue = [&]() -> bool {
                 return SUCCEEDED(hr) &&
@@ -665,7 +673,15 @@ static HRESULT handleRealPresent(
                 }
                 if (!canContinue()) break;
 
-                if (al2Ext) markAmdAntiLag2ExtraSubFrame(al2Ext, al2Src);
+                if (al2Ext) {
+                    if (al2Native) {
+                        markAmdAntiLag2ExtraSubFrame(al2Ext, al2Src);
+                    } else {
+                        Al2Source liveSrc = Al2Source::None;
+                        void* liveExt = resolveAmdAntiLag2Ext(sc, &liveSrc, false);
+                        if (liveExt) markAmdAntiLag2ExtraSubFrame(liveExt, liveSrc);
+                    }
+                }
                 if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 2 + e, mult);
                 if (e == 0 && ent.extraCnt >= 2 && g_mfg.paceFence && g_mfg.paceFenceG1Evt) {
                     g1PaceFv = ++g_mfg.paceFenceSeq;
@@ -781,6 +797,8 @@ static HRESULT handleRealPresent(
     if (!directMode && !ent.isGenerated && g_mfg.deferredBurst.active && g_mfg.presentQueue && sc4) {
         const auto db = g_mfg.deferredBurst;
         g_mfg.deferredBurst.active = false;
+        g_mfg.deferredBurst.al2Ext = nullptr;
+        g_mfg.deferredBurst.al2IsNonNative = false;
         const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
         {
             LARGE_INTEGER c2Enter{};
@@ -994,7 +1012,13 @@ static HRESULT handleRealPresent(
                 }
                 if (!canContinueSub()) break;
 
-                if (db.al2Ext) markAmdAntiLag2ExtraSubFrame(db.al2Ext, (Al2Source)db.al2Src);
+                if (db.al2Ext) {
+                    markAmdAntiLag2ExtraSubFrame(db.al2Ext, (Al2Source)db.al2Src);
+                } else if (db.al2IsNonNative) {
+                    Al2Source liveSrc = Al2Source::None;
+                    void* liveExt = resolveAmdAntiLag2Ext(sc, &liveSrc, false);
+                    if (liveExt) markAmdAntiLag2ExtraSubFrame(liveExt, liveSrc);
+                }
                 if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 2 + e, db.mult);
                 if (e == 0 && midCnt >= 2 && g_mfg.paceFence && g_mfg.paceFenceG1Evt) {
                     g1PaceFv = ++g_mfg.paceFenceSeq;
@@ -1134,6 +1158,8 @@ static HRESULT handleRealPresent(
         if (bbR) bbR->Release();
     } else if (g_mfg.deferredBurst.active) {
         g_mfg.deferredBurst.active = false;
+        g_mfg.deferredBurst.al2Ext = nullptr;
+        g_mfg.deferredBurst.al2IsNonNative = false;
     }
     if (directMode) {
         if (!ent.isGenerated) {
@@ -1644,6 +1670,9 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
     g_mfg.cachedBbValid = false;
     g_mfg.al2NegCachedSc = nullptr;
     g_mfg.al2NegProbeTick = 0;
+    g_mfg.deferredBurst.active = false;
+    g_mfg.deferredBurst.al2Ext = nullptr;
+    g_mfg.deferredBurst.al2IsNonNative = false;
     g_mfg.realSC = realSC;
     if (g_mfg.presentQueue != presentQueue) {
         unhookDirectQueueLocked();

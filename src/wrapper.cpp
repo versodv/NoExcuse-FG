@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.7.3";
+static constexpr const char* kProductVersion = "1.8.0-preview.1";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -53,6 +53,14 @@ static std::vector<uint8_t> g_r2Int8HybDecompBuf;
 static std::unordered_map<int, ShaderSlice> g_r2Int8HybShaders;
 static bool g_r2Int8HybLoaded = false;
 
+static std::vector<uint8_t> g_intelXmxDecompBuf;
+static std::unordered_map<uint32_t, intel_xmx::ShaderSlice> g_intelXmxShaders;
+static bool g_intelXmxLoaded = false;
+static intel_xmx::ProbeResult g_intelXmxProbe{};
+static bool g_isIntelAdapter = false;
+static uint32_t g_detectedVendorId = 0;
+static uint32_t g_detectedDeviceId = 0;
+
 static int  g_rdna2Int8Active  = 0; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled Neural + INT8-HYBRID)
 static bool g_neuralScaleActive = false;
 static int  g_neuralScalePct    = 100;
@@ -76,6 +84,7 @@ static size_t getModuleImageSize(HMODULE mod) {
 static bool loadR3IslandPack();
 static bool loadR2ShaderPack();
 static bool loadR2Int8ShaderPack(int mode);
+static bool loadIntelXmxShaderPack();
 
 // Official FFX API C types
 typedef uint32_t ffxReturnCode_t;
@@ -128,9 +137,10 @@ static constexpr uint64_t EXTRA_INIT_SIZE    = 524288ULL;   // +512 KB (>= 2 * 2
 static constexpr uint64_t NEW_INIT_SIZE      = ORIG_INIT_SIZE + EXTRA_INIT_SIZE; // 11,181,440 B
 
 enum class GpuPath : int {
-    RDNA2_SWM    = 0, // Pure SM 6.6 Software-WMMA (RDNA 2 RX 6000 / generic SM 6.6)
+    RDNA2_SWM    = 0, // Pure SM 6.6 Software-WMMA (RDNA 2 RX 6000 / generic SM 6.6 / Intel non-XMX)
     RDNA3_FP16   = 1, // RDNA 3 / 3.5 Hardware FP16 WMMA + FP8->FP16 shadow island (RX 7000, 780M/890M/8060S)
     RDNA4_NATIVE = 2, // RDNA 4 Native Hardware FP8 WMMA — ZERO emulation, MFG-only (RX 9000)
+    INTEL_XMX    = 3, // Intel Arc XMX (Alchemist/Battlemage/Lunar Lake/Panther Lake) via Vulkan VK_KHR_cooperative_matrix
 };
 static GpuPath g_gpuPath = GpuPath::RDNA3_FP16;
 
@@ -291,6 +301,8 @@ static const char* kExpectedOrigSha256 = "E6843252F58B0341A0D80F6A20BC0D840643EE
 // Runtime configuration (loaded from rdna3_mlfg.ini next to DLL, overridable via env vars)
 static bool g_cfgDisableLog       = false;
 static bool g_cfgForceRdna2       = false;
+static int  g_cfgIntelXmx         = -1; // -1=Auto (default), 1=Force On (Intel), 0=Off (SM 6.6 fallback)
+static bool g_cfgForceVulkanXmx   = false; // 1=Force Vulkan CoopMat bridge on any capable GPU (e.g. AMD RDNA 3 local verification)
 static int  g_cfgRdna2Int8        = 3; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled+INT8, default on RDNA 2)
 static std::atomic<int>  g_cfgNeuralScaleAtomic{0};
 static int  g_cfgNeuralScale      = 0; // 0=auto (75% @ <=1440p / 50% @ 4K for FAST), or explicit 75 / 50 override
@@ -561,6 +573,17 @@ static void ensureLoaded() {
         g_cfgDisableLog        = readBoolEnvOrIni("MLFG_DISABLE_LOG",   iniPath.c_str(), "DisableLog",        false);
         g_cfgForceRdna2        = readBoolEnvOrIni("MLFG_FORCE_RDNA2",   iniPath.c_str(), "ForceRDNA2",        false);
         {
+            char xbuf[32] = {};
+            g_cfgIntelXmx = -1; // Auto
+            if (GetEnvironmentVariableA("MLFG_INTEL_XMX", xbuf, sizeof(xbuf)) > 0 ||
+                GetPrivateProfileStringA("Settings", "IntelXMX", "", xbuf, sizeof(xbuf), iniPath.c_str()) > 0) {
+                if (_stricmp(xbuf, "0") == 0 || _stricmp(xbuf, "off") == 0 || _stricmp(xbuf, "false") == 0 || _stricmp(xbuf, "sm66") == 0) g_cfgIntelXmx = 0;
+                else if (_stricmp(xbuf, "1") == 0 || _stricmp(xbuf, "on") == 0 || _stricmp(xbuf, "true") == 0 || _stricmp(xbuf, "xmx") == 0) g_cfgIntelXmx = 1;
+                else g_cfgIntelXmx = -1;
+            }
+            g_cfgForceVulkanXmx = readBoolEnvOrIni("MLFG_FORCE_VULKAN_XMX", iniPath.c_str(), "ForceVulkanXMX", false);
+        }
+        {
             char ibuf[32] = {};
             g_cfgRdna2Int8 = 3;
             if (GetEnvironmentVariableA("MLFG_RDNA2_INT8", ibuf, sizeof(ibuf)) > 0 ||
@@ -659,6 +682,7 @@ static void ensureLoaded() {
         initOverlayCfg.depthAware = readBoolEnvOrIni("MLFG_DEPTH_AWARE", iniPath.c_str(), "DepthAwareMfg", false);
         initOverlayCfg.fgGuard    = readBoolEnvOrIni("MLFG_FG_GUARD", iniPath.c_str(), "FgGuardMfg", false);
         initOverlayCfg.antiGhost  = readBoolEnvOrIni("MLFG_ANTI_GHOST", iniPath.c_str(), "AntiGhostMfg", false);
+        initOverlayCfg.intelXmxMode = (g_cfgIntelXmx == 0) ? 0 : ((g_cfgIntelXmx == 1) ? 1 : 2); // 0=Off, 1=On, 2=Auto
 
         QueryPerformanceFrequency(&g_qpcFreq);
         if (g_cfgEnablePacingStats) {
@@ -686,7 +710,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.7.3 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.8.0-preview.1 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -695,9 +719,9 @@ static void ensureLoaded() {
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
         mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, kProductVersion, g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats, g_cfgDebugPacingLines);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
-        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d MenuKey=%s(0x%02X) FpsKey=%s(0x%02X) Theme=%s (ini=%s)\n",
+        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d IntelXMX=%d ForceVulkanXMX=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d MenuKey=%s(0x%02X) FpsKey=%s(0x%02X) Theme=%s (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
-            (int)g_cfgForceRdna2, (int)g_cfgRdna2Int8, (int)g_cfgNeuralScale, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, (int)g_cfgBlockInputInMenu,
+            (int)g_cfgForceRdna2, g_cfgIntelXmx, (int)g_cfgForceVulkanXmx, (int)g_cfgRdna2Int8, (int)g_cfgNeuralScale, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, (int)g_cfgBlockInputInMenu,
             mfg::getMenuKeyLabel(), (unsigned)mfg::getMenuKeyVk(), mfg::getFpsKeyLabel(), (unsigned)mfg::getFpsKeyVk(), mfg::overlayThemeIniName(initOverlayCfg.overlayTheme), iniPath.c_str());
 
         // In Monolithic mode, bind the game's original monolithic DLL for Upscaler & non-FG effects:
@@ -1038,6 +1062,21 @@ static bool loadR2ShaderPack() {
     return loadExternalShaderPack("rdna2_shaders.bin", 0x48533252u, "RDNA2 Pure-SM6.6 shader pack", g_r2DecompBuf, g_r2Shaders);
 }
 
+static bool loadIntelXmxShaderPack() {
+    std::lock_guard<std::mutex> lk(g_packMtx);
+    if (g_intelXmxLoaded) return !g_intelXmxShaders.empty();
+    g_intelXmxLoaded = true;
+    std::unordered_map<int, ShaderSlice> tmpMap;
+    if (!loadExternalShaderPack("intel_xmx_shaders.bin", intel_xmx::PACK_MAGIC_IXMX, "Intel Arc XMX SPIR-V pack", g_intelXmxDecompBuf, tmpMap)) {
+        return false;
+    }
+    g_intelXmxShaders.clear();
+    for (const auto& kv : tmpMap) {
+        g_intelXmxShaders[(uint32_t)kv.first] = { kv.second.data, kv.second.size };
+    }
+    return !g_intelXmxShaders.empty();
+}
+
 static bool loadR2Int8ShaderPack(int mode) {
     std::lock_guard<std::mutex> lk(g_packMtx);
     const int packMode = (mode >= 2) ? 2 : mode; // mode 2 (BALANCED) and mode 3 (FAST) share the Hybrid INT8 pack!
@@ -1154,8 +1193,26 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
             }
             return g_origCreateComputePSO(dev, desc, riid, pp);
         }
-        const bool useScaleAwareIO = (g_gpuPath == GpuPath::RDNA2_SWM) || (g_gpuPath == GpuPath::RDNA3_FP16) || g_neuralScaleActive;
-        if (g_gpuPath == GpuPath::RDNA2_SWM) {
+        const bool useScaleAwareIO = (g_gpuPath == GpuPath::RDNA2_SWM) || (g_gpuPath == GpuPath::RDNA3_FP16) || (g_gpuPath == GpuPath::INTEL_XMX) || g_neuralScaleActive;
+        if (g_gpuPath == GpuPath::INTEL_XMX) {
+            // Intel Arc XMX path: non-island WMMA passes use pure lossless SM 6.6 (ZERO AmdExt);
+            // closed FP8 island passes (156..186) are also registered so findMlfgPassId() routes them
+            // to the Vulkan VK_KHR_cooperative_matrix bridge (and serves as zero-crash SM 6.6 fallback).
+            auto it = g_r2Shaders.find(pn);
+            if (it != g_r2Shaders.end()) {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
+                mod.CS.pShaderBytecode = it->second.data;
+                mod.CS.BytecodeLength  = it->second.size;
+                HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
+                g_replacedPsoCount++;
+                if (SUCCEEDED(hr) && pp && *pp && pn >= 0 && pn <= 190) {
+                    mfg::registerMlfgPassPso(pn, (ID3D12PipelineState*)(*pp));
+                } else if (FAILED(hr)) {
+                    logMsg("[RDNA-MLFG] ERROR: Intel-XMX SM6.6 PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                }
+                return hr;
+            }
+        } else if (g_gpuPath == GpuPath::RDNA2_SWM) {
             const auto& r2Map = (g_rdna2Int8Active == 0) ? g_r2Shaders
                               : ((g_rdna2Int8Active == 1) ? g_r2Int8DynShaders : g_r2Int8HybShaders);
             auto it = r2Map.find(pn);
@@ -1210,7 +1267,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
         // On RDNA 3 (4K path), use our HUD-less-safe + alpha=1.0 (Bug C8/H7 fixed) pass190_t50 for 2x/4x/6x too (bit-exact SDR/HDR10 PQ);
         // keep 100% stock AMD pass0/pass152/pass190 on RDNA 2 100% profiles and pre-register scale-aware sidecars for live hot-swap!
         HRESULT hr = E_FAIL;
-        if (pn == 190 && g_gpuPath == GpuPath::RDNA3_FP16) {
+        if (pn == 190 && (g_gpuPath == GpuPath::RDNA3_FP16 || g_gpuPath == GpuPath::INTEL_XMX)) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC opt190 = *desc;
             opt190.CachedPSO.pCachedBlob = nullptr;
             opt190.CachedPSO.CachedBlobSizeInBytes = 0;
@@ -1249,14 +1306,18 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommittedResource(
     const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp)
 {
     if (g_inCreateContext && rd && hp && rd->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        const bool needShared = (g_gpuPath == GpuPath::INTEL_XMX);
         if (rd->Width == ORIG_SCRATCH_SIZE && hp->Type == D3D12_HEAP_TYPE_DEFAULT) {
             D3D12_RESOURCE_DESC mod = *rd;
             mod.Width = NEW_SCRATCH_SIZE;
-            HRESULT hr = g_origCreateCommittedResource(dev, hp, fl, &mod, st, cv, riid, pp);
+            D3D12_HEAP_FLAGS modFl = needShared ? (fl | D3D12_HEAP_FLAG_SHARED) : fl;
+            D3D12_RESOURCE_STATES modSt = needShared ? D3D12_RESOURCE_STATE_COMMON : st;
+            HRESULT hr = g_origCreateCommittedResource(dev, hp, modFl, &mod, modSt, cv, riid, pp);
             if (SUCCEEDED(hr) && pp && *pp) {
                 g_lastScratchRes = (ID3D12Resource*)(*pp);
-                logMsg("[RDNA-MLFG] Expanded ScratchBuffer %p: %llu -> %llu B\n",
-                    g_lastScratchRes, (unsigned long long)ORIG_SCRATCH_SIZE, (unsigned long long)NEW_SCRATCH_SIZE);
+                logMsg("[RDNA-MLFG] Expanded ScratchBuffer %p: %llu -> %llu B%s\n",
+                    g_lastScratchRes, (unsigned long long)ORIG_SCRATCH_SIZE, (unsigned long long)NEW_SCRATCH_SIZE,
+                    needShared ? " [DX12-SHARED]" : "");
             }
             return hr;
         }
@@ -1264,12 +1325,16 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommittedResource(
             const uint64_t targetInitSize = activeInitSize();
             D3D12_RESOURCE_DESC mod = *rd;
             mod.Width = targetInitSize;
-            HRESULT hr = g_origCreateCommittedResource(dev, hp, fl, &mod, st, cv, riid, pp);
+            const bool shareInitDef = needShared && (hp->Type == D3D12_HEAP_TYPE_DEFAULT);
+            D3D12_HEAP_FLAGS modFl = shareInitDef ? (fl | D3D12_HEAP_FLAG_SHARED) : fl;
+            D3D12_RESOURCE_STATES modSt = shareInitDef ? D3D12_RESOURCE_STATE_COMMON : st;
+            HRESULT hr = g_origCreateCommittedResource(dev, hp, modFl, &mod, modSt, cv, riid, pp);
             if (SUCCEEDED(hr) && pp && *pp) {
                 if (hp->Type == D3D12_HEAP_TYPE_DEFAULT) {
                     g_lastInitDefRes = (ID3D12Resource*)(*pp);
-                    logMsg("[RDNA-MLFG] Expanded InitializerBuffer DEFAULT %p: %llu -> %llu B\n",
-                        g_lastInitDefRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)targetInitSize);
+                    logMsg("[RDNA-MLFG] Expanded InitializerBuffer DEFAULT %p: %llu -> %llu B%s\n",
+                        g_lastInitDefRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)targetInitSize,
+                        shareInitDef ? " [DX12-SHARED]" : "");
                 } else if (hp->Type == D3D12_HEAP_TYPE_UPLOAD) {
                     g_lastInitUpRes = (ID3D12Resource*)(*pp);
                     logMsg("[RDNA-MLFG] Expanded InitializerBuffer UPLOAD  %p: %llu -> %llu B\n",
@@ -1353,10 +1418,72 @@ static bool isRdna3PciDevice(uint32_t vendorId, uint32_t deviceId) {
     return false;
 }
 
+static bool isRdna2PciDevice(uint32_t vendorId, uint32_t deviceId) {
+    if (vendorId != 0x1002u) return false;
+    // Navi 21/22/23/24 (RDNA 2 discrete RX 6000 series)
+    if (deviceId >= 0x73A0u && deviceId <= 0x743Fu) return true;
+    // RDNA 2 APUs (Van Gogh, Raphael, Mendocino)
+    if (deviceId == 0x163Fu || deviceId == 0x164Du || deviceId == 0x164Eu || deviceId == 0x1506u) return true;
+    return false;
+}
+
+static bool isRunningUnderWine() {
+    HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+    return (hNtdll && GetProcAddress(hNtdll, "wine_get_version") != nullptr);
+}
+
+static GpuPath resolveAmdProbePath(bool hasFp8Wmma, bool hasFp16Wmma,
+                                   uint32_t vendorId, uint32_t deviceId,
+                                   bool isWine, bool* outSpoofBlocked = nullptr) {
+    if (outSpoofBlocked) *outSpoofBlocked = false;
+    if (hasFp8Wmma) {
+        // Guard against spoofed FP8 WMMA probe (e.g. OptiScaler Fsr4GpuSupport=1 on RDNA 3/2).
+        // On Windows, known RDNA 3/3.5, RDNA 2, or non-AMD PCI IDs cannot execute native RDNA 4 FP8 WMMA.
+        // Linux/Proton (Wine) is excluded so DXIL_SPIRV_CONFIG=wmma_rdna3_workaround keeps working,
+        // and unknown future AMD PCI IDs (e.g. RDNA 5+) remain allowed.
+        if (!isWine && vendorId != 0) {
+            if (isRdna3PciDevice(vendorId, deviceId)) {
+                if (outSpoofBlocked) *outSpoofBlocked = true;
+                return GpuPath::RDNA3_FP16;
+            }
+            if (isRdna2PciDevice(vendorId, deviceId) || vendorId != 0x1002u) {
+                if (outSpoofBlocked) *outSpoofBlocked = true;
+                return GpuPath::RDNA2_SWM;
+            }
+        }
+        return GpuPath::RDNA4_NATIVE;
+    }
+    if (hasFp16Wmma) return GpuPath::RDNA3_FP16;
+    return GpuPath::RDNA2_SWM;
+}
+
 static std::string g_backendFallbackReason = "none";
 
 static GpuPath detectGpuPath(ID3D12Device* dev) {
     g_backendFallbackReason = "none";
+    g_intelXmxProbe = {};
+    g_isIntelAdapter = false;
+    g_detectedVendorId = 0;
+    g_detectedDeviceId = 0;
+
+    if (dev) {
+        LUID luid = dev->GetAdapterLuid();
+        IDXGIFactory4* dxgiFac = nullptr;
+        if (SUCCEEDED(zero_touch::dynCreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&dxgiFac)) && dxgiFac) {
+            IDXGIAdapter1* adp = nullptr;
+            if (SUCCEEDED(dxgiFac->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), (void**)&adp)) && adp) {
+                DXGI_ADAPTER_DESC1 ad{};
+                if (SUCCEEDED(adp->GetDesc1(&ad))) {
+                    g_detectedVendorId = ad.VendorId;
+                    g_detectedDeviceId = ad.DeviceId;
+                    g_isIntelAdapter   = intel_xmx::isIntelVendor(ad.VendorId);
+                }
+                adp->Release();
+            }
+            dxgiFac->Release();
+        }
+    }
+
     if (g_cfgForceRdna2) {
         g_backendFallbackReason = "ForceRDNA2=1 in rdna3_mlfg.ini";
         logMsg("[RDNA-MLFG] ForceRDNA2 enabled -> forcing RDNA 2 Pure-SM6.6 Software-WMMA path (ZERO AmdExt)\n");
@@ -1364,6 +1491,41 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
     }
     if (!dev) {
         g_backendFallbackReason = "null ID3D12Device";
+        return GpuPath::RDNA2_SWM;
+    }
+
+    // Developer/QA override: ForceVulkanXMX=1 runs the Vulkan VK_KHR_cooperative_matrix bridge on any capable GPU (e.g. AMD RDNA 3 16x16x16)
+    if (g_cfgForceVulkanXmx) {
+        g_intelXmxProbe = intel_xmx::probeVulkanCoopMat(dev, /*allowNonIntelForce=*/true);
+        if (g_intelXmxProbe.supported) {
+            logMsg("[RDNA-MLFG] ForceVulkanXMX=1 ACTIVE: Vulkan CoopMat probe SUPPORTED (%s | tile=%s | sg=%u | api=%u.%u)\n",
+                   g_intelXmxProbe.deviceName, intel_xmx::tileVariantName(g_intelXmxProbe.tileVariant),
+                   g_intelXmxProbe.subgroupSize, g_intelXmxProbe.apiMajor, g_intelXmxProbe.apiMinor);
+            return GpuPath::INTEL_XMX;
+        }
+        logMsg("[RDNA-MLFG] ForceVulkanXMX=1 requested but Vulkan CoopMat probe failed (%s) -> continuing normal GPU probe\n",
+               g_intelXmxProbe.failReason);
+    }
+
+    // Intel Arc / Xe GPU detection: probe Vulkan VK_KHR_cooperative_matrix (XMX DPAS) unless IntelXMX=0
+    if (g_isIntelAdapter) {
+        if (g_cfgIntelXmx == 0) {
+            g_backendFallbackReason = "IntelXMX=0 in rdna3_mlfg.ini";
+            logMsg("[RDNA-MLFG] Intel GPU (0x%04X:0x%04X) with IntelXMX=0 -> using Intel Xe-tuned Pure-SM6.6 path\n",
+                   g_detectedVendorId, g_detectedDeviceId);
+            return GpuPath::RDNA2_SWM;
+        }
+        g_intelXmxProbe = intel_xmx::probeVulkanCoopMat(dev, /*allowNonIntelForce=*/false);
+        if (g_intelXmxProbe.supported) {
+            logMsg("[RDNA-MLFG] Intel Arc XMX probe: SUPPORTED (%s | Device=0x%04X | tile=%s | sg=%u | api=%u.%u)\n",
+                   g_intelXmxProbe.deviceName, g_detectedDeviceId,
+                   intel_xmx::tileVariantName(g_intelXmxProbe.tileVariant),
+                   g_intelXmxProbe.subgroupSize, g_intelXmxProbe.apiMajor, g_intelXmxProbe.apiMinor);
+            return GpuPath::INTEL_XMX;
+        }
+        g_backendFallbackReason = std::string("Intel XMX unavailable: ") + g_intelXmxProbe.failReason;
+        logMsg("[RDNA-MLFG] Intel GPU (0x%04X:0x%04X): XMX probe NOT supported (%s) -> falling back to Intel Xe-tuned Pure-SM6.6 path\n",
+               g_detectedVendorId, g_detectedDeviceId, g_intelXmxProbe.failReason);
         return GpuPath::RDNA2_SWM;
     }
 
@@ -1413,10 +1575,16 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
     }
 
     GpuPath path = GpuPath::RDNA2_SWM;
+    const bool isWine = isRunningUnderWine();
+    bool spoofBlocked = false;
     if (probeRan) {
-        if (hasFp8Wmma)       path = GpuPath::RDNA4_NATIVE;
-        else if (hasFp16Wmma) path = GpuPath::RDNA3_FP16;
-        else                  path = GpuPath::RDNA2_SWM;
+        path = resolveAmdProbePath(hasFp8Wmma, hasFp16Wmma, g_detectedVendorId, g_detectedDeviceId, isWine, &spoofBlocked);
+        if (spoofBlocked) {
+            g_backendFallbackReason = "Blocked spoofed FP8 WMMA probe via PCI ID guard";
+            logMsg("[RDNA-MLFG] WARN: Blocked spoofed Hardware FP8 WMMA probe on PCI 0x%04X:0x%04X (e.g. OptiScaler Fsr4GpuSupport=1) -> using %s!\n",
+                g_detectedVendorId, g_detectedDeviceId,
+                path == GpuPath::RDNA3_FP16 ? "RDNA3/3.5 HW-WMMA FP16" : "RDNA2/Generic Pure-SM6.6");
+        }
     } else {
         // Fallback for wrapped ID3D12Device* (e.g. AGS/OptiScaler/Overlay): query DXGI adapter LUID
         LUID luid = dev->GetAdapterLuid();
@@ -1728,6 +1896,19 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
 
     g_rdna2Int8Active = 0;
+    if (g_gpuPath == GpuPath::INTEL_XMX) {
+        const bool haveXmxPack = loadIntelXmxShaderPack();
+        const bool haveSm66Pack = loadR2ShaderPack();
+        if (!haveSm66Pack) {
+            logMsg("[RDNA-MLFG] ERROR: Intel Arc XMX requires 'rdna2_shaders.bin' for non-island SM6.6 passes; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
+            return 4;
+        }
+        if (!haveXmxPack) {
+            logMsg("[RDNA-MLFG] WARNING: 'intel_xmx_shaders.bin' not found -> falling back to Pure-SM6.6 path. Run setup_shaders.bat to build Intel XMX shaders.\n");
+            g_backendFallbackReason = "intel_xmx_shaders.bin missing";
+            g_gpuPath = GpuPath::RDNA2_SWM;
+        }
+    }
     if (g_gpuPath == GpuPath::RDNA2_SWM) {
         // Sync live-selected profile & scale from overlay so resolution changes / context recreates preserve live hot-swaps!
         g_cfgRdna2Int8   = std::clamp(mfg::getDesiredRdna2Profile(), 0, 3);
@@ -1766,11 +1947,11 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     g_lastInitUpRes  = nullptr;
     g_replacedPsoCount = 0;
 
-    // Configure Neural Resolution Scaling (prebuilds 75% & 50% CB slots on BOTH RDNA 3 & RDNA 2 for live zero-restart hot-swap!)
+    // Configure Neural Resolution Scaling (prebuilds 75% & 50% CB slots on RDNA 3, RDNA 2, and Intel Arc XMX for live zero-restart hot-swap!)
     g_neuralScaleActive = false;
     g_neuralScalePct    = 100;
     int wantScalePct = 100;
-    if (g_gpuPath == GpuPath::RDNA3_FP16) {
+    if (g_gpuPath == GpuPath::RDNA3_FP16 || g_gpuPath == GpuPath::INTEL_XMX) {
         const int liveSc = mfg::getDesiredNeuralScale();
         if (liveSc == 50 || liveSc == 75 || liveSc == 100) g_cfgNeuralScale = liveSc;
     }
@@ -1781,10 +1962,10 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
 
     mfg::beginCreateContextPsos();
-    const bool prebuildScaleSlots = (g_gpuPath == GpuPath::RDNA2_SWM || g_gpuPath == GpuPath::RDNA3_FP16);
+    const bool prebuildScaleSlots = (g_gpuPath == GpuPath::RDNA2_SWM || g_gpuPath == GpuPath::RDNA3_FP16 || g_gpuPath == GpuPath::INTEL_XMX);
     if (mfg::configureNeuralScale(dev, dispW, dispH, wantScalePct, prebuildScaleSlots)) {
         g_neuralScaleActive = true;
-        g_neuralScalePct    = wantScalePct;
+        g_neuralScalePct    = mfg::getPendingNeuralScalePct();
     }
     if (g_gpuPath == GpuPath::RDNA2_SWM) {
         const int initSet = (g_rdna2Int8Active == 0) ? 0 : ((g_rdna2Int8Active == 1) ? 1 : 2);
@@ -1856,8 +2037,30 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         VirtualProtect(vt, 32 * sizeof(void*), oldP, &oldP);
     }
 
+    // Initialize Vulkan VK_KHR_cooperative_matrix interop bridge when INTEL_XMX path succeeded
+    bool intelXmxLive = false;
+    if (rc == 0 && g_gpuPath == GpuPath::INTEL_XMX && g_lastScratchRes && g_lastInitDefRes) {
+        intelXmxLive = intel_xmx::initHandoff(
+            dev,
+            g_lastScratchRes, NEW_SCRATCH_SIZE,
+            g_lastInitDefRes, NEW_INIT_SIZE,
+            dispW, dispH, g_neuralScaleActive ? g_neuralScalePct : 100,
+            g_intelXmxProbe, g_intelXmxShaders, logMsg);
+        if (!intelXmxLive) {
+            g_backendFallbackReason = "Vulkan XMX bridge init failed -> SM6.6 fallback";
+            logMsg("[RDNA-MLFG] WARNING: Intel Arc XMX bridge init failed -> seamlessly using Pure-SM6.6 DX12 PSOs!\n");
+        }
+    }
+
     char pathLabelBuf[64] = {};
-    if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
+    if (g_gpuPath == GpuPath::INTEL_XMX && intelXmxLive) {
+        if (g_neuralScaleActive && g_neuralScalePct == 75)      snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [XMX-SCALE75]");
+        else if (g_neuralScaleActive && g_neuralScalePct == 50) snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [XMX-SCALE50]");
+        else                                                    snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [XMX]");
+    } else if (g_isIntelAdapter || (g_gpuPath == GpuPath::INTEL_XMX && !intelXmxLive)) {
+        if (g_rdna2Int8Active == 3 && g_neuralScaleActive)      snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [SM6.6-SCALE%d]", g_neuralScalePct);
+        else                                                    snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [SM6.6]");
+    } else if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
         snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA4 NATIVE [FP8]");
     } else if (g_gpuPath == GpuPath::RDNA3_FP16) {
         if (g_neuralScaleActive && g_neuralScalePct == 75)      snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA3 BALANCED [FP16-SCALE75]");
@@ -1952,6 +2155,7 @@ ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
     if (g_cfgTargetBaseFps > 0) {
         g_pacerNextQpc.QuadPart = 0;
     }
+    bool shutdownXmxNow = false;
     {
         std::lock_guard<std::mutex> lk(g_hookMtx);
         if (context && *context) {
@@ -1962,6 +2166,7 @@ ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
                     if (prev <= 0) g_pendingTailUploads.store(0, std::memory_order_release);
                 }
                 g_contexts.erase(it);
+                if (g_contexts.empty() && intel_xmx::isActive()) shutdownXmxNow = true;
             }
         }
     }
@@ -1976,6 +2181,7 @@ ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
     mfg::beginDestroyContext(destroyingCtx);
     ffxReturnCode_t rc = g_origDestroyContext(context, memCb);
     mfg::finishDestroyContext(destroyingCtx);
+    if (shutdownXmxNow) intel_xmx::shutdownHandoff();
     return rc;
 }
 
@@ -2276,16 +2482,19 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
                 InterlockedExchangePointer(&clvt[15], (void*)hook_CopyBufferRegion);
             }
 
-            ffxReturnCode_t rc = (desc && desc->type == 0x00020003ULL && g_neuralScaleActive)
+            ffxReturnCode_t rc = (desc && desc->type == 0x00020003ULL && (g_neuralScaleActive || intel_xmx::isActive()))
                 ? mfg::dispatchFrameGenMfg(context, desc, (uint32_t(*)(void*, const void*))g_origDispatch)
                 : g_origDispatch(context, desc);
-            if (rc == 0 && desc && desc->type == 0x00020003ULL && !g_neuralScaleActive) {
+            if (rc == 0 && desc && desc->type == 0x00020003ULL && !g_neuralScaleActive && !intel_xmx::isActive()) {
                 mfg::onSlowPathFgDispatched();
             }
 
             if (vpOk) {
                 g_activeCopyCl.store(nullptr, std::memory_order_release);
-                InterlockedExchangePointer(&clvt[15], (void*)savedCopy);
+                // Only restore clvt[15] if still pointing to our temporary hook (never clobber Intel XMX CL redirect thunk!)
+                if (clvt[15] == (void*)hook_CopyBufferRegion) {
+                    InterlockedExchangePointer(&clvt[15], (void*)savedCopy);
+                }
                 VirtualProtect(clvt, 32 * sizeof(void*), oldP, &oldP);
             }
 
@@ -2341,7 +2550,12 @@ static void optiFgDrawTab(void*) {
     bool tearFree = snap.tearFree;
     bool hudFix = snap.hudFixEnabled;
     int32_t dhMode = std::clamp(snap.disableHudlessCfg, 0, 2);
-    bool changed = false;
+    const mfg::OverlaySettings origCfg = cfg;
+    const bool origTearFree = tearFree;
+    const bool origHudFix = hudFix;
+    const int32_t origDhMode = dhMode;
+    const int32_t origBaseCap = g_cfgTargetBaseFps;
+    bool commitDisk = false;
 
     if (OPTI_API_HAS(api, Section)) {
         char secBuf[96];
@@ -2349,13 +2563,17 @@ static void optiFgDrawTab(void*) {
         api->Section(secBuf);
     }
 
-    const bool isRdna2 = (snap.archGen == 2 || snap.archGen == 28 || snap.archGen == 29 || snap.archGen == 30);
-    const bool isRdna3 = (snap.archGen == 3);
-    const bool isRdna4 = (snap.archGen == 4);
+    const bool isRdna2     = (snap.archGen == 2 || snap.archGen == 28 || snap.archGen == 29 || snap.archGen == 30);
+    const bool isRdna3     = (snap.archGen == 3);
+    const bool isRdna4     = (snap.archGen == 4);
+    const bool isIntelXmx  = (snap.archGen == 5);
+    const bool isIntelSm66 = (snap.archGen == 6);
 
     if (OPTI_API_HAS(api, TextDisabled)) {
         char stBuf[192];
-        const char* archStr = isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting"));
+        const char* archStr = isIntelXmx ? "Intel Arc [XMX]"
+                            : (isIntelSm66 ? "Intel Arc [SM6.6]"
+                            : (isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting"))));
         const char* qcTag = snap.al2Detected ? "Off (AL2 Active)"
             : (snap.dlssgBridge ? "Host / FlipMeter"
             : ((cfg.llMode == 0) ? "Off"
@@ -2403,29 +2621,42 @@ static void optiFgDrawTab(void*) {
             api->ItemTooltip("In DLSSG / FlipMeter mode, set the multiplier in OptiScaler's Frame Generation -> DLSSG Settings.");
         }
     } else if (OPTI_API_HAS(api, Combo) && api->Combo("FG Mode##ne_fg_mode", &fgIdx, fgModes, 6, nullptr)) {
-        cfg.selectedMode = (fgIdx == 0) ? mfg::MODE_DFG : (fgIdx + 1);
-        if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "FgMode", cfg.selectedMode);
-        changed = true;
+        const int newMode = (fgIdx == 0) ? mfg::MODE_DFG : (fgIdx + 1);
+        if (newMode != cfg.selectedMode) {
+            cfg.selectedMode = newMode;
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "FgMode", cfg.selectedMode);
+            commitDisk = true;
+        }
     }
 
     if (!snap.dlssgBridge && cfg.selectedMode == mfg::MODE_DFG) {
         const char* autoModes[2] = { "Adaptive (Fractional 1.0x-6.0x)", "Tier (Integer 2x-6x)" };
         int32_t amIdx = cfg.dfgAdaptive ? 0 : 1;
         if (OPTI_API_HAS(api, Combo) && api->Combo("Auto Mode##ne_fg_dfg_adapt", &amIdx, autoModes, 2, nullptr)) {
-            cfg.dfgAdaptive = (amIdx == 0);
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAdaptive", cfg.dfgAdaptive);
-            changed = true;
+            const bool newAdapt = (amIdx == 0);
+            if (newAdapt != cfg.dfgAdaptive) {
+                cfg.dfgAdaptive = newAdapt;
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAdaptive", cfg.dfgAdaptive);
+                commitDisk = true;
+            }
         }
         if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Auto Target Monitor Hz##ne_fg_dfg_auto", &cfg.dfgAuto)) {
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAuto", cfg.dfgAuto);
-            changed = true;
+            if (cfg.dfgAuto != origCfg.dfgAuto) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAuto", cfg.dfgAuto);
+                commitDisk = true;
+            }
         }
         if (!cfg.dfgAuto) {
             int32_t tgt = cfg.dfgTargetFps;
             if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Target Output FPS##ne_fg_dfg_tgt", &tgt, 60, 360, "%d FPS")) {
-                cfg.dfgTargetFps = tgt;
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DfgTargetFps", tgt);
-                changed = true;
+                if (tgt != cfg.dfgTargetFps) {
+                    cfg.dfgTargetFps = tgt;
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DfgTargetFps", tgt);
+                    if (!OPTI_API_HAS(api, ItemDeactivatedAfterEdit)) commitDisk = true;
+                }
+            }
+            if (OPTI_API_HAS(api, ItemDeactivatedAfterEdit) && api->ItemDeactivatedAfterEdit()) {
+                commitDisk = true;
             }
         }
     }
@@ -2440,50 +2671,71 @@ static void optiFgDrawTab(void*) {
         const char* vrrItems[3] = { "Manual Hz", "Auto (Monitor Hz)", "Off (Uncapped)" };
         int32_t vrrIdx = std::clamp(cfg.vrrMode, 0, 2);
         if (OPTI_API_HAS(api, Combo) && api->Combo("VRR Cap##ne_fg_vrr", &vrrIdx, vrrItems, 3, nullptr)) {
-            cfg.vrrMode = vrrIdx;
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "VrrMode", vrrIdx);
-            changed = true;
+            if (vrrIdx != cfg.vrrMode) {
+                cfg.vrrMode = vrrIdx;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "VrrMode", vrrIdx);
+                commitDisk = true;
+            }
         }
         if (cfg.vrrMode == mfg::VRR_MANUAL) {
             int32_t mhz = cfg.vrrManualHz;
             if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Manual VRR Hz##ne_fg_vrr_hz", &mhz, 30, 360, "%d Hz")) {
-                cfg.vrrManualHz = mhz;
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "ManualVrrHz", mhz);
-                changed = true;
+                if (mhz != cfg.vrrManualHz) {
+                    cfg.vrrManualHz = mhz;
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "ManualVrrHz", mhz);
+                    if (!OPTI_API_HAS(api, ItemDeactivatedAfterEdit)) commitDisk = true;
+                }
+            }
+            if (OPTI_API_HAS(api, ItemDeactivatedAfterEdit) && api->ItemDeactivatedAfterEdit()) {
+                commitDisk = true;
             }
         }
         {
             int32_t baseCap = g_cfgTargetBaseFps;
             if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Base FPS Cap (0=Off)##ne_fg_basecap", &baseCap, 0, 240, baseCap > 0 ? "%d Base FPS" : "Off")) {
-                g_cfgTargetBaseFps = std::clamp(baseCap, 0, 360);
-                g_pacerNextQpc.QuadPart = 0;
-                mfg::setTargetBaseFps(g_cfgTargetBaseFps);
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "TargetBaseFps", g_cfgTargetBaseFps);
-                changed = true;
+                const int32_t clampedCap = std::clamp(baseCap, 0, 360);
+                if (clampedCap != g_cfgTargetBaseFps) {
+                    g_cfgTargetBaseFps = clampedCap;
+                    g_pacerNextQpc.QuadPart = 0;
+                    mfg::setTargetBaseFps(g_cfgTargetBaseFps);
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "TargetBaseFps", g_cfgTargetBaseFps);
+                    if (!OPTI_API_HAS(api, ItemDeactivatedAfterEdit)) commitDisk = true;
+                }
+            }
+            if (OPTI_API_HAS(api, ItemDeactivatedAfterEdit) && api->ItemDeactivatedAfterEdit()) {
+                commitDisk = true;
             }
             if (OPTI_API_HAS(api, ItemTooltip)) {
                 api->ItemTooltip("Game-thread pacer-synced frame limiter (0 = Off). Prefer NoExcuse-FG VRR Cap or Base FPS Cap over OptiScaler's Frame Rate Limit for lowest latency & smooth 1/N pacing.");
             }
         }
         if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Tear-Free Mailbox##ne_fg_tearfree", &tearFree)) {
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "TearFree", tearFree);
-            changed = true;
+            if (tearFree != origTearFree) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "TearFree", tearFree);
+                commitDisk = true;
+            }
         }
     }
 
     if (OPTI_API_HAS(api, Section)) api->Section("Image Quality Guards (Opt-In)");
 
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Depth-Aware Disocclusion##ne_fg_depth", &cfg.depthAware)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DepthAware", cfg.depthAware);
-        changed = true;
+        if (cfg.depthAware != origCfg.depthAware) {
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DepthAware", cfg.depthAware);
+            commitDisk = true;
+        }
     }
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Halo Guard (2x-6x)##ne_fg_halo", &cfg.fgGuard)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HaloGuard", cfg.fgGuard);
-        changed = true;
+        if (cfg.fgGuard != origCfg.fgGuard) {
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HaloGuard", cfg.fgGuard);
+            commitDisk = true;
+        }
     }
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Anti-Ghost (2x-6x)##ne_fg_antighost", &cfg.antiGhost)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "AntiGhost", cfg.antiGhost);
-        changed = true;
+        if (cfg.antiGhost != origCfg.antiGhost) {
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "AntiGhost", cfg.antiGhost);
+            commitDisk = true;
+        }
     }
 
     if (OPTI_API_HAS(api, Section)) api->Section("Low Latency (QueueCut)");
@@ -2510,9 +2762,11 @@ static void optiFgDrawTab(void*) {
         const char* qcItems[4] = { "Off", "Auto (Recommended)", "Conservative", "Aggressive" };
         int32_t qcIdx = std::clamp(cfg.llMode, 0, 3);
         if (OPTI_API_HAS(api, Combo) && api->Combo("QueueCut##ne_fg_qc", &qcIdx, qcItems, 4, nullptr)) {
-            cfg.llMode = qcIdx;
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "QueueCut", qcIdx);
-            changed = true;
+            if (qcIdx != cfg.llMode) {
+                cfg.llMode = qcIdx;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "QueueCut", qcIdx);
+                commitDisk = true;
+            }
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
             api->ItemTooltip("Cuts render-queue input latency when Anti-Lag 2 is absent. Automatically yields & locks Off if Anti-Lag 2 activates.");
@@ -2524,13 +2778,15 @@ static void optiFgDrawTab(void*) {
         const char* r2Items[4] = { "Native (FP16 100%)", "Quality (INT8 100%)", "Balanced (INT8 100%)", "Fast (INT8 Scaled)" };
         int32_t r2Idx = std::clamp(cfg.rdna2Int8, 0, 3);
         if (OPTI_API_HAS(api, Combo) && api->Combo("RDNA 2 Profile##ne_fg_r2", &r2Idx, r2Items, 4, nullptr)) {
-            cfg.rdna2Int8 = r2Idx;
-            if (r2Idx < 3) cfg.neuralScale = 0;
-            if (OPTI_API_HAS(api, SetInt)) {
-                api->SetInt(plugin, "Rdna2Profile", r2Idx);
-                api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+            if (r2Idx != cfg.rdna2Int8) {
+                cfg.rdna2Int8 = r2Idx;
+                if (r2Idx < 3) cfg.neuralScale = 0;
+                if (OPTI_API_HAS(api, SetInt)) {
+                    api->SetInt(plugin, "Rdna2Profile", r2Idx);
+                    api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                }
+                commitDisk = true;
             }
-            changed = true;
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
             api->ItemTooltip("Balanced (INT8 100%) recommended on RX 6800/6900 XT (1440p); Fast (75%) on RX 6600/6700 XT or 4K. Native FP16 is slowest (~2.5x heavier).");
@@ -2539,26 +2795,34 @@ static void optiFgDrawTab(void*) {
             const char* scItems[2] = { "75% (Auto / Balanced)", "50% (Performance)" };
             int32_t scIdx = (cfg.neuralScale == 50) ? 1 : 0;
             if (OPTI_API_HAS(api, Combo) && api->Combo("Neural Scale (Fast)##ne_fg_r2_sc", &scIdx, scItems, 2, nullptr)) {
-                cfg.neuralScale = (scIdx == 1) ? 50 : 75;
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
-                changed = true;
+                const int newScale = (scIdx == 1) ? 50 : 75;
+                if (newScale != cfg.neuralScale) {
+                    cfg.neuralScale = newScale;
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                    commitDisk = true;
+                }
             }
         }
-    } else if (isRdna3) {
-        if (OPTI_API_HAS(api, Section)) api->Section("RDNA 3 Neural Resolution Scale");
+    } else if (isRdna3 || isIntelXmx) {
+        if (OPTI_API_HAS(api, Section)) api->Section(isIntelXmx ? "Intel Arc XMX Neural Scale" : "RDNA 3 Neural Resolution Scale");
         const char* scItems[3] = { "100% (Native)", "75% (Quality)", "50% (Performance)" };
         int32_t scIdx = (cfg.neuralScale == 50) ? 2 : ((cfg.neuralScale == 75) ? 1 : 0);
         if (OPTI_API_HAS(api, Combo) && api->Combo("Neural Scale##ne_fg_r3_sc", &scIdx, scItems, 3, nullptr)) {
-            cfg.neuralScale = (scIdx == 2) ? 50 : ((scIdx == 1) ? 75 : 100);
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
-            changed = true;
+            const int newScale = (scIdx == 2) ? 50 : ((scIdx == 1) ? 75 : 100);
+            if (newScale != cfg.neuralScale) {
+                cfg.neuralScale = newScale;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                commitDisk = true;
+            }
         }
     }
 
     if (OPTI_API_HAS(api, Section)) api->Section("HUD & Diagnostics");
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("HUD-FIX (3x-6x UI Transfer)##ne_fg_hudfix", &hudFix)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HudFix", hudFix);
-        changed = true;
+        if (hudFix != origHudFix) {
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HudFix", hudFix);
+            commitDisk = true;
+        }
     }
     if (OPTI_API_HAS(api, ItemTooltip)) {
         api->ItemTooltip("Transfers UI onto 3x-6x extra frames for games using PresentCallback or RegisterUiResourceDX12.");
@@ -2566,8 +2830,10 @@ static void optiFgDrawTab(void*) {
     {
         const char* dhItems[3] = { "Auto (Guard)", "Force Off (Use Present)", "Keep Game HUDLess" };
         if (OPTI_API_HAS(api, Combo) && api->Combo("HUDLess Mode##ne_fg_dh", &dhMode, dhItems, 3, nullptr)) {
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DisableHudless", dhMode);
-            changed = true;
+            if (dhMode != origDhMode) {
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DisableHudless", dhMode);
+                commitDisk = true;
+            }
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
             api->ItemTooltip("Auto detects all-black/broken HUDLess buffers automatically. Keep forces game HUDLess untouched.");
@@ -2592,14 +2858,32 @@ static void optiFgDrawTab(void*) {
         }
     }
 
-    if (changed) {
-        mfg::applyOptiUiSettings(cfg, tearFree, hudFix ? 1 : 0, dhMode);
-    }
+    const bool anyDiff =
+        (cfg.selectedMode != origCfg.selectedMode) ||
+        (cfg.dfgAdaptive  != origCfg.dfgAdaptive)  ||
+        (cfg.dfgAuto      != origCfg.dfgAuto)      ||
+        (cfg.dfgTargetFps != origCfg.dfgTargetFps) ||
+        (cfg.vrrMode      != origCfg.vrrMode)      ||
+        (cfg.vrrManualHz  != origCfg.vrrManualHz)  ||
+        (cfg.depthAware   != origCfg.depthAware)   ||
+        (cfg.fgGuard      != origCfg.fgGuard)      ||
+        (cfg.antiGhost    != origCfg.antiGhost)    ||
+        (cfg.llMode       != origCfg.llMode)       ||
+        (cfg.rdna2Int8    != origCfg.rdna2Int8)    ||
+        (cfg.neuralScale  != origCfg.neuralScale)  ||
+        (tearFree         != origTearFree)         ||
+        (hudFix           != origHudFix)           ||
+        (dhMode           != origDhMode)           ||
+        (g_cfgTargetBaseFps != origBaseCap);
 
     if (OPTI_API_HAS(api, Spacing)) api->Spacing();
     const bool clickedSave = OPTI_API_HAS(api, Button) && api->Button("Save Settings##ne_fg_save");
-    if ((changed || clickedSave) && OPTI_API_HAS(api, SaveSettings)) {
-        api->SaveSettings(plugin);
+    if (anyDiff || commitDisk || clickedSave) {
+        const bool persistDisk = commitDisk || clickedSave;
+        mfg::applyOptiUiSettings(cfg, tearFree, hudFix ? 1 : 0, dhMode, persistDisk);
+        if (persistDisk && OPTI_API_HAS(api, SaveSettings)) {
+            api->SaveSettings(plugin);
+        }
     }
 }
 
@@ -3274,6 +3558,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
                 dlssg_bridge::g_dlssg.initialized = false;
             }
             if (g_zeroTouchMode) zero_touch::uninstall();
+            intel_xmx::shutdownHandoff();
             mfg::shutdownNoExcuseQC();
             mfg::uninstallDirectDxgiFactoryHook();
             mfg::OverlayInputBlocker::instance().detachAll();

@@ -30,6 +30,7 @@
 #include "mfg_overlay.h"
 #include "mfg_telemetry.h"
 #include "noexcuse_qc.h"
+#include "intel_xmx_handoff.h"
 
 namespace mfg {
 

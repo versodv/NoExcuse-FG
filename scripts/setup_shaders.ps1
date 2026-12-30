@@ -626,7 +626,8 @@ $R2RawDir   = Join-Path $WorkDir "rdna2_raw"
 $R2Dir      = Join-Path $WorkDir "rdna2"
 $R2Int8Dir  = Join-Path $WorkDir "rdna2_int8"
 $R2Int8SDir = Join-Path $WorkDir "rdna2_int8_static"
-foreach ($d in @($All4kDir, $All4kLlDir, $IslandDir, $R2RawDir, $R2Dir, $R2Int8Dir, $R2Int8SDir)) {
+$XmxSpvDir  = Join-Path $WorkDir "intel_xmx_spv"
+foreach ($d in @($All4kDir, $All4kLlDir, $IslandDir, $R2RawDir, $R2Dir, $R2Int8Dir, $R2Int8SDir, $XmxSpvDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
@@ -787,17 +788,28 @@ try {
     $r2Int8SOut = Join-Path $TargetDir "rdna2_int8_static_shaders.bin"
     Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Int8SDir, $R2Int8SOddDir, $r2Int8SOut, "--int8-static")
 
+    $xmxOut = Join-Path $TargetDir "intel_xmx_shaders.bin"
+    $genXmxExe = Join-Path $ToolsDir "gen_intel_xmx.exe"
+    $packXmxExe = Join-Path $ToolsDir "pack_intel_xmx.exe"
+    if ((Test-Path $genXmxExe) -and (Test-Path $packXmxExe)) {
+        Write-Host "[3d/4] Building Intel Arc XMX (VK_KHR_cooperative_matrix) SPIR-V shader pack..." -ForegroundColor Cyan
+        Invoke-Checked $genXmxExe  @($XmxSpvDir)
+        Invoke-Checked $packXmxExe @($XmxSpvDir, $xmxOut)
+    }
+
     Write-Host "[4/4] Caching shader packs & FSR 4.0.2 core DLL in $LocalCache (shared across ALL games)..." -ForegroundColor Cyan
     if (!$NoCacheCopy) {
         $r3Cache      = Join-Path $LocalCache "rdna3_island.bin"
         $r2Cache      = Join-Path $LocalCache "rdna2_shaders.bin"
         $r2Int8Cache  = Join-Path $LocalCache "rdna2_int8_shaders.bin"
         $r2Int8SCache = Join-Path $LocalCache "rdna2_int8_static_shaders.bin"
+        $xmxCache     = Join-Path $LocalCache "intel_xmx_shaders.bin"
         $coreCache    = Join-Path $LocalCache "fsr402_core.dll"
         if ([IO.Path]::GetFullPath($r3Out) -ne [IO.Path]::GetFullPath($r3Cache))            { Copy-Item $r3Out $r3Cache -Force }
         if ([IO.Path]::GetFullPath($r2Out) -ne [IO.Path]::GetFullPath($r2Cache))            { Copy-Item $r2Out $r2Cache -Force }
         if ([IO.Path]::GetFullPath($r2Int8Out) -ne [IO.Path]::GetFullPath($r2Int8Cache))    { Copy-Item $r2Int8Out $r2Int8Cache -Force }
         if ([IO.Path]::GetFullPath($r2Int8SOut) -ne [IO.Path]::GetFullPath($r2Int8SCache))  { Copy-Item $r2Int8SOut $r2Int8SCache -Force }
+        if ((Test-Path $xmxOut) -and ([IO.Path]::GetFullPath($xmxOut) -ne [IO.Path]::GetFullPath($xmxCache))) { Copy-Item $xmxOut $xmxCache -Force }
         if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache))     { Copy-Item $OrigDllAbs $coreCache -Force }
         Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.7.3" -NoNewline
     }
@@ -806,6 +818,9 @@ try {
     Write-Host "  - $r2Out" -ForegroundColor Green
     Write-Host "  - $r2Int8Out (Experimental Safe Dynamic INT8 DP4A: RDNA2Int8=1)" -ForegroundColor Green
     Write-Host "  - $r2Int8SOut (Experimental Aggressive Static INT8 DP4A: RDNA2Int8=2)" -ForegroundColor Green
+    if (Test-Path $xmxOut) {
+        Write-Host "  - $xmxOut (Intel Arc XMX Hardware Cooperative Matrix SPIR-V pack)" -ForegroundColor Green
+    }
     if (!$NoCacheCopy) {
         Write-Host "  - $(Join-Path $LocalCache 'fsr402_core.dll') (enables FSR 4.0.1/3.1.x & single-DLL games!)" -ForegroundColor Green
     }
