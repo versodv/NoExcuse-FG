@@ -11,7 +11,8 @@
 
 **NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · **NoExcuse-FG (Auto / 2×–6× Frame Gen)** · [NoExcuse-SR (FSR4+ / FSR4−)](https://github.com/versodv/noexcuse-sr) · [NoExcuse-QC (QueueCut)](https://github.com/versodv/NoExcuse-QC) · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
 
-> **Solo Student Developer & Next Project (`NoExcuse-RR`):** Built and maintained by a single student developer in my spare time. I'm currently planning to start **NoExcuse-RR** (bringing neural **Ray Regeneration** to RDNA GPUs). If NoExcuse-FG has been useful to you and you'd like to help fund hardware/testing, supporting via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** truly makes a difference — thank you!
+> **Solo Student Developer — Hardware Test Bench Goal:** Built and maintained solo by a university student in my spare time. I'm currently expanding the ecosystem to bring **NoExcuse-RR (Neural Ray Regeneration)**, **Intel Arc Frame Generation**, **NVIDIA RTX 2000/3000 Frame Generation**, and full **RDNA 4 (RX 9000)** compatibility.  
+> To develop and verify directly on each architecture, I'm raising funds for a 4-GPU test bench: **RTX 2080 · RTX 3070/3080 · Intel Arc · RX 9070 XT** (~$3,000 total at local Turkish hardware prices). Every contribution via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** goes straight toward these test GPUs — thank you!
 
 ---
 
