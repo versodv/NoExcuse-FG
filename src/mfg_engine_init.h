@@ -315,7 +315,9 @@ static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
     g_mfg.tele.setBackendPath(p, fbReason);
     int gen = 0;
     if (p) {
-        if (strstr(p, "RDNA4"))           gen = 4;
+        if (strstr(p, "INTEL ARC [XMX"))  gen = 5;
+        else if (strstr(p, "INTEL ARC"))  gen = 6;
+        else if (strstr(p, "RDNA4"))      gen = 4;
         else if (strstr(p, "RDNA3"))      gen = 3;
         else if (strstr(p, "INT8-SCALE")) gen = 30;
         else if (strstr(p, "INT8-HYBRID") || strstr(p, "INT8-STATIC")) gen = 29;
@@ -604,7 +606,7 @@ static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& 
         int saveSc = (clampedI8 == 3 && (cfg.neuralScale == 50 || cfg.neuralScale == 75)) ? cfg.neuralScale : 0;
         snprintf(buf, sizeof(buf), "%d", saveSc);
         WritePrivateProfileStringA("Settings", "NeuralScale", buf, iniPath.c_str());
-    } else if (archGen == 3) {
+    } else if (archGen == 3 || archGen == 5) {
         int saveSc = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : 100;
         snprintf(buf, sizeof(buf), "%d", saveSc);
         WritePrivateProfileStringA("Settings", "NeuralScale", buf, iniPath.c_str());
@@ -713,7 +715,7 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
         g_mfg.desiredRdna2Profile.store(clampedI8, std::memory_order_release);
         g_mfg.desiredNeuralScale.store(saveSc, std::memory_order_release);
         g_mfg.hotSwapPending.store(true, std::memory_order_release);
-    } else if (archGen == 3) {
+    } else if (archGen == 3 || archGen == 5) {
         int saveSc = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : 100;
         g_mfg.desiredNeuralScale.store(saveSc, std::memory_order_release);
         g_mfg.hotSwapPending.store(true, std::memory_order_release);
@@ -1685,6 +1687,10 @@ static bool configureNeuralScale(ID3D12Device* dev, uint32_t dispW, uint32_t dis
     return sc.active;
 }
 
+static int getPendingNeuralScalePct() {
+    return g_mfg.pendingCreatePsos.scale.active ? g_mfg.pendingCreatePsos.scale.scalePct : 100;
+}
+
 static void beginRdna2HotSwap(int initShaderSet) {
     auto& hs = g_mfg.pendingCreatePsos.hotSwap;
     hs.enabled = true;
@@ -1769,7 +1775,6 @@ static void registerScaledIoPso(
 
 static void registerMlfgPassPso(int passId, ID3D12PipelineState* pso) {
     if (!pso || passId < 0 || passId > 190) return;
-    if (!g_mfg.pendingCreatePsos.scale.ready && !g_mfg.pendingCreatePsos.hotSwap.enabled) return;
     g_mfg.pendingCreatePsos.scale.psoPassMap.push_back({pso, passId});
 }
 

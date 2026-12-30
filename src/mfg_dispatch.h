@@ -138,10 +138,18 @@ static void applyPendingHotSwapLocked(EngineState::ContextPsos& cp, ID3D12Graphi
         g_mfg.activeNeuralScalePct.store(wantScalePct, std::memory_order_release);
         g_mfg.hasAnyNeuralScaleCtx.store(cp.scale.active, std::memory_order_release);
         g_mfg.hotSwapPending.store(false, std::memory_order_release);
+        intel_xmx::setLiveNeuralScale(wantScalePct);
         char label[64] = {};
-        if (wantScalePct == 75)      snprintf(label, sizeof(label), "RDNA3 BALANCED [FP16-SCALE75]");
-        else if (wantScalePct == 50) snprintf(label, sizeof(label), "RDNA3 FAST [FP16-SCALE50]");
-        else                         snprintf(label, sizeof(label), "RDNA3 NATIVE [FP16]");
+        const int curArch = g_mfg.backendArchGen.load(std::memory_order_relaxed);
+        if (curArch == 5) {
+            if (wantScalePct == 75)      snprintf(label, sizeof(label), "INTEL ARC [XMX-SCALE75]");
+            else if (wantScalePct == 50) snprintf(label, sizeof(label), "INTEL ARC [XMX-SCALE50]");
+            else                         snprintf(label, sizeof(label), "INTEL ARC [XMX]");
+        } else {
+            if (wantScalePct == 75)      snprintf(label, sizeof(label), "RDNA3 BALANCED [FP16-SCALE75]");
+            else if (wantScalePct == 50) snprintf(label, sizeof(label), "RDNA3 FAST [FP16-SCALE50]");
+            else                         snprintf(label, sizeof(label), "RDNA3 NATIVE [FP16]");
+        }
         setTeleBackendPath(label);
         if (g_mfg.log) {
             g_mfg.log("[RDNA-MLFG] LIVE HOT-SWAP -> %s (scale=%d%%, instant 0.0ms)\n", label, wantScalePct);
@@ -463,6 +471,7 @@ static uint32_t dispatchFrameGenMfg(
     const bool needNeuralScale  = g_mfg.hasAnyNeuralScaleCtx.load(std::memory_order_acquire);
     const bool needPsoSwap      = g_mfg.hotSwapPsoOverrideActive.load(std::memory_order_acquire);
     const bool hotSwapRequested = g_mfg.hotSwapPending.load(std::memory_order_acquire);
+    const bool needIntelXmx     = intel_xmx::isActive();
     const bool needHudGuard     = !g_mfg.hudlessGuardChecked &&
                                   g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                   !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
@@ -473,8 +482,8 @@ static uint32_t dispatchFrameGenMfg(
     const bool needDepthGuard2x = (mult <= 2) && (isDepthAwareWanted() || isFgGuardWanted());
     const bool needDiag         = g_mfg.pacingDiagEnabled;
 
-    if ((!wantAdaptiveNow && mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needHudGuard && !needNoHudless2x && !needAntiGhost2x && !needDepthGuard2x && !needDiag) ||
-        (isResetFrame && !needPsoSwap && !needNeuralScale) || !contextPtr || !cl || !out0 ||
+    if ((!wantAdaptiveNow && mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needIntelXmx && !needHudGuard && !needNoHudless2x && !needAntiGhost2x && !needDepthGuard2x && !needDiag) ||
+        (isResetFrame && !needPsoSwap && !needNeuralScale && !needIntelXmx) || !contextPtr || !cl || !out0 ||
         g_mfg.scShuttingDown.load(std::memory_order_seq_cst) ||
         g_mfg.scResizing.load(std::memory_order_seq_cst)) {
         ID3D12Device* tsDev = g_mfg.lastFgDevice.load(std::memory_order_acquire);
@@ -705,7 +714,7 @@ static uint32_t dispatchFrameGenMfg(
         const bool wantAntiGhost2x = !adaptActiveFrame && (mult <= 2) && isAntiGhostWanted();
         const bool wantFused2x     = !adaptActiveFrame && (mult <= 2) &&
                                      (isDepthAwareWanted() || isFgGuardWanted() || (wantNoHudless2x && isAntiGhostWanted()));
-        if (wantMfg || wantScale || wantPsoOv || wantGuard || wantNoHudless2x || wantAntiGhost2x || wantFused2x || g_mfg.pacingDiagEnabled) {
+        if (wantMfg || wantScale || wantPsoOv || needIntelXmx || wantGuard || wantNoHudless2x || wantAntiGhost2x || wantFused2x || g_mfg.pacingDiagEnabled) {
             if (!adaptActiveFrame) effMult = wantMfg ? mult : 2;
             slot = wantMfg ? (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS) : -1;
             if (wantMfg && slot >= 0 && ((adaptActiveFrame && adaptExtraCnt > 0) || !adaptActiveFrame) && hudFixWanted() && ensureHudRawTextures(fgDev)) {

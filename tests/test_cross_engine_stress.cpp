@@ -7053,6 +7053,62 @@ static int case_diablo4_static_camera_vfx_projectile_and_cursor_3x() {
     return (SUCCEEDED(devRem) && vfxOk && curOk && flow3dOk) ? 0 : 52;
 }
 
+// =========================================================================
+// CASE 53: Intel Arc XMX (ForceVulkanXMX=1) DX12<->Vulkan Timeline Handoff
+//          Verifies 31-pass FP8 island [156..186] in 1 Vulkan CoopMat CB,
+//          75% Neural Scale, 4X MFG, and mid-stream reset with zero GPU hang.
+// =========================================================================
+static int case_intel_xmx_vulkan_handoff_4x_and_reset() {
+    writeIni("[Settings]\nFrameGenMode=4\nAutoVrrCap=2\nForceVulkanXMX=1\nNeuralScale=75\n");
+    const uint32_t W = 1920, H = 1080;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    g_capturedOut0 = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    std::vector<uint8_t> bb(W * H * 4, 175);
+    bool presentFailed = false;
+    for (int f = 1; f <= 16; ++f) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        if (f == 13) { g_cbForceReset = false; g_captureNextNonResetOut0 = true; }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, (f == 1 || f == 9));
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(8);
+    }
+    env.waitQueue(env.cq);
+    bool nonBlack = false;
+    if (!g_captureNextNonResetOut0) {
+        auto rb = env.readbackTex(g_capturedOut0, D3D12_RESOURCE_STATE_COPY_SOURCE, 4);
+        size_t o = ((size_t)(H / 2) * W + (W / 2)) * 4;
+        nonBlack = (rb[o+0] > 40 && rb[o+1] > 40 && rb[o+2] > 40);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_capturedOut0->Release(); g_capturedOut0 = nullptr;
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    if (log.find("ForceVulkanXMX=1 requested but Vulkan CoopMat probe failed") != std::string::npos) {
+        printf("[CASE53 intel_xmx_vulkan_handoff_4x_and_reset] SKIP (Vulkan CoopMat unavailable on host GPU) devRem=0x%08lX\n",
+               (unsigned long)devRem);
+        return (presentFailed || FAILED(devRem)) ? 53 : 0;
+    }
+    const bool hasBridge  = (log.find("INTEL-XMX: Vulkan bridge READY") != std::string::npos);
+    const bool hasHandoff = (log.find("INTEL-XMX: First DX12<->Vulkan timeline handoff ACTIVE (31 passes in 1 Vulkan CB") != std::string::npos);
+    const bool hasLabel   = (log.find("Backend=INTEL ARC [XMX-SCALE75]") != std::string::npos);
+    printf("[CASE53 intel_xmx_vulkan_handoff_4x_and_reset] bridge=%d handoff31=%d label75=%d captured=%d nonBlack=%d devRem=0x%08lX\n",
+           hasBridge ? 1 : 0, hasHandoff ? 1 : 0, hasLabel ? 1 : 0,
+           !g_captureNextNonResetOut0 ? 1 : 0, nonBlack ? 1 : 0, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || !nonBlack || !hasBridge || !hasHandoff || !hasLabel) ? 53 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -7133,6 +7189,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "tonemap_mismatch_hudless_autodetach_2x") == 0) return case_tonemap_mismatch_hudless_autodetach_2x();
         if (strcmp(c, "poe2_2x_fused_depth_haloguard_isometric") == 0) return case_poe2_2x_fused_depth_haloguard_isometric();
         if (strcmp(c, "diablo4_static_camera_vfx_projectile_and_cursor_3x") == 0) return case_diablo4_static_camera_vfx_projectile_and_cursor_3x();
+        if (strcmp(c, "intel_xmx_vulkan_handoff_4x_and_reset") == 0) return case_intel_xmx_vulkan_handoff_4x_and_reset();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -7191,9 +7248,10 @@ int main(int argc, char** argv) {
         "dlssg_bridge_inverted_infinite_depth_and_basis",
         "tonemap_mismatch_hudless_autodetach_2x",
         "poe2_2x_fused_depth_haloguard_isometric",
-        "diablo4_static_camera_vfx_projectile_and_cursor_3x"
+        "diablo4_static_camera_vfx_projectile_and_cursor_3x",
+        "intel_xmx_vulkan_handoff_4x_and_reset"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (52 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (53 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

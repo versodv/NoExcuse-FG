@@ -134,7 +134,9 @@ $runtimeSetupTools = @(
     "patch_rdna2_fast_swm",
     "gen_rdna2_conv",
     "gen_rdna2_fasternet",
-    "pack_rdna2"
+    "pack_rdna2",
+    "gen_intel_xmx",
+    "pack_intel_xmx"
 )
 foreach ($name in ($buildTimeTools + $runtimeSetupTools)) {
     $src = Join-Path $RepoRoot "tools\$name.cpp"

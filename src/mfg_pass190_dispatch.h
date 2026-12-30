@@ -28,13 +28,22 @@ static void copyOutToExtra(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst) {
 }
 
 static void STDMETHODCALLTYPE hook_MfgSetPSO(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso) {
+    bool skipPsoCall = false;
     if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
         g_mfg.curClPso = pso;
         const auto* cp = g_mfg.activeDispatchCtx;
         if (cp) {
             const int pid = findMlfgPassId(cp->scale, pso);
             g_mfg.curClPassId = pid;
-            if (pid >= 0 && pid <= 190) {
+            if (intel_xmx::isActive() && pid >= 0) {
+                if (intel_xmx::isInVulkanIsland(cl) && pid > intel_xmx::ISLAND_END_PASS) {
+                    intel_xmx::leaveIslandToTail();
+                }
+                if (intel_xmx::isIslandPass(pid)) {
+                    skipPsoCall = true;
+                }
+            }
+            if (!skipPsoCall && pid >= 0 && pid <= 190) {
                 if (cp->hotSwap.enabled && cp->hotSwap.activeShaderSet != cp->hotSwap.initShaderSet) {
                     ID3D12PipelineState* alt = cp->hotSwap.setPsos[cp->hotSwap.activeShaderSet][pid];
                     if (alt) pso = alt;
@@ -49,6 +58,8 @@ static void STDMETHODCALLTYPE hook_MfgSetPSO(ID3D12GraphicsCommandList* cl, ID3D
             g_mfg.curClPassId = -1;
         }
     }
+    if (skipPsoCall || intel_xmx::isInVulkanIsland(cl)) return;
+    ID3D12GraphicsCommandList* targetCl = intel_xmx::getActiveTargetCl(cl);
     auto psoFn = g_mfg.origSetPSO.load(std::memory_order_relaxed);
     const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
     if (ovCnt > 0) {
@@ -61,7 +72,7 @@ static void STDMETHODCALLTYPE hook_MfgSetPSO(ID3D12GraphicsCommandList* cl, ID3D
             }
         }
     }
-    psoFn(cl, pso);
+    psoFn(targetCl, pso);
 }
 
 static EngineState::PfnDevCopySimple resolveDevCopySimple(ID3D12Device* dev) {
@@ -142,6 +153,8 @@ static void STDMETHODCALLTYPE hook_MfgSetHeaps(ID3D12GraphicsCommandList* cl, UI
             }
         }
     }
+    if (intel_xmx::isInVulkanIsland(cl)) return;
+    ID3D12GraphicsCommandList* targetCl = intel_xmx::getActiveTargetCl(cl);
     auto fn = g_mfg.origSetHeaps.load(std::memory_order_relaxed);
     const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
     if (ovCnt > 0) {
@@ -154,13 +167,15 @@ static void STDMETHODCALLTYPE hook_MfgSetHeaps(ID3D12GraphicsCommandList* cl, UI
             }
         }
     }
-    fn(cl, numHeaps, heaps);
+    fn(targetCl, numHeaps, heaps);
 }
 
 static void STDMETHODCALLTYPE hook_MfgSetRootSig(ID3D12GraphicsCommandList* cl, ID3D12RootSignature* rs) {
     if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
         g_mfg.curAmdRootSig = rs;
     }
+    if (intel_xmx::isInVulkanIsland(cl)) return;
+    ID3D12GraphicsCommandList* targetCl = intel_xmx::getActiveTargetCl(cl);
     auto fn = g_mfg.origSetRootSig.load(std::memory_order_relaxed);
     const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
     if (ovCnt > 0) {
@@ -173,13 +188,15 @@ static void STDMETHODCALLTYPE hook_MfgSetRootSig(ID3D12GraphicsCommandList* cl, 
             }
         }
     }
-    fn(cl, rs);
+    fn(targetCl, rs);
 }
 
 static void STDMETHODCALLTYPE hook_MfgSetRootTbl(ID3D12GraphicsCommandList* cl, UINT slot, D3D12_GPU_DESCRIPTOR_HANDLE gh) {
     if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire) && slot < 4u) {
         g_mfg.curAmdRootTbl[slot] = gh.ptr;
     }
+    if (intel_xmx::isInVulkanIsland(cl)) return;
+    ID3D12GraphicsCommandList* targetCl = intel_xmx::getActiveTargetCl(cl);
     auto fn = g_mfg.origSetRootTbl.load(std::memory_order_relaxed);
     const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
     if (ovCnt > 0) {
@@ -192,7 +209,7 @@ static void STDMETHODCALLTYPE hook_MfgSetRootTbl(ID3D12GraphicsCommandList* cl, 
             }
         }
     }
-    fn(cl, slot, gh);
+    fn(targetCl, slot, gh);
 }
 
 static void STDMETHODCALLTYPE hook_MfgSetCBV(ID3D12GraphicsCommandList* cl, UINT slot, D3D12_GPU_VIRTUAL_ADDRESS addr) {
@@ -212,6 +229,8 @@ static void STDMETHODCALLTYPE hook_MfgSetCBV(ID3D12GraphicsCommandList* cl, UINT
             g_mfg.curAmdCbv[slot] = addr;
         }
     }
+    if (intel_xmx::isInVulkanIsland(cl)) return;
+    ID3D12GraphicsCommandList* targetCl = intel_xmx::getActiveTargetCl(cl);
     auto cbvFn = g_mfg.origSetCBV.load(std::memory_order_relaxed);
     const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
     if (ovCnt > 0) {
@@ -224,7 +243,7 @@ static void STDMETHODCALLTYPE hook_MfgSetCBV(ID3D12GraphicsCommandList* cl, UINT
             }
         }
     }
-    cbvFn(cl, slot, addr);
+    cbvFn(targetCl, slot, addr);
 }
 
 static const char kDiagInspHlsl[] =
@@ -994,6 +1013,35 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
     }
     if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
         auto* cp = g_mfg.activeDispatchCtx;
+        // Intel Arc XMX (Vulkan VK_KHR_cooperative_matrix): intercept closed 31-pass FP8 island [156..186]
+        if (intel_xmx::isActive() && cp) {
+            const int pid = g_mfg.curClPassId;
+            if (intel_xmx::isIslandPass(pid)) {
+                const auto* sl = activeScaleSlot(cp->scale);
+                UINT vgx = gx, vgy = gy;
+                if (sl && pid >= 0 && pid < 190) {
+                    const auto& sd = sl->disp[pid];
+                    if (sd.kind == 1)      { vgx = sd.gx; vgy = sd.gy; }
+                    else if (sd.kind == 4) { vgx = std::max(vgx, sd.gx); }
+                }
+                if (!intel_xmx::isInVulkanIsland(cl)) {
+                    auto setHeapsFn   = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetHeaps.load(std::memory_order_acquire)   : g_mfg.origSetHeaps.load(std::memory_order_relaxed);
+                    auto setRootSigFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootSig.load(std::memory_order_acquire) : g_mfg.origSetRootSig.load(std::memory_order_relaxed);
+                    intel_xmx::beginIslandSplit(cl, cp->fgDevice, g_mfg.curAmdHeaps, g_mfg.curAmdHeapCount, g_mfg.curAmdRootSig, setHeapsFn, setRootSigFn);
+                }
+                if (intel_xmx::isInVulkanIsland(cl)) {
+                    intel_xmx::recordIslandPass(pid, vgx, vgy, gz, sl ? sl->neuralW : 0u, sl ? sl->neuralH : 0u);
+                    if (pid == intel_xmx::ISLAND_END_PASS) {
+                        intel_xmx::leaveIslandToTail();
+                    }
+                    g_mfg.curClPassId = -1;
+                    return;
+                }
+            } else if (intel_xmx::isInVulkanIsland(cl) && pid > intel_xmx::ISLAND_END_PASS) {
+                intel_xmx::leaveIslandToTail();
+            }
+        }
+        ID3D12GraphicsCommandList* targetCl = intel_xmx::getActiveTargetCl(cl);
         const int s = g_mfg.curDispatchSlot;
         EngineState::Pass190Set* ps = nullptr;
         if (cp && cp->set4k.psoStock190 && g_mfg.curClPso == cp->set4k.psoStock190)      ps = &cp->set4k;
@@ -1008,7 +1056,7 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
             // Route 2X through fused 1-dispatch adaptive pipeline (synthCnt=1, extraCnt=0, ZERO extraRing/VRAM)
             // whenever Depth-Aware, Halo Guard (FgGuard), or HUDLess=NO + Anti-Ghost is enabled!
             const bool wantFused2x = isDepthAwareWanted() || isFgGuardWanted() || (noHudlessNow && isAntiGhostWanted());
-            if (wantFused2x && tryFusedMultiDispatch(cl, cp, ps, psoBase2x, gx, gy, gz, matchedOv, dispFn, psoFn)) {
+            if (wantFused2x && tryFusedMultiDispatch(targetCl, cp, ps, psoBase2x, gx, gy, gz, matchedOv, dispFn, psoFn)) {
                 return;
             }
             ID3D12PipelineState* psoT50 = nullptr;
@@ -1022,7 +1070,7 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
                 psoT50 = psoBase2x;
             }
             if (psoT50 && psoT50 != g_mfg.curClPso) {
-                psoFn(cl, psoT50);
+                psoFn(targetCl, psoT50);
             }
             if (cp && cp->fgDevice && cp->multiDescInc == 0) {
                 cp->multiDescInc = cp->fgDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1032,22 +1080,22 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
                 cp && cp->fgDevice && cp->multiDescInc > 0 &&
                 g_mfg.curAmdRootSig && g_mfg.curAmdRootTbl[1] >= g_mfg.curAmdHeapGpu && g_mfg.curAmdCbv[2] != 0)
             {
-                dispFn(cl, gx, gy, gz);
+                dispFn(targetCl, gx, gy, gz);
                 auto setRootSigFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootSig.load(std::memory_order_acquire) : g_mfg.origSetRootSig.load(std::memory_order_relaxed);
                 auto setRootTblFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootTbl.load(std::memory_order_acquire) : g_mfg.origSetRootTbl.load(std::memory_order_relaxed);
                 auto cbvFn        = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetCBV.load(std::memory_order_acquire)     : g_mfg.origSetCBV.load(std::memory_order_relaxed);
-                if (runDiagPass190Inspector(cp->fgDevice, cl, {g_mfg.curAmdRootTbl[1] + 1ULL * cp->multiDescInc}, g_mfg.curAmdCbv[2],
+                if (runDiagPass190Inspector(cp->fgDevice, targetCl, {g_mfg.curAmdRootTbl[1] + 1ULL * cp->multiDescInc}, g_mfg.curAmdCbv[2],
                                             setRootSigFn, psoFn, setRootTblFn, cbvFn, dispFn)) {
-                    setRootSigFn(cl, g_mfg.curAmdRootSig);
-                    psoFn(cl, psoT50);
-                    setRootTblFn(cl, 0, {g_mfg.curAmdRootTbl[0]});
-                    setRootTblFn(cl, 1, {g_mfg.curAmdRootTbl[1]});
-                    cbvFn(cl, 2, g_mfg.curAmdCbv[2]);
-                    cbvFn(cl, 3, g_mfg.curAmdCbv[3]);
+                    setRootSigFn(targetCl, g_mfg.curAmdRootSig);
+                    psoFn(targetCl, psoT50);
+                    setRootTblFn(targetCl, 0, {g_mfg.curAmdRootTbl[0]});
+                    setRootTblFn(targetCl, 1, {g_mfg.curAmdRootTbl[1]});
+                    cbvFn(targetCl, 2, g_mfg.curAmdCbv[2]);
+                    cbvFn(targetCl, 3, g_mfg.curAmdCbv[3]);
                 }
                 return;
             }
-            dispFn(cl, gx, gy, gz);
+            dispFn(targetCl, gx, gy, gz);
             return;
         }
         if (ps && g_mfg.curDispatchOut && (g_mfg.curDispatchMult >= 3 || (g_mfg.curDispatchAdaptive && g_mfg.curDispatchAdaptSynthCnt >= 1))) {
@@ -1060,20 +1108,20 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
             ID3D12PipelineState* psoT50 = (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled)
                 ? cp->hotSwap.psoPass190Scaled : ps->psoStock190;
             // Fast path: FUSED 1-dispatch pass190_multi (writes u1..u5 + optional u6=g0Raw directly -> ZERO CopyResource!)
-            if (tryFusedMultiDispatch(cl, cp, ps, psoT50, gx, gy, gz, matchedOv, dispFn, psoFn)) {
+            if (tryFusedMultiDispatch(targetCl, cp, ps, psoT50, gx, gy, gz, matchedOv, dispFn, psoFn)) {
                 return;
             }
             auto finishExtraDispatch = [&]() {
-                if (g_mfg.curHudRaw) copyOutToExtra(cl, g_mfg.curHudRaw);
-                psoFn(cl, psoT50);
+                if (g_mfg.curHudRaw) copyOutToExtra(targetCl, g_mfg.curHudRaw);
+                psoFn(targetCl, psoT50);
                 g_mfg.dispatchedExtra = true;
             };
             if (g_mfg.curDispatchMult == 3 && g_mfg.extraRing[s][0]) {
                 auto* p33 = getOrCreatePso(cp, ps, EngineState::PSO_T33);
                 auto* p67 = getOrCreatePso(cp, ps, EngineState::PSO_T67);
                 if (p33 && p67) {
-                    psoFn(cl, p67); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
-                    psoFn(cl, p33); dispFn(cl, gx, gy, gz);
+                    psoFn(targetCl, p67); dispFn(targetCl, gx, gy, gz); copyOutToExtra(targetCl, g_mfg.extraRing[s][0]);
+                    psoFn(targetCl, p33); dispFn(targetCl, gx, gy, gz);
                     finishExtraDispatch();
                     return;
                 }
@@ -1081,9 +1129,9 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
                 auto* p25 = getOrCreatePso(cp, ps, EngineState::PSO_T25);
                 auto* p75 = getOrCreatePso(cp, ps, EngineState::PSO_T75);
                 if (p25 && p75) {
-                    psoFn(cl, p75);    dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
-                    psoFn(cl, psoT50); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
-                    psoFn(cl, p25);    dispFn(cl, gx, gy, gz);
+                    psoFn(targetCl, p75);    dispFn(targetCl, gx, gy, gz); copyOutToExtra(targetCl, g_mfg.extraRing[s][1]);
+                    psoFn(targetCl, psoT50); dispFn(targetCl, gx, gy, gz); copyOutToExtra(targetCl, g_mfg.extraRing[s][0]);
+                    psoFn(targetCl, p25);    dispFn(targetCl, gx, gy, gz);
                     finishExtraDispatch();
                     return;
                 }
@@ -1094,10 +1142,10 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
                 auto* p60 = getOrCreatePso(cp, ps, EngineState::PSO_T60);
                 auto* p80 = getOrCreatePso(cp, ps, EngineState::PSO_T80);
                 if (p20 && p40 && p60 && p80) {
-                    psoFn(cl, p80); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][2]);
-                    psoFn(cl, p60); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
-                    psoFn(cl, p40); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
-                    psoFn(cl, p20); dispFn(cl, gx, gy, gz);
+                    psoFn(targetCl, p80); dispFn(targetCl, gx, gy, gz); copyOutToExtra(targetCl, g_mfg.extraRing[s][2]);
+                    psoFn(targetCl, p60); dispFn(targetCl, gx, gy, gz); copyOutToExtra(targetCl, g_mfg.extraRing[s][1]);
+                    psoFn(targetCl, p40); dispFn(targetCl, gx, gy, gz); copyOutToExtra(targetCl, g_mfg.extraRing[s][0]);
+                    psoFn(targetCl, p20); dispFn(targetCl, gx, gy, gz);
                     finishExtraDispatch();
                     return;
                 }
@@ -1108,11 +1156,11 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
                 auto* p67 = getOrCreatePso(cp, ps, EngineState::PSO_T67);
                 auto* p83 = getOrCreatePso(cp, ps, EngineState::PSO_T83);
                 if (p17 && p33 && p67 && p83) {
-                    psoFn(cl, p83);    dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][3]);
-                    psoFn(cl, p67);    dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][2]);
-                    psoFn(cl, psoT50); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
-                    psoFn(cl, p33);    dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
-                    psoFn(cl, p17);    dispFn(cl, gx, gy, gz);
+                    psoFn(targetCl, p83);    dispFn(targetCl, gx, gy, gz); copyOutToExtra(targetCl, g_mfg.extraRing[s][3]);
+                    psoFn(targetCl, p67);    dispFn(targetCl, gx, gy, gz); copyOutToExtra(targetCl, g_mfg.extraRing[s][2]);
+                    psoFn(targetCl, psoT50); dispFn(targetCl, gx, gy, gz); copyOutToExtra(targetCl, g_mfg.extraRing[s][1]);
+                    psoFn(targetCl, p33);    dispFn(targetCl, gx, gy, gz); copyOutToExtra(targetCl, g_mfg.extraRing[s][0]);
+                    psoFn(targetCl, p17);    dispFn(targetCl, gx, gy, gz);
                     finishExtraDispatch();
                     return;
                 }
@@ -1135,8 +1183,11 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
             }
         }
         g_mfg.curClPassId = -1;
+        dispFn(targetCl, gx, gy, gz);
+        return;
     }
-    dispFn(cl, gx, gy, gz);
+    if (intel_xmx::isInVulkanIsland(cl)) return;
+    dispFn(intel_xmx::getActiveTargetCl(cl), gx, gy, gz);
 }
 
 static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
