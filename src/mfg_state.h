@@ -532,6 +532,7 @@ struct EngineState {
         int64_t   g0SigQpc = 0;
         void*     al2Ext = nullptr;
         int       al2Src = 0;
+        bool      al2IsNonNative = false;
         UINT      subFlags = 0;
         UINT      baseSubFlags = 0;
         bool      doDiag = false;

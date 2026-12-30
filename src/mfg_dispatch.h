@@ -1019,7 +1019,8 @@ static bool triggerOptiCollectLog() {
 }
 
 static void applyOptiUiSettings(const OverlaySettings& newCfg, bool tearFree,
-                                int hudFixOpt = -1, int disableHudlessOpt = -1) {
+                                int hudFixOpt = -1, int disableHudlessOpt = -1,
+                                bool saveToDisk = true) {
     OverlaySettings prevCfg{};
     int curMult = g_mfg.multiplier.load(std::memory_order_acquire);
     bool multChanged = false;
@@ -1080,5 +1081,7 @@ static void applyOptiUiSettings(const OverlaySettings& newCfg, bool tearFree,
     g_mfg.dfgSwitchGraceUntilTick = nowTick + 2000ULL;
     g_mfg.dfgBlockedDownMult = 0;
     g_mfg.dfgProbeFailUtil = 0.0;
-    saveSettingsToIni(newCfg, curMult, multChanged);
+    if (saveToDisk) {
+        saveSettingsToIni(newCfg, curMult, multChanged);
+    }
 }

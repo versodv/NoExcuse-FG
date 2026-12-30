@@ -6,7 +6,7 @@
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.7.3", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.8.0-preview.1", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false, bool enableDebugPacingLines = false)
 {
     g_mfg.log = logFn;
@@ -846,6 +846,8 @@ static void releasePresentGpuResources() {
     g_mfg.deferredRealSaveH = 0;
     g_mfg.deferredRealSaveFmt = DXGI_FORMAT_UNKNOWN;
     g_mfg.deferredBurst.active = false;
+    g_mfg.deferredBurst.al2Ext = nullptr;
+    g_mfg.deferredBurst.al2IsNonNative = false;
     g_mfg.adaptSwallowNextCase2 = false;
     g_mfg.adaptPhase = 0.0;
     g_mfg.adaptLastT = 1.0;

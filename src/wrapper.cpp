@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.7.3";
+static constexpr const char* kProductVersion = "1.8.0-preview.1";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -710,7 +710,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.7.3 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.8.0-preview.1 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -1418,6 +1418,45 @@ static bool isRdna3PciDevice(uint32_t vendorId, uint32_t deviceId) {
     return false;
 }
 
+static bool isRdna2PciDevice(uint32_t vendorId, uint32_t deviceId) {
+    if (vendorId != 0x1002u) return false;
+    // Navi 21/22/23/24 (RDNA 2 discrete RX 6000 series)
+    if (deviceId >= 0x73A0u && deviceId <= 0x743Fu) return true;
+    // RDNA 2 APUs (Van Gogh, Raphael, Mendocino)
+    if (deviceId == 0x163Fu || deviceId == 0x164Du || deviceId == 0x164Eu || deviceId == 0x1506u) return true;
+    return false;
+}
+
+static bool isRunningUnderWine() {
+    HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+    return (hNtdll && GetProcAddress(hNtdll, "wine_get_version") != nullptr);
+}
+
+static GpuPath resolveAmdProbePath(bool hasFp8Wmma, bool hasFp16Wmma,
+                                   uint32_t vendorId, uint32_t deviceId,
+                                   bool isWine, bool* outSpoofBlocked = nullptr) {
+    if (outSpoofBlocked) *outSpoofBlocked = false;
+    if (hasFp8Wmma) {
+        // Guard against spoofed FP8 WMMA probe (e.g. OptiScaler Fsr4GpuSupport=1 on RDNA 3/2).
+        // On Windows, known RDNA 3/3.5, RDNA 2, or non-AMD PCI IDs cannot execute native RDNA 4 FP8 WMMA.
+        // Linux/Proton (Wine) is excluded so DXIL_SPIRV_CONFIG=wmma_rdna3_workaround keeps working,
+        // and unknown future AMD PCI IDs (e.g. RDNA 5+) remain allowed.
+        if (!isWine && vendorId != 0) {
+            if (isRdna3PciDevice(vendorId, deviceId)) {
+                if (outSpoofBlocked) *outSpoofBlocked = true;
+                return GpuPath::RDNA3_FP16;
+            }
+            if (isRdna2PciDevice(vendorId, deviceId) || vendorId != 0x1002u) {
+                if (outSpoofBlocked) *outSpoofBlocked = true;
+                return GpuPath::RDNA2_SWM;
+            }
+        }
+        return GpuPath::RDNA4_NATIVE;
+    }
+    if (hasFp16Wmma) return GpuPath::RDNA3_FP16;
+    return GpuPath::RDNA2_SWM;
+}
+
 static std::string g_backendFallbackReason = "none";
 
 static GpuPath detectGpuPath(ID3D12Device* dev) {
@@ -1536,10 +1575,16 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
     }
 
     GpuPath path = GpuPath::RDNA2_SWM;
+    const bool isWine = isRunningUnderWine();
+    bool spoofBlocked = false;
     if (probeRan) {
-        if (hasFp8Wmma)       path = GpuPath::RDNA4_NATIVE;
-        else if (hasFp16Wmma) path = GpuPath::RDNA3_FP16;
-        else                  path = GpuPath::RDNA2_SWM;
+        path = resolveAmdProbePath(hasFp8Wmma, hasFp16Wmma, g_detectedVendorId, g_detectedDeviceId, isWine, &spoofBlocked);
+        if (spoofBlocked) {
+            g_backendFallbackReason = "Blocked spoofed FP8 WMMA probe via PCI ID guard";
+            logMsg("[RDNA-MLFG] WARN: Blocked spoofed Hardware FP8 WMMA probe on PCI 0x%04X:0x%04X (e.g. OptiScaler Fsr4GpuSupport=1) -> using %s!\n",
+                g_detectedVendorId, g_detectedDeviceId,
+                path == GpuPath::RDNA3_FP16 ? "RDNA3/3.5 HW-WMMA FP16" : "RDNA2/Generic Pure-SM6.6");
+        }
     } else {
         // Fallback for wrapped ID3D12Device* (e.g. AGS/OptiScaler/Overlay): query DXGI adapter LUID
         LUID luid = dev->GetAdapterLuid();
@@ -2505,7 +2550,12 @@ static void optiFgDrawTab(void*) {
     bool tearFree = snap.tearFree;
     bool hudFix = snap.hudFixEnabled;
     int32_t dhMode = std::clamp(snap.disableHudlessCfg, 0, 2);
-    bool changed = false;
+    const mfg::OverlaySettings origCfg = cfg;
+    const bool origTearFree = tearFree;
+    const bool origHudFix = hudFix;
+    const int32_t origDhMode = dhMode;
+    const int32_t origBaseCap = g_cfgTargetBaseFps;
+    bool commitDisk = false;
 
     if (OPTI_API_HAS(api, Section)) {
         char secBuf[96];
@@ -2571,29 +2621,42 @@ static void optiFgDrawTab(void*) {
             api->ItemTooltip("In DLSSG / FlipMeter mode, set the multiplier in OptiScaler's Frame Generation -> DLSSG Settings.");
         }
     } else if (OPTI_API_HAS(api, Combo) && api->Combo("FG Mode##ne_fg_mode", &fgIdx, fgModes, 6, nullptr)) {
-        cfg.selectedMode = (fgIdx == 0) ? mfg::MODE_DFG : (fgIdx + 1);
-        if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "FgMode", cfg.selectedMode);
-        changed = true;
+        const int newMode = (fgIdx == 0) ? mfg::MODE_DFG : (fgIdx + 1);
+        if (newMode != cfg.selectedMode) {
+            cfg.selectedMode = newMode;
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "FgMode", cfg.selectedMode);
+            commitDisk = true;
+        }
     }
 
     if (!snap.dlssgBridge && cfg.selectedMode == mfg::MODE_DFG) {
         const char* autoModes[2] = { "Adaptive (Fractional 1.0x-6.0x)", "Tier (Integer 2x-6x)" };
         int32_t amIdx = cfg.dfgAdaptive ? 0 : 1;
         if (OPTI_API_HAS(api, Combo) && api->Combo("Auto Mode##ne_fg_dfg_adapt", &amIdx, autoModes, 2, nullptr)) {
-            cfg.dfgAdaptive = (amIdx == 0);
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAdaptive", cfg.dfgAdaptive);
-            changed = true;
+            const bool newAdapt = (amIdx == 0);
+            if (newAdapt != cfg.dfgAdaptive) {
+                cfg.dfgAdaptive = newAdapt;
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAdaptive", cfg.dfgAdaptive);
+                commitDisk = true;
+            }
         }
         if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Auto Target Monitor Hz##ne_fg_dfg_auto", &cfg.dfgAuto)) {
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAuto", cfg.dfgAuto);
-            changed = true;
+            if (cfg.dfgAuto != origCfg.dfgAuto) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAuto", cfg.dfgAuto);
+                commitDisk = true;
+            }
         }
         if (!cfg.dfgAuto) {
             int32_t tgt = cfg.dfgTargetFps;
             if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Target Output FPS##ne_fg_dfg_tgt", &tgt, 60, 360, "%d FPS")) {
-                cfg.dfgTargetFps = tgt;
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DfgTargetFps", tgt);
-                changed = true;
+                if (tgt != cfg.dfgTargetFps) {
+                    cfg.dfgTargetFps = tgt;
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DfgTargetFps", tgt);
+                    if (!OPTI_API_HAS(api, ItemDeactivatedAfterEdit)) commitDisk = true;
+                }
+            }
+            if (OPTI_API_HAS(api, ItemDeactivatedAfterEdit) && api->ItemDeactivatedAfterEdit()) {
+                commitDisk = true;
             }
         }
     }
@@ -2608,50 +2671,71 @@ static void optiFgDrawTab(void*) {
         const char* vrrItems[3] = { "Manual Hz", "Auto (Monitor Hz)", "Off (Uncapped)" };
         int32_t vrrIdx = std::clamp(cfg.vrrMode, 0, 2);
         if (OPTI_API_HAS(api, Combo) && api->Combo("VRR Cap##ne_fg_vrr", &vrrIdx, vrrItems, 3, nullptr)) {
-            cfg.vrrMode = vrrIdx;
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "VrrMode", vrrIdx);
-            changed = true;
+            if (vrrIdx != cfg.vrrMode) {
+                cfg.vrrMode = vrrIdx;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "VrrMode", vrrIdx);
+                commitDisk = true;
+            }
         }
         if (cfg.vrrMode == mfg::VRR_MANUAL) {
             int32_t mhz = cfg.vrrManualHz;
             if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Manual VRR Hz##ne_fg_vrr_hz", &mhz, 30, 360, "%d Hz")) {
-                cfg.vrrManualHz = mhz;
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "ManualVrrHz", mhz);
-                changed = true;
+                if (mhz != cfg.vrrManualHz) {
+                    cfg.vrrManualHz = mhz;
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "ManualVrrHz", mhz);
+                    if (!OPTI_API_HAS(api, ItemDeactivatedAfterEdit)) commitDisk = true;
+                }
+            }
+            if (OPTI_API_HAS(api, ItemDeactivatedAfterEdit) && api->ItemDeactivatedAfterEdit()) {
+                commitDisk = true;
             }
         }
         {
             int32_t baseCap = g_cfgTargetBaseFps;
             if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Base FPS Cap (0=Off)##ne_fg_basecap", &baseCap, 0, 240, baseCap > 0 ? "%d Base FPS" : "Off")) {
-                g_cfgTargetBaseFps = std::clamp(baseCap, 0, 360);
-                g_pacerNextQpc.QuadPart = 0;
-                mfg::setTargetBaseFps(g_cfgTargetBaseFps);
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "TargetBaseFps", g_cfgTargetBaseFps);
-                changed = true;
+                const int32_t clampedCap = std::clamp(baseCap, 0, 360);
+                if (clampedCap != g_cfgTargetBaseFps) {
+                    g_cfgTargetBaseFps = clampedCap;
+                    g_pacerNextQpc.QuadPart = 0;
+                    mfg::setTargetBaseFps(g_cfgTargetBaseFps);
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "TargetBaseFps", g_cfgTargetBaseFps);
+                    if (!OPTI_API_HAS(api, ItemDeactivatedAfterEdit)) commitDisk = true;
+                }
+            }
+            if (OPTI_API_HAS(api, ItemDeactivatedAfterEdit) && api->ItemDeactivatedAfterEdit()) {
+                commitDisk = true;
             }
             if (OPTI_API_HAS(api, ItemTooltip)) {
                 api->ItemTooltip("Game-thread pacer-synced frame limiter (0 = Off). Prefer NoExcuse-FG VRR Cap or Base FPS Cap over OptiScaler's Frame Rate Limit for lowest latency & smooth 1/N pacing.");
             }
         }
         if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Tear-Free Mailbox##ne_fg_tearfree", &tearFree)) {
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "TearFree", tearFree);
-            changed = true;
+            if (tearFree != origTearFree) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "TearFree", tearFree);
+                commitDisk = true;
+            }
         }
     }
 
     if (OPTI_API_HAS(api, Section)) api->Section("Image Quality Guards (Opt-In)");
 
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Depth-Aware Disocclusion##ne_fg_depth", &cfg.depthAware)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DepthAware", cfg.depthAware);
-        changed = true;
+        if (cfg.depthAware != origCfg.depthAware) {
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DepthAware", cfg.depthAware);
+            commitDisk = true;
+        }
     }
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Halo Guard (2x-6x)##ne_fg_halo", &cfg.fgGuard)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HaloGuard", cfg.fgGuard);
-        changed = true;
+        if (cfg.fgGuard != origCfg.fgGuard) {
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HaloGuard", cfg.fgGuard);
+            commitDisk = true;
+        }
     }
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Anti-Ghost (2x-6x)##ne_fg_antighost", &cfg.antiGhost)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "AntiGhost", cfg.antiGhost);
-        changed = true;
+        if (cfg.antiGhost != origCfg.antiGhost) {
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "AntiGhost", cfg.antiGhost);
+            commitDisk = true;
+        }
     }
 
     if (OPTI_API_HAS(api, Section)) api->Section("Low Latency (QueueCut)");
@@ -2678,9 +2762,11 @@ static void optiFgDrawTab(void*) {
         const char* qcItems[4] = { "Off", "Auto (Recommended)", "Conservative", "Aggressive" };
         int32_t qcIdx = std::clamp(cfg.llMode, 0, 3);
         if (OPTI_API_HAS(api, Combo) && api->Combo("QueueCut##ne_fg_qc", &qcIdx, qcItems, 4, nullptr)) {
-            cfg.llMode = qcIdx;
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "QueueCut", qcIdx);
-            changed = true;
+            if (qcIdx != cfg.llMode) {
+                cfg.llMode = qcIdx;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "QueueCut", qcIdx);
+                commitDisk = true;
+            }
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
             api->ItemTooltip("Cuts render-queue input latency when Anti-Lag 2 is absent. Automatically yields & locks Off if Anti-Lag 2 activates.");
@@ -2692,13 +2778,15 @@ static void optiFgDrawTab(void*) {
         const char* r2Items[4] = { "Native (FP16 100%)", "Quality (INT8 100%)", "Balanced (INT8 100%)", "Fast (INT8 Scaled)" };
         int32_t r2Idx = std::clamp(cfg.rdna2Int8, 0, 3);
         if (OPTI_API_HAS(api, Combo) && api->Combo("RDNA 2 Profile##ne_fg_r2", &r2Idx, r2Items, 4, nullptr)) {
-            cfg.rdna2Int8 = r2Idx;
-            if (r2Idx < 3) cfg.neuralScale = 0;
-            if (OPTI_API_HAS(api, SetInt)) {
-                api->SetInt(plugin, "Rdna2Profile", r2Idx);
-                api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+            if (r2Idx != cfg.rdna2Int8) {
+                cfg.rdna2Int8 = r2Idx;
+                if (r2Idx < 3) cfg.neuralScale = 0;
+                if (OPTI_API_HAS(api, SetInt)) {
+                    api->SetInt(plugin, "Rdna2Profile", r2Idx);
+                    api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                }
+                commitDisk = true;
             }
-            changed = true;
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
             api->ItemTooltip("Balanced (INT8 100%) recommended on RX 6800/6900 XT (1440p); Fast (75%) on RX 6600/6700 XT or 4K. Native FP16 is slowest (~2.5x heavier).");
@@ -2707,9 +2795,12 @@ static void optiFgDrawTab(void*) {
             const char* scItems[2] = { "75% (Auto / Balanced)", "50% (Performance)" };
             int32_t scIdx = (cfg.neuralScale == 50) ? 1 : 0;
             if (OPTI_API_HAS(api, Combo) && api->Combo("Neural Scale (Fast)##ne_fg_r2_sc", &scIdx, scItems, 2, nullptr)) {
-                cfg.neuralScale = (scIdx == 1) ? 50 : 75;
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
-                changed = true;
+                const int newScale = (scIdx == 1) ? 50 : 75;
+                if (newScale != cfg.neuralScale) {
+                    cfg.neuralScale = newScale;
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                    commitDisk = true;
+                }
             }
         }
     } else if (isRdna3 || isIntelXmx) {
@@ -2717,16 +2808,21 @@ static void optiFgDrawTab(void*) {
         const char* scItems[3] = { "100% (Native)", "75% (Quality)", "50% (Performance)" };
         int32_t scIdx = (cfg.neuralScale == 50) ? 2 : ((cfg.neuralScale == 75) ? 1 : 0);
         if (OPTI_API_HAS(api, Combo) && api->Combo("Neural Scale##ne_fg_r3_sc", &scIdx, scItems, 3, nullptr)) {
-            cfg.neuralScale = (scIdx == 2) ? 50 : ((scIdx == 1) ? 75 : 100);
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
-            changed = true;
+            const int newScale = (scIdx == 2) ? 50 : ((scIdx == 1) ? 75 : 100);
+            if (newScale != cfg.neuralScale) {
+                cfg.neuralScale = newScale;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                commitDisk = true;
+            }
         }
     }
 
     if (OPTI_API_HAS(api, Section)) api->Section("HUD & Diagnostics");
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("HUD-FIX (3x-6x UI Transfer)##ne_fg_hudfix", &hudFix)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HudFix", hudFix);
-        changed = true;
+        if (hudFix != origHudFix) {
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HudFix", hudFix);
+            commitDisk = true;
+        }
     }
     if (OPTI_API_HAS(api, ItemTooltip)) {
         api->ItemTooltip("Transfers UI onto 3x-6x extra frames for games using PresentCallback or RegisterUiResourceDX12.");
@@ -2734,8 +2830,10 @@ static void optiFgDrawTab(void*) {
     {
         const char* dhItems[3] = { "Auto (Guard)", "Force Off (Use Present)", "Keep Game HUDLess" };
         if (OPTI_API_HAS(api, Combo) && api->Combo("HUDLess Mode##ne_fg_dh", &dhMode, dhItems, 3, nullptr)) {
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DisableHudless", dhMode);
-            changed = true;
+            if (dhMode != origDhMode) {
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DisableHudless", dhMode);
+                commitDisk = true;
+            }
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
             api->ItemTooltip("Auto detects all-black/broken HUDLess buffers automatically. Keep forces game HUDLess untouched.");
@@ -2760,14 +2858,32 @@ static void optiFgDrawTab(void*) {
         }
     }
 
-    if (changed) {
-        mfg::applyOptiUiSettings(cfg, tearFree, hudFix ? 1 : 0, dhMode);
-    }
+    const bool anyDiff =
+        (cfg.selectedMode != origCfg.selectedMode) ||
+        (cfg.dfgAdaptive  != origCfg.dfgAdaptive)  ||
+        (cfg.dfgAuto      != origCfg.dfgAuto)      ||
+        (cfg.dfgTargetFps != origCfg.dfgTargetFps) ||
+        (cfg.vrrMode      != origCfg.vrrMode)      ||
+        (cfg.vrrManualHz  != origCfg.vrrManualHz)  ||
+        (cfg.depthAware   != origCfg.depthAware)   ||
+        (cfg.fgGuard      != origCfg.fgGuard)      ||
+        (cfg.antiGhost    != origCfg.antiGhost)    ||
+        (cfg.llMode       != origCfg.llMode)       ||
+        (cfg.rdna2Int8    != origCfg.rdna2Int8)    ||
+        (cfg.neuralScale  != origCfg.neuralScale)  ||
+        (tearFree         != origTearFree)         ||
+        (hudFix           != origHudFix)           ||
+        (dhMode           != origDhMode)           ||
+        (g_cfgTargetBaseFps != origBaseCap);
 
     if (OPTI_API_HAS(api, Spacing)) api->Spacing();
     const bool clickedSave = OPTI_API_HAS(api, Button) && api->Button("Save Settings##ne_fg_save");
-    if ((changed || clickedSave) && OPTI_API_HAS(api, SaveSettings)) {
-        api->SaveSettings(plugin);
+    if (anyDiff || commitDisk || clickedSave) {
+        const bool persistDisk = commitDisk || clickedSave;
+        mfg::applyOptiUiSettings(cfg, tearFree, hudFix ? 1 : 0, dhMode, persistDisk);
+        if (persistDisk && OPTI_API_HAS(api, SaveSettings)) {
+            api->SaveSettings(plugin);
+        }
     }
 }
 

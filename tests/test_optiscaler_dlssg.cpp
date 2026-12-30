@@ -171,11 +171,11 @@ static bool mockSliderInt(const char* label, int32_t* value, int32_t minV, int32
     g_optiHost.sliderIntCalls++;
     if (!label || !value || !g_optiHost.simulateEdits) return false;
     if (strstr(label, "Target Output FPS")) {
-        *value = std::clamp(180, minV, maxV);
+        *value = std::clamp(200, minV, maxV);
         return true;
     }
     if (strstr(label, "Manual VRR Hz")) {
-        *value = std::clamp(144, minV, maxV);
+        *value = std::clamp(165, minV, maxV);
         return true;
     }
     return false;
@@ -360,9 +360,9 @@ static bool runFazATest(HMODULE hDll) {
     bool pass2Ok = true;
     pass2Ok &= checkCond(g_optiHost.setIntCalls >= 4 &&
                          g_optiHost.ints["FgMode"] == 0 &&
-                         g_optiHost.ints["DfgTargetFps"] == 180 &&
+                         g_optiHost.ints["DfgTargetFps"] == 200 &&
                          g_optiHost.ints["VrrMode"] == 0 &&
-                         g_optiHost.ints["ManualVrrHz"] == 144,
+                         g_optiHost.ints["ManualVrrHz"] == 165,
                          "FazA.DrawPass2.SetIntAndSliders");
     pass2Ok &= checkCond(g_optiHost.setBoolCalls >= 4 &&
                          g_optiHost.bools["DfgAuto"] == false &&
