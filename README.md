@@ -38,6 +38,12 @@
 
 *Side-by-side live captures on RX 7800 XT (`2560×1440`, **Max Settings + Ray Tracing: Psycho**, FSR4+ Balanced, Anti-Lag 2 ON): **`2×` (`50 → 100 FPS`, `0.21 ms` jit)** · **`4×` (`48 → 190 FPS`, `0.14 ms` jit)** · **`5×` (`43 → 217 FPS`, `0.24 ms` jit)** · **`6×` (`43 → 259 FPS`, `0.11 ms` jit)**.*
 
+<p align="center">
+  <img src="docs/images/overlay_themes.png" alt="NoExcuse-FG 12-theme unified Home overlay across RDNA 3, RDNA 4, and RDNA 2" width="880">
+</p>
+
+*Zero-dependency 12-theme DX12 compute `[Home]` overlay (`Vice Sunset`, `Fluent Glass`, `Minimal Light`, and 9 more) with live Adaptive FG, QueueCut, artifact guards, RDNA 2 profiles, **NoExcuse-SR** interop, and bidirectional **NoExcuse Launcher** theme sync.*
+
 ---
 
 ## Quick Install
