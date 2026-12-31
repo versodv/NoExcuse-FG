@@ -54,6 +54,9 @@ Download **NoExcuse Launcher**, pick any detected game, check **NoExcuse-FG** (a
    - **Game setup:** Pick your game from Steam, Epic, GOG, Xbox, or any folder. Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
 3. **Play:** Launch your game, turn on **FSR 3.1 Frame Generation** in graphics settings, and press **`Home`** to control everything live.
 
+### Option C — Linux / Proton
+See **[Linux / Proton Notes](#linux--proton-notes)** below for manual modular install and native Linux shader pack generation (no Wine required).
+
 > [!TIP]
 > **In-Game Setting Tip (e.g., *Cyberpunk 2077*):** Whenever a game lists **both** *FSR 3.1 Frame Generation* and *FSR 4 Frame Generation*, **always select FSR 3.1 Frame Generation**. NoExcuse-FG automatically upgrades it to full **FSR 4.0.2 MLFG + `Auto / 2×–6×` MFG** while keeping the game's clean `HUDLess` pipeline (zero HUD ghosting and faster GPU frame time).
 
@@ -159,10 +162,13 @@ NoExcuse-FG works under Linux/Proton (`vkd3d-proton` + Mesa RADV) via manual mod
    DXIL_SPIRV_CONFIG=wmma_rdna3_workaround %command%
    ```
    Alternatively, if you prefer using the local FP16 island pack (or are on an older `vkd3d-proton`/Mesa stack), run `scripts/setup_shaders.sh` below and copy `rdna3_island.bin` next to `fsr402_core.dll`.
-5. **RDNA 2 GPUs (RX 6000):** Build the local shader packs natively on Linux without Wine (requires `g++`, `curl`, and `tar`), then copy the generated `rdna2_*.bin` files next to `fsr402_core.dll`:
+5. **RDNA 2 GPUs (RX 6000):** Build the local shader packs natively on Linux without Wine (requires `g++`, `curl`, and `tar`). Since `scripts/setup_shaders.sh` is in the source repository (not the Windows release ZIP), clone the repo once and run:
    ```bash
+   git clone https://github.com/versodv/NoExcuse-FG.git
+   cd NoExcuse-FG
    scripts/setup_shaders.sh /path/to/official/amd_fidelityfx_framegeneration_dx12.dll ./packs
    ```
+   Then copy the generated `rdna2_*.bin` files next to `fsr402_core.dll`.  
    *(The script builds both `rdna3_island.bin` and all `rdna2_*.bin` packs once using Microsoft's official Linux DXC release; the same packs can be reused across all games.)*
 
 ---

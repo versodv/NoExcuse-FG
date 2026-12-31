@@ -25,6 +25,24 @@
    - **Oyun kurulumu:** Otomatik bulunan listeden oyununuzu seçin (Steam, Epic, GOG, Xbox veya herhangi bir klasör). Orijinal dosyalar güvenle yedeklenir; istediğiniz zaman **`uninstall_game.bat`** ile tek tıkla kaldırabilirsiniz.
 3. **Oyunu açın:** Grafik ayarlarından **FSR 3.1 Frame Generation**'ı açın ve oyun içinde **`Home`** tuşuna basın!
 
+### Seçenek C — Linux / Proton (`vkd3d-proton` + Mesa RADV)
+Oyunun `.exe` dosyasının bulunduğu klasörde manuel kurulum yapılır:
+1. Orijinal `amd_fidelityfx_framegeneration_dx12.dll` dosyasını `amd_fidelityfx_framegeneration_dx12.dll.old` olarak yeniden adlandırın.
+2. Release ZIP içindeki `amd_fidelityfx_framegeneration_dx12.dll` ile `rdna3_mlfg.ini` dosyalarını ve kendi resmi AMD FSR 4.0.2 DLL'inizi `fsr402_core.dll` adıyla oyun klasörüne kopyalayın.
+3. **RDNA 4 (`RX 9000`):** Doğal FP8 çalışır — yerel shader paketi veya ekstra Steam başlatma seçeneği gerekmez.
+4. **RDNA 3 / 3.5 (`RX 7000` ve el konsolu APU'ları):** `vkd3d-proton` üzerinden doğal FP8 WMMA için Steam başlatma seçeneklerine şunu ekleyin (yerel shader paketi gerekmez):
+   ```bash
+   DXIL_SPIRV_CONFIG=wmma_rdna3_workaround %command%
+   ```
+   Alternatif olarak yerel FP16 island paketini kullanmak isterseniz (veya eski `vkd3d-proton`/Mesa sürümündeyseniz), aşağıdaki `scripts/setup_shaders.sh` çıktısındaki `rdna3_island.bin` dosyasını `fsr402_core.dll` yanına kopyalayabilirsiniz.
+5. **RDNA 2 (`RX 6000`):** Wine gerekmeden yerel shader paketlerini doğrudan Linux'ta derleyin (`g++`, `curl` ve `tar` gerekir). `scripts/setup_shaders.sh` Windows release ZIP'inde değil repoda bulunduğu için repoyu bir kez klonlayıp çalıştırın:
+   ```bash
+   git clone https://github.com/versodv/NoExcuse-FG.git
+   cd NoExcuse-FG
+   scripts/setup_shaders.sh /path/to/official/amd_fidelityfx_framegeneration_dx12.dll ./packs
+   ```
+   Ardından oluşan `rdna2_*.bin` dosyalarını `fsr402_core.dll` yanına kopyalayın *(aynı paketler tüm oyunlarda tekrar kullanılabilir)*.
+
 > [!IMPORTANT]
 > **Önemli (*Cyberpunk 2077* vb.):** Oyun ayarlarında hem **FSR 3.1 Frame Generation** hem de **FSR 4 Frame Generation** varsa **her zaman FSR 3.1 Frame Generation** seçin. NoExcuse-FG bunu arka planda otomatik olarak **FSR 4.0.2 MLFG + `Auto / 2×–6×` MFG**'ye yükseltir ve oyunun gerçek `HUDLess` kanalını koruyarak sıfır HUD ghosting sunar.
 
