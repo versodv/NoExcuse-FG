@@ -5,7 +5,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-fg?label=Latest%20Release&color=c266fa)](https://github.com/versodv/noexcuse-fg/releases/latest)
 [![CI Build & Audit](https://img.shields.io/github/actions/workflow/status/versodv/noexcuse-fg/ci.yml?label=CI%20Build%20%26%20Audit)](https://github.com/versodv/noexcuse-fg/actions/workflows/ci.yml)
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20DX12-0078D6)](README.md)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%26%20Linux%20(Proton)-0078D6)](README.md)
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Support-EA4AAA?logo=github-sponsors&logoColor=white)](https://github.com/sponsors/versodv)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/umutcancil)
 
@@ -153,14 +153,17 @@ NoExcuse-FG works under Linux/Proton (`vkd3d-proton` + Mesa RADV) via manual mod
 
 1. Rename `amd_fidelityfx_framegeneration_dx12.dll` → `amd_fidelityfx_framegeneration_dx12.dll.old`.
 2. Copy in NoExcuse-FG's `amd_fidelityfx_framegeneration_dx12.dll`, `rdna3_mlfg.ini`, and your official AMD FSR 4.0.2 DLL as `fsr402_core.dll`.
-3. **RDNA 3 GPUs (RX 7000):** Add this Steam launch option to enable native FP8 WMMA via `vkd3d-proton` (no local shader pack required):
+3. **RDNA 4 GPUs (RX 9000):** Runs native FP8 — no local shader pack or extra launch option required.
+4. **RDNA 3 / 3.5 GPUs (RX 7000 & handheld APUs):** Add this Steam launch option to enable native FP8 WMMA via `vkd3d-proton` (no local shader pack required):
    ```bash
    DXIL_SPIRV_CONFIG=wmma_rdna3_workaround %command%
    ```
-4. **RDNA 2 GPUs (RX 6000):** Build the local shader packs natively, without Wine (needs `g++` and `curl`), then copy the `rdna2_*.bin` files next to `fsr402_core.dll`:
+   Alternatively, if you prefer using the local FP16 island pack (or are on an older `vkd3d-proton`/Mesa stack), run `scripts/setup_shaders.sh` below and copy `rdna3_island.bin` next to `fsr402_core.dll`.
+5. **RDNA 2 GPUs (RX 6000):** Build the local shader packs natively on Linux without Wine (requires `g++`, `curl`, and `tar`), then copy the generated `rdna2_*.bin` files next to `fsr402_core.dll`:
    ```bash
    scripts/setup_shaders.sh /path/to/official/amd_fidelityfx_framegeneration_dx12.dll ./packs
    ```
+   *(The script builds both `rdna3_island.bin` and all `rdna2_*.bin` packs once using Microsoft's official Linux DXC release; the same packs can be reused across all games.)*
 
 ---
 
@@ -193,7 +196,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 `
 ├── tests/                    # DX12 SwapChain, cross-engine stress & OptiScaler/DLSSG suites
 ├── third_party/ffx_sdk/      # Official MIT-licensed AMD FidelityFX SDK API headers
 ├── config/                   # Documented sample rdna3_mlfg.ini
-├── scripts/                  # build.ps1, setup_shaders.bat/.ps1, install_game.bat/.ps1
+├── scripts/                  # build.ps1, build_tools.sh, setup_shaders.bat/.ps1/.sh, install_game.bat/.ps1
 └── docs/                     # Architecture, benchmarks, community tests, latency method, TR install guide
 ```
 
