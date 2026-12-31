@@ -247,8 +247,9 @@ static HRESULT handleRealPresent(
         }
         if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 1, ent.mult);
         Al2Source al2Src = Al2Source::None;
-        void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true);
-        if (al2Ext && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
+        bool al2Native = false;
+        void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true, &al2Native);
+        if (al2Ext && shouldMarkAl2Keepalive(al2Native) && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
             markAmdAntiLag2InterpolatedG0(al2Ext, al2Src);
         }
         maybeAllowTearingRetry(true);
@@ -451,7 +452,7 @@ static HRESULT handleRealPresent(
             Al2Source al2Src = Al2Source::None;
             bool al2Native = false;
             void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true, &al2Native);
-            if (al2Ext && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
+            if (al2Ext && shouldMarkAl2Keepalive(al2Native) && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
                 markAmdAntiLag2InterpolatedG0(al2Ext, al2Src);
             }
             LARGE_INTEGER c0{}, c1{};
@@ -676,10 +677,11 @@ static HRESULT handleRealPresent(
                 if (al2Ext) {
                     if (al2Native) {
                         markAmdAntiLag2ExtraSubFrame(al2Ext, al2Src);
-                    } else {
+                    } else if (shouldMarkAl2Keepalive(false)) {
                         Al2Source liveSrc = Al2Source::None;
-                        void* liveExt = resolveAmdAntiLag2Ext(sc, &liveSrc, false);
-                        if (liveExt) markAmdAntiLag2ExtraSubFrame(liveExt, liveSrc);
+                        bool liveNative = false;
+                        void* liveExt = resolveAmdAntiLag2Ext(sc, &liveSrc, false, &liveNative);
+                        if (liveExt && shouldMarkAl2Keepalive(liveNative)) markAmdAntiLag2ExtraSubFrame(liveExt, liveSrc);
                     }
                 }
                 if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 2 + e, mult);
@@ -1014,10 +1016,11 @@ static HRESULT handleRealPresent(
 
                 if (db.al2Ext) {
                     markAmdAntiLag2ExtraSubFrame(db.al2Ext, (Al2Source)db.al2Src);
-                } else if (db.al2IsNonNative) {
+                } else if (db.al2IsNonNative && shouldMarkAl2Keepalive(false)) {
                     Al2Source liveSrc = Al2Source::None;
-                    void* liveExt = resolveAmdAntiLag2Ext(sc, &liveSrc, false);
-                    if (liveExt) markAmdAntiLag2ExtraSubFrame(liveExt, liveSrc);
+                    bool liveNative = false;
+                    void* liveExt = resolveAmdAntiLag2Ext(sc, &liveSrc, false, &liveNative);
+                    if (liveExt && shouldMarkAl2Keepalive(liveNative)) markAmdAntiLag2ExtraSubFrame(liveExt, liveSrc);
                 }
                 if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 2 + e, db.mult);
                 if (e == 0 && midCnt >= 2 && g_mfg.paceFence && g_mfg.paceFenceG1Evt) {
@@ -1274,8 +1277,9 @@ static HRESULT handleRealPresent(
     if (fgActive && ent.mult <= 2) {
         if (ent.isGenerated && ent.mult == 2 && g_mfg.optiPluginHosted.load(std::memory_order_acquire)) {
             Al2Source al2Src = Al2Source::None;
-            void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true);
-            if (al2Ext && al2Src != Al2Source::RealScPrivData) {
+            bool al2Native = false;
+            void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true, &al2Native);
+            if (al2Ext && shouldMarkAl2Keepalive(al2Native) && al2Src != Al2Source::RealScPrivData) {
                 markAmdAntiLag2InterpolatedG0(al2Ext, al2Src);
             }
         } else if (sc != g_mfg.al2NegCachedSc || !g_mfg.qc.hookInstalled.load(std::memory_order_relaxed)) {

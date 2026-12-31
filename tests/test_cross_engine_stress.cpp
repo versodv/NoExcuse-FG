@@ -7827,6 +7827,83 @@ static int runSubprocess(const char* exePath, const char* caseName) {
     return (int)code;
 }
 
+// =========================================================================
+// CASE 57: OptiScaler + QueueCut False-Positive AL2 Active Fix & Idle Timeout
+// Verifies:
+//   1) Idle SwapChain PrivateData while native amdxc64.dll observer hook is attached
+//      (e.g. OptiScaler LowLatencyOutput=7) keeps QueueCut UNLOCKED (QC_PATH_PXY / QC_PATH_FENCE).
+//   2) Live AL2 tick (v1 eMode=1 or nullptr) immediately locks QueueCut Off (QC_PATH_NATIVE_AL2).
+//   3) CP2077-style pause menu (0x20 absent while nullptr ticks continue) keeps AL2 locked.
+//   4) Live switch to FPS Limiter (0 AL2 ticks for >=60 real frames & >=1500ms) unlocks QueueCut
+//      without restart; loading screen (<60 frames) does NOT unlock; resuming ticks re-locks.
+static int case_noexcuse_qc_idle_privdata_and_al2_timeout() {
+    MockAntiLagApi mockApi{};
+    IMockAntiLagApi* api = &mockApi;
+    void* origVt3 = (*(void***)api)[3];
+
+    mfg::NoExcuseQC qc;
+    qc.init(nullptr, mfg::QC_MODE_AUTO);
+    qc.setPipelineContext(true, false, false); // FFX-SC FG=ON
+
+    // 1) Attach native observer hook + idle PrivateData (OptiScaler LowLatencyOutput=7)
+    const bool attached = qc.attachExt(api, true);
+    qc.notifyExternalAl2State(true);
+    const bool idlePrivDataUnlocked = attached &&
+        !qc.gameAl2Enabled.load() && !qc.yieldedToNativeAl2.load() &&
+        (qc.activePath.load() == mfg::QC_PATH_PXY);
+
+    // 2) Live AL2 activation (v1 eMode=1) -> immediately locks QueueCut Off
+    mfg::Al2ApiDataV1 v1On{};
+    v1On.uiSize = sizeof(v1On);
+    v1On.uiVersion = 1u;
+    v1On.eMode = 1u;
+    invokeAl2Vtable(api, &v1On);
+    const bool liveAl2Locked = qc.gameAl2Enabled.load() && qc.yieldedToNativeAl2.load() &&
+                               (qc.activePath.load() == mfg::QC_PATH_NATIVE_AL2);
+
+    // 3) Pause-menu / loading-screen safety:
+    //    3a) Ongoing nullptr ticks keep AL2 locked across 80 frames (elapsed < 1500ms since each tick)
+    const uint64_t tBase = GetTickCount64();
+    bool pauseStayedLocked = true;
+    for (int f = 0; f < 80; ++f) {
+        invokeAl2Vtable(api, nullptr);
+        if (qc.tickAl2ActivityTimeout(tBase + (uint64_t)f * 10ULL)) {
+            pauseStayedLocked = false;
+        }
+    }
+    pauseStayedLocked &= qc.gameAl2Enabled.load();
+
+    //    3b) Loading screen (>2s elapsed, only 59 frames) does NOT unlock yet
+    bool loadScreenSafe = true;
+    for (int f = 0; f < (int)mfg::NoExcuseQC::kAl2IdleTimeoutFrames - 1; ++f) {
+        if (qc.tickAl2ActivityTimeout(tBase + 5000ULL + (uint64_t)f * 16ULL)) {
+            loadScreenSafe = false;
+        }
+    }
+    loadScreenSafe &= qc.gameAl2Enabled.load();
+
+    // 4) 60th idle frame past >=1500ms -> automatically unlocks QueueCut (live OptiScaler switch!)
+    const bool timedOut = qc.tickAl2ActivityTimeout(tBase + 6500ULL);
+    const bool unlockedAfterTimeout = timedOut &&
+        !qc.gameAl2Enabled.load() && !qc.yieldedToNativeAl2.load() &&
+        (qc.activePath.load() == mfg::QC_PATH_PXY);
+
+    // 5) Resuming live AL2 tick (nullptr) immediately re-locks QueueCut
+    invokeAl2Vtable(api, nullptr);
+    const bool relockedOnResume = qc.gameAl2Enabled.load() && qc.yieldedToNativeAl2.load() &&
+                                  (qc.activePath.load() == mfg::QC_PATH_NATIVE_AL2);
+
+    qc.shutdown();
+    const bool vtRestored = ((*(void***)&mockApi)[3] == origVt3);
+
+    printf("[CASE57 noexcuse_qc_idle_privdata_and_al2_timeout] idleUnlock=%d liveLock=%d pauseLock=%d loadSafe=%d timeoutUnlock=%d relock=%d vtRest=%d\n",
+           idlePrivDataUnlocked ? 1 : 0, liveAl2Locked ? 1 : 0, pauseStayedLocked ? 1 : 0,
+           loadScreenSafe ? 1 : 0, unlockedAfterTimeout ? 1 : 0, relockedOnResume ? 1 : 0,
+           vtRestored ? 1 : 0);
+    return (idlePrivDataUnlocked && liveAl2Locked && pauseStayedLocked && loadScreenSafe &&
+            unlockedAfterTimeout && relockedOnResume && vtRestored) ? 0 : 57;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 3 && strcmp(argv[1], "--case") == 0) {
@@ -7887,6 +7964,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "optiscaler_al2_uaf_and_savesettings_spam") == 0) return case_optiscaler_al2_uaf_and_savesettings_spam();
         if (strcmp(c, "issue20_3x4x_silhouette_and_haloguard_depth") == 0) return case_issue20_3x4x_silhouette_and_haloguard_depth();
         if (strcmp(c, "fsr31_mfg_fallback_routing_and_4x_adaptive") == 0) return case_fsr31_mfg_fallback_routing_and_4x_adaptive();
+        if (strcmp(c, "noexcuse_qc_idle_privdata_and_al2_timeout") == 0) return case_noexcuse_qc_idle_privdata_and_al2_timeout();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -7949,9 +8027,10 @@ int main(int argc, char** argv) {
         "intel_xmx_vulkan_handoff_4x_and_reset",
         "optiscaler_al2_uaf_and_savesettings_spam",
         "issue20_3x4x_silhouette_and_haloguard_depth",
-        "fsr31_mfg_fallback_routing_and_4x_adaptive"
+        "fsr31_mfg_fallback_routing_and_4x_adaptive",
+        "noexcuse_qc_idle_privdata_and_al2_timeout"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (56 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (57 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

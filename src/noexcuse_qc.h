@@ -104,6 +104,8 @@ public:
     static constexpr uint32_t kFlagIsInterpolated = 0x08u;
     static constexpr uint32_t kFlagInputIdx       = 0x10u;
     static constexpr uint32_t kFlagEndOfFrame     = 0x20u;
+    static constexpr uint32_t kAl2IdleTimeoutFrames = 60u;
+    static constexpr uint64_t kAl2IdleTimeoutMs     = 1500ULL;
 
     struct FrameSlot {
         uint64_t seq         = 0;
@@ -221,15 +223,50 @@ public:
     }
 
     // External SwapChain PrivateData Anti-Lag 2 state update (covers native, OptiScaler, and FakeNVAPI proxies).
-    // If the game disables PrivateData mid-session and no active hook eMode=1 is present, cleanly unlocks QueueCut!
+    // When our native amdxc64.dll passive observer hook is installed, PrivateData alone NEVER locks QueueCut
+    // (live AL2 runtime ticks decide); when unhooked, PrivateData acts as a zero-conflict fail-safe.
     void notifyExternalAl2State(bool privDataEnabled) {
         const bool prev = m_al2PrivDataActive.exchange(privDataEnabled, std::memory_order_acq_rel);
-        if (privDataEnabled) {
-            m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
+        if (!privDataEnabled) {
+            m_idlePrivDataLogged.store(false, std::memory_order_relaxed);
+        } else if (hookInstalled.load(std::memory_order_acquire) &&
+                   !m_hookAl2Enabled.load(std::memory_order_acquire) &&
+                   !m_idlePrivDataLogged.exchange(true, std::memory_order_relaxed) && m_log) {
+            m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): SwapChain AL2 PrivateData present but no live amdxc64.dll AL2 ticks -> keeping QueueCut unlocked\n");
         }
         if (prev != privDataEnabled) {
             syncAl2StateAndContext();
         }
+    }
+
+    // Live runtime staleness check (called per real Present frame):
+    // If AL2 ticks stop completely for >=60 presented real frames AND >=1500ms (e.g. live OptiScaler
+    // LowLatencyOutput switch from AntiLag 2 -> FPS Limiter without explicit eMode=2), unlock QueueCut.
+    // Loading screens (0 presents -> counter does not advance) and CP2077 pause menus (Update(NULL)
+    // continues every frame -> m_lastAl2SeenTick stays fresh) never falsely trigger this timeout.
+    bool tickAl2ActivityTimeout(uint64_t nowTickMs = 0ULL) {
+        if (!hookInstalled.load(std::memory_order_acquire)) return false;
+        if (!m_hookAl2Enabled.load(std::memory_order_acquire)) {
+            m_al2IdleFrames.store(0u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t nowMs = (nowTickMs > 0ULL) ? nowTickMs : GetTickCount64();
+        const uint64_t lastSeen = m_lastAl2SeenTick.load(std::memory_order_acquire);
+        if (lastSeen == 0ULL || nowMs < lastSeen || (nowMs - lastSeen) < kAl2IdleTimeoutMs) {
+            m_al2IdleFrames.store(0u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint32_t idle = m_al2IdleFrames.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        if (idle < kAl2IdleTimeoutFrames) return false;
+        m_al2IdleFrames.store(0u, std::memory_order_relaxed);
+        m_hookAl2Enabled.store(false, std::memory_order_release);
+        m_sawExplicitAl2V1.store(false, std::memory_order_release);
+        if (m_log) {
+            m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Anti-Lag 2 idle timeout (%u frames / %llums without ticks) -> QueueCut unlocked\n",
+                  (unsigned)idle, (unsigned long long)(nowMs - lastSeen));
+        }
+        syncAl2StateAndContext();
+        return true;
     }
 
     // Update live SwapChain/FG pipeline context:
@@ -316,7 +353,6 @@ public:
                 m_extAtomic.store(pExt, std::memory_order_release);
                 if (assumeGameAl2Enabled) {
                     m_al2PrivDataActive.store(true, std::memory_order_release);
-                    m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
                     needSync = true;
                 }
             } else {
@@ -343,19 +379,23 @@ public:
                 m_origUpdateFn = origFn;
                 s_activeInstance.store(this, std::memory_order_release);
                 hookInstalled.store(true, std::memory_order_release);
+                needSync = true;
 
                 if (assumeGameAl2Enabled) {
                     m_al2PrivDataActive.store(true, std::memory_order_release);
-                    m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
-                    needSync = true;
                 }
 
                 if (m_log) {
-                    m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Hooked IAmdExtAntiLagApi::UpdateAntiLagState (ext=%p vt=%p orig=%p mode=%s al2=%d passiveObserver=1)\n",
+                    m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Hooked IAmdExtAntiLagApi::UpdateAntiLagState (ext=%p vt=%p orig=%p mode=%s privData=%d liveAl2=%d passiveObserver=1)\n",
                           pExt, vt, (void*)origFn, queueCutModeName(mode.load(std::memory_order_relaxed)),
-                          (assumeGameAl2Enabled || gameAl2Enabled.load(std::memory_order_relaxed)) ? 1 : 0);
+                          assumeGameAl2Enabled ? 1 : 0,
+                          m_hookAl2Enabled.load(std::memory_order_relaxed) ? 1 : 0);
                 }
             }
+        }
+        if (assumeGameAl2Enabled && !m_hookAl2Enabled.load(std::memory_order_acquire) &&
+            !m_idlePrivDataLogged.exchange(true, std::memory_order_relaxed) && m_log) {
+            m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): SwapChain AL2 PrivateData present but no live amdxc64.dll AL2 ticks -> keeping QueueCut unlocked\n");
         }
         if (needSync) {
             syncAl2StateAndContext();
@@ -394,6 +434,8 @@ public:
             m_al2PrivDataActive.store(false, std::memory_order_release);
             m_hookAl2Enabled.store(false, std::memory_order_release);
             m_sawExplicitAl2V1.store(false, std::memory_order_release);
+            m_al2IdleFrames.store(0u, std::memory_order_relaxed);
+            m_idlePrivDataLogged.store(false, std::memory_order_relaxed);
             amdDelagBypassed.store(false, std::memory_order_release);
             liveActive.store(false, std::memory_order_release);
             yieldedToNativeAl2.store(false, std::memory_order_release);
@@ -433,6 +475,7 @@ public:
         m_lastMlfgGpuMs.store(mlfgGpuMs, std::memory_order_relaxed);
         m_lastOrigProxyMs.store(origProxyMs, std::memory_order_relaxed);
         m_lastG0ExcessLagMs.store(std::clamp(g0ExcessLagMs, 0.0f, 20.0f), std::memory_order_relaxed);
+        tickAl2ActivityTimeout();
         setPipelineContext(fgActive, allowAsync, isDirectSc);
 
         if (!gameQueue) return;
@@ -936,6 +979,8 @@ private:
     std::atomic<bool>     m_hookAl2Enabled{false};
     std::atomic<bool>     m_sawExplicitAl2V1{false};
     std::atomic<uint64_t> m_lastAl2SeenTick{0};
+    std::atomic<uint32_t> m_al2IdleFrames{0};
+    std::atomic<bool>     m_idlePrivDataLogged{false};
     std::atomic<float>    m_lastMlfgGpuMs{0.0f};
     std::atomic<float>    m_lastOrigProxyMs{0.0f};
     std::atomic<float>    m_lastG0ExcessLagMs{0.0f};
@@ -974,8 +1019,10 @@ private:
     }
 
     void syncAl2StateAndContext() {
-        const bool al2On = m_al2PrivDataActive.load(std::memory_order_acquire) ||
-                           m_hookAl2Enabled.load(std::memory_order_acquire);
+        const bool hooked = hookInstalled.load(std::memory_order_acquire);
+        const bool al2On = hooked
+            ? m_hookAl2Enabled.load(std::memory_order_acquire)
+            : m_al2PrivDataActive.load(std::memory_order_acquire);
         const bool prevAl2 = gameAl2Enabled.exchange(al2On, std::memory_order_acq_rel);
         if (!al2On && prevAl2) {
             m_yieldLogged.store(false, std::memory_order_relaxed);
@@ -1458,7 +1505,8 @@ private:
 
         // Case 1: Per-frame input-polling tick (pData == nullptr)
         if (pData == nullptr) {
-            self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
+            self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_release);
+            self->m_al2IdleFrames.store(0u, std::memory_order_relaxed);
             if (!self->m_sawExplicitAl2V1.load(std::memory_order_acquire) &&
                 !self->m_hookAl2Enabled.load(std::memory_order_acquire))
             {
@@ -1492,10 +1540,12 @@ private:
                 self->m_al2PauseResetReq.store(true, std::memory_order_release);
             }
             if (en) {
-                self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
+                self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_release);
+                self->m_al2IdleFrames.store(0u, std::memory_order_relaxed);
             } else {
                 // Explicit eMode=2 from the game means the user turned Anti-Lag 2 OFF in-game!
                 self->m_al2PrivDataActive.store(false, std::memory_order_release);
+                self->m_al2IdleFrames.store(0u, std::memory_order_relaxed);
             }
             const bool prevHook = self->m_hookAl2Enabled.exchange(en, std::memory_order_acq_rel);
             if (prevHook != en || self->gameAl2Enabled.load(std::memory_order_acquire) != en) {
@@ -1514,11 +1564,14 @@ private:
                 self->m_al2LastMarkQpc.store(now.QuadPart, std::memory_order_release);
                 self->m_al2SawMark.store(true, std::memory_order_release);
                 self->m_al2PauseResetReq.store(true, std::memory_order_release);
+                self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_release);
+                self->m_al2IdleFrames.store(0u, std::memory_order_relaxed);
                 self->renderEndCount.fetch_add(1, std::memory_order_relaxed);
             }
             if ((v2->flags & kFlagInputIdx) != 0u) {
                 self->v2InputTickCount.fetch_add(1, std::memory_order_relaxed);
-                self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
+                self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_release);
+                self->m_al2IdleFrames.store(0u, std::memory_order_relaxed);
                 if (!self->m_sawExplicitAl2V1.load(std::memory_order_acquire) &&
                     !self->m_hookAl2Enabled.load(std::memory_order_acquire))
                 {
