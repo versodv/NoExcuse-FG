@@ -1122,7 +1122,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::string outDir = argv[1];
-    if (!outDir.empty() && outDir.back() != '\\' && outDir.back() != '/') outDir.push_back('\\');
+    if (!outDir.empty() && outDir.back() != '\\' && outDir.back() != '/') outDir.push_back('/');
 
     int count = 0;
     for (const auto& tc : kTiles) {

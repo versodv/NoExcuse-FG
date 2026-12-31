@@ -3,7 +3,11 @@
 // Packs pure-SPIR-V Intel Arc XMX (VK_KHR_cooperative_matrix) shaders into intel_xmx_shaders.bin
 // ('IXMX' = 0x584D5849, LZNT1 / RAW — 100% compatible with wrapper.cpp loadExternalShaderPack).
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dirent.h>
+#endif
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -14,10 +18,12 @@
 
 namespace {
 
+#ifdef _WIN32
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
 typedef LONG (NTAPI *PFN_RtlCompressBuffer)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, ULONG, PULONG, PVOID);
 
 static constexpr uint16_t FMT_LZNT1_MAX = 0x0002 | 0x0100;
+#endif
 static constexpr uint32_t PACK_MAGIC_IXMX = 0x584D5849u; // 'IXMX'
 
 #pragma pack(push, 1)
@@ -43,9 +49,12 @@ int main(int argc, char** argv) {
     }
     std::string spvDir = argv[1];
     std::string outPath = argv[2];
-    if (!spvDir.empty() && spvDir.back() != '\\' && spvDir.back() != '/') spvDir.push_back('\\');
+    if (!spvDir.empty() && spvDir.back() != '\\' && spvDir.back() != '/') spvDir.push_back('/');
 
     // Scan spv_dir for files named: xmx_t<tile>_p<pass>.spv
+    struct Item { uint32_t key; std::string path; };
+    std::vector<Item> items;
+#ifdef _WIN32
     std::string pattern = spvDir + "xmx_t*_p*.spv";
     WIN32_FIND_DATAA fd{};
     HANDLE hf = FindFirstFileA(pattern.c_str(), &fd);
@@ -53,9 +62,6 @@ int main(int argc, char** argv) {
         fprintf(stderr, "No SPIR-V files found matching %s\n", pattern.c_str());
         return 1;
     }
-
-    struct Item { uint32_t key; std::string path; };
-    std::vector<Item> items;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         int tv = -1, pid = -1;
@@ -65,6 +71,21 @@ int main(int argc, char** argv) {
         }
     } while (FindNextFileA(hf, &fd));
     FindClose(hf);
+#else
+    DIR* dir = opendir(spvDir.c_str());
+    if (!dir) {
+        fprintf(stderr, "Failed to open directory %s\n", spvDir.c_str());
+        return 1;
+    }
+    while (struct dirent* ent = readdir(dir)) {
+        int tv = -1, pid = -1;
+        if (sscanf(ent->d_name, "xmx_t%d_p%d.spv", &tv, &pid) == 2 && tv >= 0 && tv <= 3 && pid >= 0 && pid <= 190) {
+            uint32_t key = ((uint32_t)tv << 16u) | ((uint32_t)pid & 0xFFFFu);
+            items.push_back({key, spvDir + ent->d_name});
+        }
+    }
+    closedir(dir);
+#endif
 
     if (items.empty()) {
         fprintf(stderr, "No valid xmx_t<tile>_p<pass>.spv files found in %s\n", spvDir.c_str());
@@ -101,6 +122,7 @@ int main(int argc, char** argv) {
 
     std::vector<uint8_t> comp;
     bool compressed = false;
+#ifdef _WIN32 // other systems store the pack uncompressed
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     if (ntdll) {
         auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
@@ -120,6 +142,7 @@ int main(int argc, char** argv) {
             }
         }
     }
+#endif
     if (!compressed) comp = raw;
 
     PackHeader hdr{ PACK_MAGIC_IXMX, (uint32_t)entries.size(), (uint32_t)raw.size(), (uint32_t)comp.size() };
