@@ -315,7 +315,8 @@ static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
     g_mfg.tele.setBackendPath(p, fbReason);
     int gen = 0;
     if (p) {
-        if (strstr(p, "INTEL ARC [XMX"))  gen = 5;
+        if (strstr(p, "FSR 3.1") || strstr(p, "FSR31")) gen = 7;
+        else if (strstr(p, "INTEL ARC [XMX"))  gen = 5;
         else if (strstr(p, "INTEL ARC"))  gen = 6;
         else if (strstr(p, "RDNA4"))      gen = 4;
         else if (strstr(p, "RDNA3"))      gen = 3;
@@ -1477,6 +1478,10 @@ static void releaseContextPsos(EngineState::ContextPsos& cp) {
         if (cp.multiRootSig) { cp.multiRootSig->Release(); cp.multiRootSig = nullptr; }
         if (cp.multiHeap)    { cp.multiHeap->Release();    cp.multiHeap = nullptr; }
         if (cp.ghostMaskBuf) { cp.ghostMaskBuf->Release(); cp.ghostMaskBuf = nullptr; }
+        if (cp.fsr31.multiPso)     { cp.fsr31.multiPso->Release();     cp.fsr31.multiPso = nullptr; }
+        if (cp.fsr31.multiRootSig) { cp.fsr31.multiRootSig->Release(); cp.fsr31.multiRootSig = nullptr; }
+        if (cp.fsr31.multiHeap)    { cp.fsr31.multiHeap->Release();    cp.fsr31.multiHeap = nullptr; }
+        cp.fsr31 = {};
         InterlockedExchange(&cp.multiReady, 0);
         InterlockedExchange(&cp.ghostMaskReady, 0);
     } else {
@@ -1485,6 +1490,10 @@ static void releaseContextPsos(EngineState::ContextPsos& cp) {
         if (cp.multiRootSig) { cp.multiRootSig->Release(); cp.multiRootSig = nullptr; }
         if (cp.multiHeap)    { cp.multiHeap->Release();    cp.multiHeap = nullptr; }
         if (cp.ghostMaskBuf) { cp.ghostMaskBuf->Release(); cp.ghostMaskBuf = nullptr; }
+        if (cp.fsr31.multiPso)     { cp.fsr31.multiPso->Release();     cp.fsr31.multiPso = nullptr; }
+        if (cp.fsr31.multiRootSig) { cp.fsr31.multiRootSig->Release(); cp.fsr31.multiRootSig = nullptr; }
+        if (cp.fsr31.multiHeap)    { cp.fsr31.multiHeap->Release();    cp.fsr31.multiHeap = nullptr; }
+        cp.fsr31 = {};
         InterlockedExchange(&cp.multiReady, 0);
         InterlockedExchange(&cp.ghostMaskReady, 0);
     }
@@ -2240,6 +2249,28 @@ static void onPass190Created(
     if (g_mfg.log) {
         g_mfg.log("[RDNA-MLFG] MFG: Registered %s pass190 template (stock=%p, lazy PSO mode: 0 compiled at startup)\n",
             is8k ? "8K" : "4K", stockPso);
+    }
+}
+
+static void onFsr31PsoCreated(ID3D12Device* dev, ID3D12PipelineState* pso, bool isInpainting) {
+    if (!dev || !pso) return;
+    auto& pending = g_mfg.pendingCreatePsos;
+    if (!pending.psoCreateMtx) pending.psoCreateMtx = std::make_unique<std::mutex>();
+    pending.fgDevice = dev;
+    if (pending.multiDescInc == 0) {
+        pending.multiDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    pending.fsr31.active = true;
+    if (isInpainting) {
+        pending.fsr31.psoInpainting = pso;
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] FSR31-MFG: Captured FSR 3.1.6 Inpainting PSO (%p)\n", pso);
+        }
+    } else {
+        pending.fsr31.psoFrameInterp = pso;
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] FSR31-MFG: Captured FSR 3.1.6 FrameInterpolation PSO (%p)\n", pso);
+        }
     }
 }
 

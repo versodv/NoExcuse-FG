@@ -124,7 +124,7 @@ function Invoke-DxcBatch([array]$Tasks, [int]$MaxJobs) {
 
 # 1. Build all tools (100% original C++, zero AMD dependency)
 Write-Host "[1/4] Building shader generation & consolidated local setup toolset..." -ForegroundColor Cyan
-$buildTimeTools = @("gen_rdna3_wmma", "pack_shader_headers", "gen_mfg_pass190", "gen_mfg_overlay")
+$buildTimeTools = @("gen_rdna3_wmma", "pack_shader_headers", "gen_mfg_pass190", "gen_mfg_overlay", "gen_fsr31_mfg")
 $runtimeSetupTools = @(
     "extract_4k_shaders",
     "transpile_fp8_island",
@@ -184,6 +184,7 @@ if (!$SkipShaders) {
     Invoke-Checked (Join-Path $ToolsDir "pack_shader_headers.exe") @("r3opt", $R3OptDir, (Join-Path $GenDir "rdna3_opt_shaders.h"))
     Invoke-Checked (Join-Path $ToolsDir "gen_mfg_pass190.exe") @($Dxc, $MfgWork, (Join-Path $GenDir "mfg_pass190_shaders.h"))
     Invoke-Checked (Join-Path $ToolsDir "gen_mfg_overlay.exe") @($Dxc, $MfgWork, (Join-Path $GenDir "mfg_overlay_shader.h"))
+    Invoke-Checked (Join-Path $ToolsDir "gen_fsr31_mfg.exe") @($Dxc, $MfgWork, (Join-Path $GenDir "fsr31_mfg_shaders.h"))
 }
 
 # 3. Compile zero-derived-shader thin wrapper DLL

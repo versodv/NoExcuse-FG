@@ -137,10 +137,12 @@ static constexpr uint64_t EXTRA_INIT_SIZE    = 524288ULL;   // +512 KB (>= 2 * 2
 static constexpr uint64_t NEW_INIT_SIZE      = ORIG_INIT_SIZE + EXTRA_INIT_SIZE; // 11,181,440 B
 
 enum class GpuPath : int {
-    RDNA2_SWM    = 0, // Pure SM 6.6 Software-WMMA (RDNA 2 RX 6000 / generic SM 6.6 / Intel non-XMX)
-    RDNA3_FP16   = 1, // RDNA 3 / 3.5 Hardware FP16 WMMA + FP8->FP16 shadow island (RX 7000, 780M/890M/8060S)
-    RDNA4_NATIVE = 2, // RDNA 4 Native Hardware FP8 WMMA — ZERO emulation, MFG-only (RX 9000)
-    INTEL_XMX    = 3, // Intel Arc XMX (Alchemist/Battlemage/Lunar Lake/Panther Lake) via Vulkan VK_KHR_cooperative_matrix
+    RDNA2_SWM     = 0, // Pure SM 6.6 Software-WMMA (RDNA 2 RX 6000 / NVIDIA RTX 2000+ until dedicated NVIDIA_TENSOR pass)
+    RDNA3_FP16    = 1, // RDNA 3 / 3.5 Hardware FP16 WMMA + FP8->FP16 shadow island (RX 7000, 780M/890M/8060S)
+    RDNA4_NATIVE  = 2, // RDNA 4 Native Hardware FP8 WMMA — ZERO emulation, MFG-only (RX 9000)
+    INTEL_XMX     = 3, // Intel Arc XMX (Alchemist/Battlemage/Lunar Lake/Panther Lake) via Vulkan VK_KHR_cooperative_matrix
+    NVIDIA_TENSOR = 4, // Reserved slot: NVIDIA RTX 2000+ (Turing/Ampere/Ada/Blackwell) dedicated Tensor/CoopMat pass
+    FSR31_MFG     = 5, // Universal FSR 3.1.6 Optical Flow + SM 6.0 Multi-t MFG fallback (RX 5000, RX 400/500, Vega, GTX 900/1000/1600, Intel UHD/Iris Xe)
 };
 static GpuPath g_gpuPath = GpuPath::RDNA3_FP16;
 
@@ -301,6 +303,7 @@ static const char* kExpectedOrigSha256 = "E6843252F58B0341A0D80F6A20BC0D840643EE
 // Runtime configuration (loaded from rdna3_mlfg.ini next to DLL, overridable via env vars)
 static bool g_cfgDisableLog       = false;
 static bool g_cfgForceRdna2       = false;
+static bool g_cfgForceFsr31Mfg    = false; // 1=Force universal FSR 3.1.6 Optical Flow + SM 6.0 MFG fallback (2x-6x + Adaptive, zero shader pack)
 static int  g_cfgIntelXmx         = -1; // -1=Auto (default), 1=Force On (Intel), 0=Off (SM 6.6 fallback)
 static bool g_cfgForceVulkanXmx   = false; // 1=Force Vulkan CoopMat bridge on any capable GPU (e.g. AMD RDNA 3 local verification)
 static int  g_cfgRdna2Int8        = 3; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled+INT8, default on RDNA 2)
@@ -572,6 +575,7 @@ static void ensureLoaded() {
         g_dllDir = dir;
         g_cfgDisableLog        = readBoolEnvOrIni("MLFG_DISABLE_LOG",   iniPath.c_str(), "DisableLog",        false);
         g_cfgForceRdna2        = readBoolEnvOrIni("MLFG_FORCE_RDNA2",   iniPath.c_str(), "ForceRDNA2",        false);
+        g_cfgForceFsr31Mfg     = readBoolEnvOrIni("MLFG_FORCE_FSR31_MFG", iniPath.c_str(), "ForceFsr31Mfg",   false);
         {
             char xbuf[32] = {};
             g_cfgIntelXmx = -1; // Auto
@@ -897,6 +901,7 @@ static ID3D12Resource* g_lastScratchRes = nullptr;
 static ID3D12Resource* g_lastInitDefRes = nullptr;
 static ID3D12Resource* g_lastInitUpRes  = nullptr;
 static int g_replacedPsoCount = 0;
+static int g_fsr31PsoIdx = 0;
 
 static bool loadExternalShaderPack(
     const char* fileName, uint32_t expectedMagic, const char* label,
@@ -1175,6 +1180,20 @@ static int findMlfi4kPass(const void* bc, size_t len, bool* outIs8k = nullptr) {
 
 static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp) {
     if (g_inCreateContext && desc && desc->CS.pShaderBytecode) {
+        if (g_gpuPath == GpuPath::FSR31_MFG) {
+            HRESULT hr = g_origCreateComputePSO(dev, desc, riid, pp);
+            if (SUCCEEDED(hr) && pp && *pp) {
+                const int idx = g_fsr31PsoIdx++;
+                // AMD FSR 3.1.6 fixed pass enum order: 0..6 OpticalFlow, 7..17 FrameInterpolation
+                // (13 = INTERPOLATION, 14 = INPAINTING_PYRAMID, 15 = INPAINTING)
+                if (idx == 13) {
+                    mfg::onFsr31PsoCreated(dev, (ID3D12PipelineState*)(*pp), /*isInpainting=*/false);
+                } else if (idx == 15) {
+                    mfg::onFsr31PsoCreated(dev, (ID3D12PipelineState*)(*pp), /*isInpainting=*/true);
+                }
+            }
+            return hr;
+        }
         bool is8k = false;
         int pn = findMlfi4kPass(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, &is8k);
         if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
@@ -1459,7 +1478,7 @@ static GpuPath resolveAmdProbePath(bool hasFp8Wmma, bool hasFp16Wmma,
 
 static std::string g_backendFallbackReason = "none";
 
-static GpuPath detectGpuPath(ID3D12Device* dev) {
+static GpuPath detectGpuPath(ID3D12Device* dev, D3D_SHADER_MODEL highestSm = (D3D_SHADER_MODEL)0x66) {
     g_backendFallbackReason = "none";
     g_intelXmxProbe = {};
     g_isIntelAdapter = false;
@@ -1484,6 +1503,17 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
         }
     }
 
+    if (g_cfgForceFsr31Mfg) {
+        g_backendFallbackReason = "ForceFsr31Mfg=1 in rdna3_mlfg.ini";
+        logMsg("[RDNA-MLFG] ForceFsr31Mfg enabled -> forcing universal FSR 3.1.6 MFG fallback (2x-6x + Adaptive, SM 6.0)\n");
+        return GpuPath::FSR31_MFG;
+    }
+    if (highestSm != (D3D_SHADER_MODEL)0 && (unsigned)highestSm < 0x66u) {
+        g_backendFallbackReason = "Device ShaderModel < SM 6.6 -> FSR 3.1 MFG";
+        logMsg("[RDNA-MLFG] Device HighestSM=0x%X (< SM 6.6 required by MLFG 4.0.2) -> automatic FSR 3.1 MFG fallback (SM 6.0)\n",
+               (unsigned)highestSm);
+        return GpuPath::FSR31_MFG;
+    }
     if (g_cfgForceRdna2) {
         g_backendFallbackReason = "ForceRDNA2=1 in rdna3_mlfg.ini";
         logMsg("[RDNA-MLFG] ForceRDNA2 enabled -> forcing RDNA 2 Pure-SM6.6 Software-WMMA path (ZERO AmdExt)\n");
@@ -1491,7 +1521,7 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
     }
     if (!dev) {
         g_backendFallbackReason = "null ID3D12Device";
-        return GpuPath::RDNA2_SWM;
+        return GpuPath::FSR31_MFG;
     }
 
     // Developer/QA override: ForceVulkanXMX=1 runs the Vulkan VK_KHR_cooperative_matrix bridge on any capable GPU (e.g. AMD RDNA 3 16x16x16)
@@ -1507,26 +1537,44 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
                g_intelXmxProbe.failReason);
     }
 
-    // Intel Arc / Xe GPU detection: probe Vulkan VK_KHR_cooperative_matrix (XMX DPAS) unless IntelXMX=0
+    // Intel Arc / Xe GPU detection: probe Vulkan VK_KHR_cooperative_matrix (XMX DPAS); non-XMX UHD/Iris Xe -> FSR 3.1 MFG
     if (g_isIntelAdapter) {
-        if (g_cfgIntelXmx == 0) {
+        if (g_cfgIntelXmx == 0 && intel_xmx::isIntelArcXmxPci(g_detectedVendorId, g_detectedDeviceId)) {
             g_backendFallbackReason = "IntelXMX=0 in rdna3_mlfg.ini";
-            logMsg("[RDNA-MLFG] Intel GPU (0x%04X:0x%04X) with IntelXMX=0 -> using Intel Xe-tuned Pure-SM6.6 path\n",
+            logMsg("[RDNA-MLFG] Intel Arc GPU (0x%04X:0x%04X) with IntelXMX=0 -> using Intel Xe-tuned Pure-SM6.6 path\n",
                    g_detectedVendorId, g_detectedDeviceId);
             return GpuPath::RDNA2_SWM;
         }
-        g_intelXmxProbe = intel_xmx::probeVulkanCoopMat(dev, /*allowNonIntelForce=*/false);
-        if (g_intelXmxProbe.supported) {
-            logMsg("[RDNA-MLFG] Intel Arc XMX probe: SUPPORTED (%s | Device=0x%04X | tile=%s | sg=%u | api=%u.%u)\n",
-                   g_intelXmxProbe.deviceName, g_detectedDeviceId,
-                   intel_xmx::tileVariantName(g_intelXmxProbe.tileVariant),
-                   g_intelXmxProbe.subgroupSize, g_intelXmxProbe.apiMajor, g_intelXmxProbe.apiMinor);
-            return GpuPath::INTEL_XMX;
+        if (g_cfgIntelXmx != 0) {
+            g_intelXmxProbe = intel_xmx::probeVulkanCoopMat(dev, /*allowNonIntelForce=*/false);
+            if (g_intelXmxProbe.supported) {
+                logMsg("[RDNA-MLFG] Intel Arc XMX probe: SUPPORTED (%s | Device=0x%04X | tile=%s | sg=%u | api=%u.%u)\n",
+                       g_intelXmxProbe.deviceName, g_detectedDeviceId,
+                       intel_xmx::tileVariantName(g_intelXmxProbe.tileVariant),
+                       g_intelXmxProbe.subgroupSize, g_intelXmxProbe.apiMajor, g_intelXmxProbe.apiMinor);
+                return GpuPath::INTEL_XMX;
+            }
         }
-        g_backendFallbackReason = std::string("Intel XMX unavailable: ") + g_intelXmxProbe.failReason;
-        logMsg("[RDNA-MLFG] Intel GPU (0x%04X:0x%04X): XMX probe NOT supported (%s) -> falling back to Intel Xe-tuned Pure-SM6.6 path\n",
-               g_detectedVendorId, g_detectedDeviceId, g_intelXmxProbe.failReason);
-        return GpuPath::RDNA2_SWM;
+        g_backendFallbackReason = std::string("Intel non-XMX -> FSR 3.1 MFG (") + g_intelXmxProbe.failReason + ")";
+        logMsg("[RDNA-MLFG] Intel GPU (0x%04X:0x%04X): XMX unavailable -> automatic FSR 3.1 MFG fallback (SM 6.0, zero shader pack)\n",
+               g_detectedVendorId, g_detectedDeviceId);
+        return GpuPath::FSR31_MFG;
+    }
+
+    // NVIDIA GPU routing:
+    //   - RTX 2000+ (Turing RTX / Ampere / Ada / Blackwell): reserved for future dedicated NVIDIA_TENSOR pass;
+    //     for now uses SM 6.6 MLFG (with automatic FSR 3.1 MFG fallback if rdna2_shaders.bin is absent).
+    //   - Legacy GTX 900/1000/1600 (Maxwell/Pascal/Turing non-RTX): automatic FSR 3.1 MFG fallback!
+    if (fsr31_mfg::isNvidiaVendor(g_detectedVendorId)) {
+        if (fsr31_mfg::isNvidiaRtx2000PlusPci(g_detectedVendorId, g_detectedDeviceId)) {
+            logMsg("[RDNA-MLFG] NVIDIA RTX 2000+ detected (0x10DE:0x%04X) -> SM 6.6 MLFG (NVIDIA_TENSOR slot reserved for dedicated pass)\n",
+                   g_detectedDeviceId);
+            return GpuPath::RDNA2_SWM;
+        }
+        g_backendFallbackReason = "Legacy NVIDIA GTX (no Tensor) -> FSR 3.1 MFG";
+        logMsg("[RDNA-MLFG] Legacy NVIDIA GPU (0x10DE:0x%04X, no Tensor cores) -> automatic FSR 3.1 MFG fallback (2x-6x + Adaptive, SM 6.0)\n",
+               g_detectedDeviceId);
+        return GpuPath::FSR31_MFG;
     }
 
     bool probeRan = false;
@@ -1607,6 +1655,13 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
             }
             dxgiFac->Release();
         }
+    }
+
+    if (path == GpuPath::RDNA2_SWM && fsr31_mfg::isLegacyAmdGpuPci(g_detectedVendorId, g_detectedDeviceId)) {
+        g_backendFallbackReason = "Legacy AMD GPU (RDNA 1 / Polaris / Vega / GCN) -> FSR 3.1 MFG";
+        logMsg("[RDNA-MLFG] Legacy AMD GPU (0x1002:0x%04X, pre-RDNA2 / no DP4a) -> automatic FSR 3.1 MFG fallback (2x-6x + Adaptive, SM 6.0)\n",
+               g_detectedDeviceId);
+        return GpuPath::FSR31_MFG;
     }
 
     if (path == GpuPath::RDNA4_NATIVE) {
@@ -1858,7 +1913,8 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 
     std::lock_guard<std::mutex> lk(g_hookMtx);
     logAdapterIdentityOnce(dev);
-    // Log D3D12 HighestShaderModel for diagnostics (MLFG 4.0.2 requires SM 6.6 = 0x66)
+    // Log D3D12 HighestShaderModel for diagnostics (MLFG 4.0.2 requires SM 6.6 = 0x66; FSR 3.1 MFG only needs SM 6.0 = 0x60)
+    D3D_SHADER_MODEL detectedSm = (D3D_SHADER_MODEL)0;
     {
         D3D12_FEATURE_DATA_SHADER_MODEL smData = { (D3D_SHADER_MODEL)0x68 };
         HRESULT hrSm = dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData));
@@ -1866,33 +1922,22 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             smData.HighestShaderModel = (D3D_SHADER_MODEL)0x66;
             hrSm = dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData));
         }
+        if (FAILED(hrSm)) {
+            smData.HighestShaderModel = (D3D_SHADER_MODEL)0x60;
+            hrSm = dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData));
+        }
+        if (SUCCEEDED(hrSm)) detectedSm = smData.HighestShaderModel;
         logMsg("[RDNA-MLFG] Device ShaderModel probe: hr=0x%08lX HighestSM=0x%X display=%ux%u fgFlags=0x%X\n",
-            hrSm, (unsigned)smData.HighestShaderModel, dispW, dispH, fgFlags);
+            hrSm, (unsigned)detectedSm, dispW, dispH, fgFlags);
     }
-    g_gpuPath = detectGpuPath(dev);
+    g_gpuPath = detectGpuPath(dev, detectedSm);
 
-    // 4K+ (>3840x2160) Safe Fallback Guard: only needed on RDNA 3/2 (mlfi_8k FP8 runs natively on RDNA 4!).
-    if (g_gpuPath != GpuPath::RDNA4_NATIVE && (dispW > 3840u || dispH > 2160u) && !g_cfgAllowAbove4K) {
-        if (isExplicit316) {
-            ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
-            if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
-            logMsg("[RDNA-MLFG] >4K explicit FSR 3.1.6 passthrough (%ux%u) rc=%u ctx=%p\n", dispW, dispH, rc, context ? *context : nullptr);
-            return rc;
-        }
-        if (reqVer == 0ULL) {
-            logMsg("[RDNA-MLFG] Resolution %ux%u exceeds 4K (3840x2160); auto-falling back to FSR 3.1.6 for stability\n", dispW, dispH);
-            ffxApiHeader* tail = desc;
-            while (tail->pNext) tail = tail->pNext;
-            FfxOverrideVersionDesc fbOv = { { 5ULL, nullptr }, 0xF600000000C01006ULL };
-            tail->pNext = &fbOv.header;
-            ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
-            tail->pNext = nullptr;
-            if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
-            logMsg("[RDNA-MLFG] >4K FSR 3.1.6 auto-fallback rc=%u ctx=%p\n", rc, context ? *context : nullptr);
-            return rc;
-        }
-        logMsg("[RDNA-MLFG] Resolution %ux%u exceeds 4K (3840x2160); declining explicit MLFG 4.0.2 (rc=4 NO_PROVIDER -> fallback to FSR 3.1.6)\n", dispW, dispH);
-        return 4; // FFX_API_RETURN_NO_PROVIDER
+    // 4K+ (>3840x2160) Safe Fallback Guard: only needed on non-RDNA4 (mlfi_8k FP8 runs natively on RDNA 4!).
+    // Route >4K to universal FSR 3.1 MFG so even >4K gets full 2x-6x + Adaptive MFG!
+    if (g_gpuPath != GpuPath::RDNA4_NATIVE && g_gpuPath != GpuPath::FSR31_MFG && (dispW > 3840u || dispH > 2160u) && !g_cfgAllowAbove4K) {
+        logMsg("[RDNA-MLFG] Resolution %ux%u exceeds 4K (3840x2160); routing to FSR 3.1 MFG fallback for full 2x-6x + Adaptive stability\n", dispW, dispH);
+        g_backendFallbackReason = ">4K resolution -> FSR 3.1 MFG";
+        g_gpuPath = GpuPath::FSR31_MFG;
     }
 
     g_rdna2Int8Active = 0;
@@ -1900,10 +1945,10 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         const bool haveXmxPack = loadIntelXmxShaderPack();
         const bool haveSm66Pack = loadR2ShaderPack();
         if (!haveSm66Pack) {
-            logMsg("[RDNA-MLFG] ERROR: Intel Arc XMX requires 'rdna2_shaders.bin' for non-island SM6.6 passes; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
-            return 4;
-        }
-        if (!haveXmxPack) {
+            logMsg("[RDNA-MLFG] WARNING: Intel Arc XMX requires 'rdna2_shaders.bin' (not found) -> auto-falling back to FSR 3.1 MFG (2x-6x + Adaptive)\n");
+            g_backendFallbackReason = "rdna2_shaders.bin missing -> FSR 3.1 MFG";
+            g_gpuPath = GpuPath::FSR31_MFG;
+        } else if (!haveXmxPack) {
             logMsg("[RDNA-MLFG] WARNING: 'intel_xmx_shaders.bin' not found -> falling back to Pure-SM6.6 path. Run setup_shaders.bat to build Intel XMX shaders.\n");
             g_backendFallbackReason = "intel_xmx_shaders.bin missing";
             g_gpuPath = GpuPath::RDNA2_SWM;
@@ -1928,24 +1973,30 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             }
         }
         if (g_rdna2Int8Active == 0 && !loadR2ShaderPack()) {
-            logMsg("[RDNA-MLFG] ERROR: RDNA 2 GPU detected but local 'rdna2_shaders.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
-            return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
+            logMsg("[RDNA-MLFG] WARNING: Local 'rdna2_shaders.bin' not found -> auto-falling back to FSR 3.1 MFG (2x-6x + Adaptive, zero shader pack)\n");
+            g_backendFallbackReason = "rdna2_shaders.bin missing -> FSR 3.1 MFG";
+            g_gpuPath = GpuPath::FSR31_MFG;
         }
     } else if (g_gpuPath == GpuPath::RDNA3_FP16) {
         if (!loadR3IslandPack()) {
-            logMsg("[RDNA-MLFG] ERROR: RDNA 3 GPU detected but local 'rdna3_island.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
-            return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
+            logMsg("[RDNA-MLFG] WARNING: Local 'rdna3_island.bin' not found -> auto-falling back to FSR 3.1 MFG (2x-6x + Adaptive, zero shader pack)\n");
+            g_backendFallbackReason = "rdna3_island.bin missing -> FSR 3.1 MFG";
+            g_gpuPath = GpuPath::FSR31_MFG;
+        } else {
+            enableAmdExtIntrinsics(dev);
         }
-        enableAmdExtIntrinsics(dev);
-    } else {
+    } else if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
         enableAmdExtIntrinsics(dev);
         logMsg("[RDNA-MLFG] RDNA 4 NATIVE mode: zero shader emulation, zero buffer expansion -> pure MFG (DFG/2x-6x, 4K & >4K/8K) layer active!\n");
+    } else if (g_gpuPath == GpuPath::FSR31_MFG) {
+        logMsg("[RDNA-MLFG] FSR 3.1 MFG fallback mode: embedded FSR 3.1.6 OpticalFlow + SM 6.0 Multi-t (2x-6x & Adaptive, zero shader pack)!\n");
     }
 
     g_lastScratchRes = nullptr;
     g_lastInitDefRes = nullptr;
     g_lastInitUpRes  = nullptr;
     g_replacedPsoCount = 0;
+    g_fsr31PsoIdx = 0;
 
     // Configure Neural Resolution Scaling (prebuilds 75% & 50% CB slots on RDNA 3, RDNA 2, and Intel Arc XMX for live zero-restart hot-swap!)
     g_neuralScaleActive = false;
@@ -1972,7 +2023,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         mfg::beginRdna2HotSwap(initSet);
     }
 
-    const bool needEmulationHooks = (g_gpuPath != GpuPath::RDNA4_NATIVE);
+    const bool needEmulationHooks = (g_gpuPath != GpuPath::RDNA4_NATIVE && g_gpuPath != GpuPath::FSR31_MFG);
 
     // Temporarily hook ID3D12Device vtable slot 11 (PSO) always (for pass190 cloning on RDNA4 & replacements on RDNA3/2),
     // and slots 18 (SRV), 19 (UAV), 27 (CommittedResource) ONLY when FP8->FP16 buffer expansion is needed (RDNA3/2)!
@@ -2000,7 +2051,26 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 
     g_inCreateContext = true;
     ffxReturnCode_t rc = 1;
-    if (isExplicit316 && g_cfgUpgradeFsr31) {
+    if (g_gpuPath == GpuPath::FSR31_MFG) {
+        // Force embedded FSR 3.1.6 (0xF600000000C01006ULL) while capturing PSO 13 & PSO 15 for SM 6.0 Multi-t MFG!
+        FfxOverrideVersionDesc* mutOv = nullptr;
+        for (ffxApiHeader* cur = desc; cur; cur = cur->pNext) {
+            if (cur->type == 5ULL) { mutOv = (FfxOverrideVersionDesc*)cur; break; }
+        }
+        if (mutOv) {
+            const uint64_t savedVer = mutOv->versionId;
+            mutOv->versionId = fsr31_mfg::FSR316_VERSION_ID;
+            rc = g_origCreateContext(context, desc, memCb);
+            mutOv->versionId = savedVer;
+        } else {
+            ffxApiHeader* tail = desc;
+            while (tail->pNext) tail = tail->pNext;
+            FfxOverrideVersionDesc fbOv = { { 5ULL, nullptr }, fsr31_mfg::FSR316_VERSION_ID };
+            tail->pNext = &fbOv.header;
+            rc = g_origCreateContext(context, desc, memCb);
+            tail->pNext = nullptr;
+        }
+    } else if (isExplicit316 && g_cfgUpgradeFsr31) {
         // Auto-upgrade explicit FSR 3.1.6 (0xF600000000C01006) -> FSR 4.0.2 MLFG + 2x-6x MFG by temporarily
         // unlinking the OVERRIDE_VERSION node so the game's FSR 3.1 HUDLess pipeline stays intact while MLFG 4.0.2 runs!
         ffxApiHeader* prev = nullptr;
@@ -2053,7 +2123,9 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
 
     char pathLabelBuf[64] = {};
-    if (g_gpuPath == GpuPath::INTEL_XMX && intelXmxLive) {
+    if (g_gpuPath == GpuPath::FSR31_MFG) {
+        snprintf(pathLabelBuf, sizeof(pathLabelBuf), "FSR 3.1 [MFG]");
+    } else if (g_gpuPath == GpuPath::INTEL_XMX && intelXmxLive) {
         if (g_neuralScaleActive && g_neuralScalePct == 75)      snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [XMX-SCALE75]");
         else if (g_neuralScaleActive && g_neuralScalePct == 50) snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [XMX-SCALE50]");
         else                                                    snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [XMX]");
@@ -2568,12 +2640,14 @@ static void optiFgDrawTab(void*) {
     const bool isRdna4     = (snap.archGen == 4);
     const bool isIntelXmx  = (snap.archGen == 5);
     const bool isIntelSm66 = (snap.archGen == 6);
+    const bool isFsr31Mfg  = (snap.archGen == 7);
 
     if (OPTI_API_HAS(api, TextDisabled)) {
         char stBuf[192];
-        const char* archStr = isIntelXmx ? "Intel Arc [XMX]"
+        const char* archStr = isFsr31Mfg ? "FSR 3.1 [MFG]"
+                            : (isIntelXmx ? "Intel Arc [XMX]"
                             : (isIntelSm66 ? "Intel Arc [SM6.6]"
-                            : (isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting"))));
+                            : (isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting")))));
         const char* qcTag = snap.al2Detected ? "Off (AL2 Active)"
             : (snap.dlssgBridge ? "Host / FlipMeter"
             : ((cfg.llMode == 0) ? "Off"
@@ -2717,24 +2791,26 @@ static void optiFgDrawTab(void*) {
         }
     }
 
-    if (OPTI_API_HAS(api, Section)) api->Section("Image Quality Guards (Opt-In)");
+    if (!isFsr31Mfg) {
+        if (OPTI_API_HAS(api, Section)) api->Section("Image Quality Guards (Opt-In)");
 
-    if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Depth-Aware Disocclusion##ne_fg_depth", &cfg.depthAware)) {
-        if (cfg.depthAware != origCfg.depthAware) {
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DepthAware", cfg.depthAware);
-            commitDisk = true;
+        if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Depth-Aware Disocclusion##ne_fg_depth", &cfg.depthAware)) {
+            if (cfg.depthAware != origCfg.depthAware) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DepthAware", cfg.depthAware);
+                commitDisk = true;
+            }
         }
-    }
-    if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Halo Guard (2x-6x)##ne_fg_halo", &cfg.fgGuard)) {
-        if (cfg.fgGuard != origCfg.fgGuard) {
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HaloGuard", cfg.fgGuard);
-            commitDisk = true;
+        if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Halo Guard (2x-6x)##ne_fg_halo", &cfg.fgGuard)) {
+            if (cfg.fgGuard != origCfg.fgGuard) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HaloGuard", cfg.fgGuard);
+                commitDisk = true;
+            }
         }
-    }
-    if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Anti-Ghost (2x-6x)##ne_fg_antighost", &cfg.antiGhost)) {
-        if (cfg.antiGhost != origCfg.antiGhost) {
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "AntiGhost", cfg.antiGhost);
-            commitDisk = true;
+        if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Anti-Ghost (2x-6x)##ne_fg_antighost", &cfg.antiGhost)) {
+            if (cfg.antiGhost != origCfg.antiGhost) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "AntiGhost", cfg.antiGhost);
+                commitDisk = true;
+            }
         }
     }
 

@@ -31,6 +31,7 @@
 #include "mfg_telemetry.h"
 #include "noexcuse_qc.h"
 #include "intel_xmx_handoff.h"
+#include "fsr31_mfg.h"
 
 namespace mfg {
 

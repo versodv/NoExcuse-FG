@@ -703,18 +703,22 @@ static uint32_t dispatchFrameGenMfg(
         } else {
             wantMfg = !isResetFrame && (mult >= 3) && ensureExtraTextures(fgDev, out0, mult - 2);
         }
-        const bool wantScale = cp->scale.active;
-        const bool wantPsoOv = cp->hotSwap.enabled && (cp->hotSwap.activeShaderSet != cp->hotSwap.initShaderSet);
-        const bool wantGuard = !g_mfg.hudlessGuardChecked &&
+        const bool isFsr31 = cp->fsr31.active;
+        if (isFsr31) {
+            cp->fsr31.fiCaptured = false;
+        }
+        const bool wantScale = !isFsr31 && cp->scale.active;
+        const bool wantPsoOv = !isFsr31 && cp->hotSwap.enabled && (cp->hotSwap.activeShaderSet != cp->hotSwap.initShaderSet);
+        const bool wantGuard = !isFsr31 && !g_mfg.hudlessGuardChecked &&
                                g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
-        const bool wantNoHudless2x = !adaptActiveFrame && (mult <= 2) &&
+        const bool wantNoHudless2x = !isFsr31 && !adaptActiveFrame && (mult <= 2) &&
                                      !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                      !hasPostHudComposite();
-        const bool wantAntiGhost2x = !adaptActiveFrame && (mult <= 2) && isAntiGhostWanted();
-        const bool wantFused2x     = !adaptActiveFrame && (mult <= 2) &&
+        const bool wantAntiGhost2x = !isFsr31 && !adaptActiveFrame && (mult <= 2) && isAntiGhostWanted();
+        const bool wantFused2x     = !isFsr31 && !adaptActiveFrame && (mult <= 2) &&
                                      (isDepthAwareWanted() || isFgGuardWanted() || (wantNoHudless2x && isAntiGhostWanted()));
-        if (wantMfg || wantScale || wantPsoOv || needIntelXmx || wantGuard || wantNoHudless2x || wantAntiGhost2x || wantFused2x || g_mfg.pacingDiagEnabled) {
+        if (wantMfg || wantScale || wantPsoOv || needIntelXmx || wantGuard || wantNoHudless2x || wantAntiGhost2x || wantFused2x || (!isFsr31 && g_mfg.pacingDiagEnabled)) {
             if (!adaptActiveFrame) effMult = wantMfg ? mult : 2;
             slot = wantMfg ? (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS) : -1;
             if (wantMfg && slot >= 0 && ((adaptActiveFrame && adaptExtraCnt > 0) || !adaptActiveFrame) && hudFixWanted() && ensureHudRawTextures(fgDev)) {

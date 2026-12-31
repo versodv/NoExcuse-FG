@@ -118,7 +118,7 @@ struct EngineState {
     double  adaptPhaseErrMs = 0.0;
     bool    adaptSwallowNextCase2 = false;
     bool    adaptForceSkipG0ForReal = false;
-    std::atomic<int> backendArchGen{0}; // 0=uninitialized, 2=RDNA2-NATIVE, 28=RDNA2-QUALITY(DYN), 29=RDNA2-BALANCED(HYB), 30=RDNA2-FAST(SCALED), 3=RDNA3, 4=RDNA4
+    std::atomic<int> backendArchGen{0}; // 0=uninitialized, 2=RDNA2-NATIVE, 28=RDNA2-QUALITY(DYN), 29=RDNA2-BALANCED(HYB), 30=RDNA2-FAST(SCALED), 3=RDNA3, 4=RDNA4, 5=INTEL_XMX, 6=INTEL_SM66, 7=FSR31_MFG
     std::atomic<int> activeRdna2Int8{3}; // live loaded RDNA2 profile (0=NATIVE, 1=QUALITY, 2=BALANCED, 3=FAST)
     std::atomic<int> activeNeuralScalePct{0}; // live loaded neural scale (0=auto/100, 75=75%, 50=50%)
     std::atomic<int> desiredRdna2Profile{3};  // live hot-swap target profile (0..3)
@@ -285,9 +285,23 @@ struct EngineState {
         double               asyncCompileMs     = 0.0;
         bool                 asyncPackMissing   = false;
     };
+    struct Fsr31State {
+        bool                  active         = false;
+        ID3D12PipelineState*  psoFrameInterp = nullptr; // non-owning; owned by AMD FSR 3.1.6 context
+        ID3D12PipelineState*  psoInpainting  = nullptr; // non-owning; owned by AMD FSR 3.1.6 context
+        ID3D12RootSignature*  multiRootSig   = nullptr; // owned; released on destroy
+        ID3D12PipelineState*  multiPso       = nullptr; // owned; released on destroy
+        ID3D12DescriptorHeap* multiHeap      = nullptr; // owned; 16 slices x 17 descriptors (7 UAV + 10 SRV)
+        uint32_t              sliceSeq       = 0;
+        bool                  fiCaptured     = false;
+        SIZE_T                fiCapT[7]      = {};      // t0..t6 captured at PSO 13 (FrameInterpolation)
+        D3D12_GPU_VIRTUAL_ADDRESS fiCbv0     = 0;
+        bool                  loggedActive   = false;
+    };
     struct ContextPsos {
         Pass190Set       set4k{};
         Pass190Set       set8k{};
+        Fsr31State       fsr31{};
         ID3D12Device*    fgDevice = nullptr;
         PfnDevCreateComputePSO origCreateComputePSO = nullptr;
         std::unique_ptr<std::mutex> psoCreateMtx{};
@@ -302,7 +316,7 @@ struct EngineState {
         HotSwapState     hotSwap{};
         HANDLE           prewarmThread = nullptr;
         volatile LONG    prewarmCancel = 0;
-        bool hasAny() const { return set4k.psoStock190 != nullptr || set8k.psoStock190 != nullptr; }
+        bool hasAny() const { return set4k.psoStock190 != nullptr || set8k.psoStock190 != nullptr || fsr31.active; }
     };
     ContextPsos pendingCreatePsos{};
     std::unordered_map<void*, std::unique_ptr<ContextPsos>> ctxPsos;

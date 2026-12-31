@@ -690,8 +690,10 @@ public:
         const bool isRdna3     = (backendArchGen == 3);
         const bool isIntelXmx  = (backendArchGen == 5);
         const bool isIntelSm66 = (backendArchGen == 6);
+        const bool isFsr31Mfg  = (backendArchGen == 7);
         const bool canLiveScale = isRdna2 || isRdna3 || isIntelXmx;
         (void)isIntelSm66;
+        (void)isFsr31Mfg;
         const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
                            : (backendArchGen == 30 ? 3 : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0)));
         const int autoFastPct  = (m_lastDispW >= 3200u) ? 50 : 75;
@@ -1363,8 +1365,10 @@ public:
         const bool isRdna3     = (backendArchGen == 3);
         const bool isIntelXmx  = (backendArchGen == 5);
         const bool isIntelSm66 = (backendArchGen == 6);
+        const bool isFsr31Mfg  = (backendArchGen == 7);
         const bool canLiveScale = isRdna2 || isRdna3 || isIntelXmx;
         (void)isIntelSm66;
+        (void)isFsr31Mfg;
         const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
                            : (backendArchGen == 30 ? 3 : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0)));
         const int selInt8  = std::clamp(cfg.rdna2Int8, 0, 3);
@@ -1408,7 +1412,7 @@ public:
             : ((isRdna3 || isIntelXmx)
                 ? ((liveScaleOpt == 0u) ? "100% NAT"
                  : ((liveScaleOpt == 1u) ? "75% BAL" : "50% FAST"))
-                : (isIntelSm66 ? "INTEL SM6.6" : ((backendArchGen == 4) ? "RDNA4 FP8" : "NATIVE")));
+                : (isFsr31Mfg ? "FSR3.1 MFG" : (isIntelSm66 ? "INTEL SM6.6" : ((backendArchGen == 4) ? "RDNA4 FP8" : "NATIVE"))));
 
         const int effHz = (cfg.vrrMode == VRR_AUTO) ? (detectedMonHz > 0 ? detectedMonHz : 144) : cfg.vrrManualHz;
         const int vrrOutInt = (cfg.vrrMode == VRR_OFF) ? 0 : (int)std::lround((double)effHz * 0.965);
@@ -1427,7 +1431,9 @@ public:
                 : ((liveScaleOpt == 0u) ? "Native"
                  : ((liveScaleOpt == 1u) ? "Balanced 75%" : "Fast 50%"));
             char modernBadge[40] = {};
-            if (isIntelXmx) {
+            if (isFsr31Mfg) {
+                snprintf(modernBadge, sizeof(modernBadge), "FSR 3.1 \x03 MFG");
+            } else if (isIntelXmx) {
                 snprintf(modernBadge, sizeof(modernBadge), "INTEL ARC [XMX]");
             } else if (isIntelSm66) {
                 snprintf(modernBadge, sizeof(modernBadge), "INTEL ARC [SM6.6]");
@@ -1610,7 +1616,9 @@ public:
         } else {
             // Row 0: Left title + right-aligned architecture/backend badge (disambiguated from Mode row scale)
             char hdrBtn[32];
-            if (isIntelXmx) {
+            if (isFsr31Mfg) {
+                snprintf(hdrBtn, sizeof(hdrBtn), "FSR 3.1 [MFG]");
+            } else if (isIntelXmx) {
                 snprintf(hdrBtn, sizeof(hdrBtn), "INTEL ARC [XMX]");
             } else if (isIntelSm66) {
                 snprintf(hdrBtn, sizeof(hdrBtn), "INTEL ARC [SM6.6]");
