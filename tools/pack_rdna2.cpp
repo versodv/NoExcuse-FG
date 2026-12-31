@@ -1,6 +1,8 @@
 // Copyright (c) 2026 versodv. All Rights Reserved.
 // Licensed under the Source-Available (All Rights Reserved) license in LICENSE.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -10,6 +12,7 @@
 
 namespace {
 
+#ifdef _WIN32
 // ntdll.dll native compression (built into Windows 8/10/11)
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
 typedef LONG (NTAPI *PFN_RtlCompressBuffer)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, ULONG, PULONG, PVOID);
@@ -18,6 +21,7 @@ typedef LONG (NTAPI *PFN_RtlCompressBuffer)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG
 // (Wine's ntdll does not implement XPRESS_HUFF and returns STATUS_UNSUPPORTED_COMPRESSION).
 // Falls back to uncompressed storage (compSize == rawSize) if compression fails or doesn't shrink.
 static const uint16_t FMT_LZNT1_MAX = 0x0002 | 0x0100; // COMPRESSION_FORMAT_LZNT1 | COMPRESSION_ENGINE_MAXIMUM
+#endif
 
 #pragma pack(push, 1)
 struct PackEntry {
@@ -98,6 +102,7 @@ int main(int argc, char** argv) {
 
     std::vector<uint8_t> comp;
     bool compressed = false;
+#ifdef _WIN32 // other systems store the pack uncompressed
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     if (ntdll) {
         auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
@@ -116,6 +121,7 @@ int main(int argc, char** argv) {
             }
         }
     }
+#endif
     if (!compressed) {
         comp = raw; // Uncompressed fallback (compSize == rawSize)
     }

@@ -5,13 +5,14 @@
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-fg?label=Latest%20Release&color=c266fa)](https://github.com/versodv/noexcuse-fg/releases/latest)
 [![CI Build & Audit](https://img.shields.io/github/actions/workflow/status/versodv/noexcuse-fg/ci.yml?label=CI%20Build%20%26%20Audit)](https://github.com/versodv/noexcuse-fg/actions/workflows/ci.yml)
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20DX12-0078D6)](README.md)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%26%20Linux%20(Proton)-0078D6)](README.md)
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Support-EA4AAA?logo=github-sponsors&logoColor=white)](https://github.com/sponsors/versodv)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/umutcancil)
 
 **NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · **NoExcuse-FG (Auto / 2×–6× Frame Gen)** · [NoExcuse-SR (FSR4+ / FSR4−)](https://github.com/versodv/noexcuse-sr) · [NoExcuse-QC (QueueCut)](https://github.com/versodv/NoExcuse-QC) · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
 
-> **Solo Student Developer & Next Project (`NoExcuse-RR`):** Built and maintained by a single student developer in my spare time. I'm currently planning to start **NoExcuse-RR** (bringing neural **Ray Regeneration** to RDNA GPUs). If NoExcuse-FG has been useful to you and you'd like to help fund hardware/testing, supporting via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** truly makes a difference — thank you!
+> **Solo Student Developer — Hardware Test Bench Goal:** Built and maintained solo by a university student in my spare time. I'm currently expanding the ecosystem to bring **NoExcuse-RR (Neural Ray Regeneration)**, **Intel Arc Frame Generation**, **NVIDIA RTX 2000/3000 Frame Generation**, and full **RDNA 4 (RX 9000)** compatibility.  
+> To develop and verify directly on each architecture, I need a 4-GPU test bench (**RTX 2080 · RTX 3070/3080 · Intel Arc · RX 9070 XT**). Every contribution via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** goes straight toward these test GPUs — thank you!
 
 ---
 
@@ -37,6 +38,12 @@
 
 *Side-by-side live captures on RX 7800 XT (`2560×1440`, **Max Settings + Ray Tracing: Psycho**, FSR4+ Balanced, Anti-Lag 2 ON): **`2×` (`50 → 100 FPS`, `0.21 ms` jit)** · **`4×` (`48 → 190 FPS`, `0.14 ms` jit)** · **`5×` (`43 → 217 FPS`, `0.24 ms` jit)** · **`6×` (`43 → 259 FPS`, `0.11 ms` jit)**.*
 
+<p align="center">
+  <img src="docs/images/overlay_themes.png" alt="NoExcuse-FG 12-theme unified Home overlay across RDNA 3, RDNA 4, and RDNA 2" width="880">
+</p>
+
+*Zero-dependency 12-theme DX12 compute `[Home]` overlay (`Vice Sunset`, `Fluent Glass`, `Minimal Light`, and 9 more) with live Adaptive FG, QueueCut, artifact guards, RDNA 2 profiles, **NoExcuse-SR** interop, and bidirectional **NoExcuse Launcher** theme sync.*
+
 ---
 
 ## Quick Install
@@ -52,6 +59,9 @@ Download **NoExcuse Launcher**, pick any detected game, check **NoExcuse-FG** (a
    - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer locates your official AMD FSR 4.0.2 DLL (or helps download the official AMD FidelityFX SDK) and prepares your shared local shader cache once.
    - **Game setup:** Pick your game from Steam, Epic, GOG, Xbox, or any folder. Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
 3. **Play:** Launch your game, turn on **FSR 3.1 Frame Generation** in graphics settings, and press **`Home`** to control everything live.
+
+### Option C — Linux / Proton
+See **[Linux / Proton Notes](#linux--proton-notes)** below for manual modular install and native Linux shader pack generation (no Wine required).
 
 > [!TIP]
 > **In-Game Setting Tip (e.g., *Cyberpunk 2077*):** Whenever a game lists **both** *FSR 3.1 Frame Generation* and *FSR 4 Frame Generation*, **always select FSR 3.1 Frame Generation**. NoExcuse-FG automatically upgrades it to full **FSR 4.0.2 MLFG + `Auto / 2×–6×` MFG** while keeping the game's clean `HUDLess` pipeline (zero HUD ghosting and faster GPU frame time).
@@ -152,10 +162,20 @@ NoExcuse-FG works under Linux/Proton (`vkd3d-proton` + Mesa RADV) via manual mod
 
 1. Rename `amd_fidelityfx_framegeneration_dx12.dll` → `amd_fidelityfx_framegeneration_dx12.dll.old`.
 2. Copy in NoExcuse-FG's `amd_fidelityfx_framegeneration_dx12.dll`, `rdna3_mlfg.ini`, and your official AMD FSR 4.0.2 DLL as `fsr402_core.dll`.
-3. **RDNA 3 GPUs (RX 7000):** Add this Steam launch option to enable native FP8 WMMA via `vkd3d-proton` (no local shader pack required):
+3. **RDNA 4 GPUs (RX 9000):** Runs native FP8 — no local shader pack or extra launch option required.
+4. **RDNA 3 / 3.5 GPUs (RX 7000 & handheld APUs):** Add this Steam launch option to enable native FP8 WMMA via `vkd3d-proton` (no local shader pack required):
    ```bash
    DXIL_SPIRV_CONFIG=wmma_rdna3_workaround %command%
    ```
+   Alternatively, if you prefer using the local FP16 island pack (or are on an older `vkd3d-proton`/Mesa stack), run `scripts/setup_shaders.sh` below and copy `rdna3_island.bin` next to `fsr402_core.dll`.
+5. **RDNA 2 GPUs (RX 6000):** Build the local shader packs natively on Linux without Wine (requires `g++`, `curl`, and `tar`). Since `scripts/setup_shaders.sh` is in the source repository (not the Windows release ZIP), clone the repo once and run:
+   ```bash
+   git clone https://github.com/versodv/NoExcuse-FG.git
+   cd NoExcuse-FG
+   scripts/setup_shaders.sh /path/to/official/amd_fidelityfx_framegeneration_dx12.dll ./packs
+   ```
+   Then copy the generated `rdna2_*.bin` files next to `fsr402_core.dll`.  
+   *(The script builds both `rdna3_island.bin` and all `rdna2_*.bin` packs once using Microsoft's official Linux DXC release; the same packs can be reused across all games.)*
 
 ---
 
@@ -188,7 +208,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 `
 ├── tests/                    # DX12 SwapChain, cross-engine stress & OptiScaler/DLSSG suites
 ├── third_party/ffx_sdk/      # Official MIT-licensed AMD FidelityFX SDK API headers
 ├── config/                   # Documented sample rdna3_mlfg.ini
-├── scripts/                  # build.ps1, setup_shaders.bat/.ps1, install_game.bat/.ps1
+├── scripts/                  # build.ps1, build_tools.sh, setup_shaders.bat/.ps1/.sh, install_game.bat/.ps1
 └── docs/                     # Architecture, benchmarks, community tests, latency method, TR install guide
 ```
 
