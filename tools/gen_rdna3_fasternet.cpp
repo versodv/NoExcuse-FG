@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+namespace {
+
 struct FasterNetPass {
     int passId;
     int cbIdx;
@@ -445,6 +447,8 @@ static std::string gen176MultiWave() {
     os << "}\n";
     return os.str();
 }
+
+} // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {

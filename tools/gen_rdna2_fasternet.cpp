@@ -9,6 +9,8 @@
 #include <vector>
 #include "../src/rdna2_int8_layout.h"
 
+namespace {
+
 struct FasterNetPass {
     int passId;
     int cbIdx;
@@ -1602,6 +1604,8 @@ static std::string gen48_int8_static_bcf(const FasterNetPass& p, const rdna2_int
     os << "}\n";
     return os.str();
 }
+
+} // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {

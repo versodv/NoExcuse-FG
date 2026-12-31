@@ -17,6 +17,8 @@
 #include <vector>
 #include <unordered_map>
 
+namespace {
+
 static constexpr uint32_t SCRATCH_FP16_BASE = 58397248u;
 static inline uint32_t initFp16Off(uint32_t origOff) {
     return 10657152u + 2u * (origOff - 10385664u);
@@ -1111,6 +1113,8 @@ static const FnSpec kFnSpecs[12] = {
     { 172, 10500352u, 6292992u, 8555136u, true  },
     { 174, 10526848u, 8555136u, 6292992u, true  },
 };
+
+} // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {

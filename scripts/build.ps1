@@ -123,7 +123,7 @@ function Invoke-DxcBatch([array]$Tasks, [int]$MaxJobs) {
 }
 
 # 1. Build all tools (100% original C++, zero AMD dependency)
-Write-Host "[1/4] Building shader generation & local setup tools..." -ForegroundColor Cyan
+Write-Host "[1/4] Building shader generation & consolidated local setup toolset..." -ForegroundColor Cyan
 $buildTimeTools = @("gen_rdna3_wmma", "pack_shader_headers", "gen_mfg_pass190", "gen_mfg_overlay")
 $runtimeSetupTools = @(
     "extract_4k_shaders",
@@ -138,14 +138,29 @@ $runtimeSetupTools = @(
     "gen_intel_xmx",
     "pack_intel_xmx"
 )
-foreach ($name in ($buildTimeTools + $runtimeSetupTools)) {
+foreach ($name in $buildTimeTools) {
     $src = Join-Path $RepoRoot "tools\$name.cpp"
     $exe = Join-Path $ToolsDir "$name.exe"
     Invoke-Checked $Gxx @("-O2", "-std=c++17", $src, "-static", "-static-libgcc", "-static-libstdc++", "-o", $exe)
 }
+
+# Consolidate all 11 runtime setup tools into a single multi-call noexcuse_tools.exe with PE VERSIONINFO
+$ToolsObjDir = Join-Path $BuildDir "tools_obj"
+New-Item -ItemType Directory -Path $ToolsObjDir -Force | Out-Null
+$runtimeObjs = @()
 foreach ($name in $runtimeSetupTools) {
-    Copy-Item (Join-Path $ToolsDir "$name.exe") (Join-Path $DistTools "$name.exe") -Force
+    $src = Join-Path $RepoRoot "tools\$name.cpp"
+    $obj = Join-Path $ToolsObjDir "$name.o"
+    Invoke-Checked $Gxx @("-O2", "-std=c++17", "-Dmain=tool_${name}_main", "-c", $src, "-o", $obj)
+    $runtimeObjs += $obj
 }
+$ToolsResObj = Join-Path $ToolsObjDir "tools_version.o"
+Invoke-Checked $Windres @((Join-Path $RepoRoot "tools\tools_version.rc"), "-O", "coff", "-o", $ToolsResObj)
+
+Get-ChildItem $DistTools -Filter "*.exe" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+$MultiCallExe = Join-Path $ToolsDir "noexcuse_tools.exe"
+Invoke-Checked $Gxx (@("-O2", "-std=c++17", (Join-Path $RepoRoot "tools\noexcuse_tools.cpp")) + $runtimeObjs + @($ToolsResObj, "-static", "-static-libgcc", "-static-libstdc++", "-o", $MultiCallExe))
+Copy-Item $MultiCallExe (Join-Path $DistTools "noexcuse_tools.exe") -Force
 
 # 2. Compile ONLY our original HLSL shaders (zero AMD DLL required!)
 if (!$SkipShaders) {

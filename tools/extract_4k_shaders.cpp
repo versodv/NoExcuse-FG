@@ -8,9 +8,13 @@
 #include <vector>
 #include <string>
 
+namespace {
+
 static bool isSafeIdentChar(unsigned char c) {
     return std::isalnum(c) != 0 || c == '_';
 }
+
+} // namespace
 
 int main(int argc, char** argv) {
     if (argc < 3) {

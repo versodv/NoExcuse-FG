@@ -12,6 +12,8 @@
 #include <string>
 #include <algorithm>
 
+namespace {
+
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
 typedef LONG (NTAPI *PFN_RtlCompressBuffer)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, ULONG, PULONG, PVOID);
 
@@ -31,6 +33,8 @@ struct PackHeader {
     uint32_t compSize;
 };
 #pragma pack(pop)
+
+} // namespace
 
 int main(int argc, char** argv) {
     if (argc < 3) {
