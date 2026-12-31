@@ -386,7 +386,7 @@ static DWORD WINAPI pass190PrewarmProc(LPVOID param) {
             ensureHudFixPipeline(cp->fgDevice);
         }
     }
-    if (isDepthAwareWanted() && !g_mfg.depthCaptureFailed.load(std::memory_order_acquire) && cp->fgDevice) {
+    if (isAnyDepthConsumerWanted() && !g_mfg.depthCaptureFailed.load(std::memory_order_acquire) && cp->fgDevice) {
         launchDepthPrewarmAsync(cp->fgDevice);
     }
 
@@ -448,22 +448,26 @@ static DWORD WINAPI pass190PrewarmProc(LPVOID param) {
     }
     // Gently precompile Depth-Aware (Z) and FG Guard (D) variants in the background so toggling them live
     // in the HUD menu never triggers a 100-190 ms synchronous UMD compile hitch on the render thread.
-    if (!sleepCancelable(150)) return 0;
-    EngineState::Pass190PsoId optOrder[20] = {
-        EngineState::PSO_ADAPT_CLEAN_Z,  EngineState::PSO_ADAPT_Z,
-        EngineState::PSO_ADAPT_CLEAN_D,  EngineState::PSO_ADAPT_D,
-        EngineState::PSO_MULTI_CLEAN_Z3, EngineState::PSO_MULTI_CLEAN_Z4,
-        EngineState::PSO_MULTI_CLEAN_Z5, EngineState::PSO_MULTI_CLEAN_Z6,
-        EngineState::PSO_MULTI_Z3,       EngineState::PSO_MULTI_Z4,
-        EngineState::PSO_MULTI_Z5,       EngineState::PSO_MULTI_Z6,
-        EngineState::PSO_MULTI_CLEAN_D3, EngineState::PSO_MULTI_CLEAN_D4,
-        EngineState::PSO_MULTI_CLEAN_D5, EngineState::PSO_MULTI_CLEAN_D6,
-        EngineState::PSO_MULTI_D3,       EngineState::PSO_MULTI_D4,
-        EngineState::PSO_MULTI_D5,       EngineState::PSO_MULTI_D6
-    };
-    for (auto id : optOrder) {
-        if (id == prioClean || id == prioFull) continue;
-        if (!warmOne(id, 35)) return 0;
+    // Under DLSSG bridge (where OptiScaler may recreate features across setting changes), defer the 20
+    // optional Z/D variants unless a depth consumer is already enabled to avoid UMD compiler contention.
+    if (!g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed) || isAnyDepthConsumerWanted()) {
+        if (!sleepCancelable(150)) return 0;
+        EngineState::Pass190PsoId optOrder[20] = {
+            EngineState::PSO_ADAPT_CLEAN_Z,  EngineState::PSO_ADAPT_Z,
+            EngineState::PSO_ADAPT_CLEAN_D,  EngineState::PSO_ADAPT_D,
+            EngineState::PSO_MULTI_CLEAN_Z3, EngineState::PSO_MULTI_CLEAN_Z4,
+            EngineState::PSO_MULTI_CLEAN_Z5, EngineState::PSO_MULTI_CLEAN_Z6,
+            EngineState::PSO_MULTI_Z3,       EngineState::PSO_MULTI_Z4,
+            EngineState::PSO_MULTI_Z5,       EngineState::PSO_MULTI_Z6,
+            EngineState::PSO_MULTI_CLEAN_D3, EngineState::PSO_MULTI_CLEAN_D4,
+            EngineState::PSO_MULTI_CLEAN_D5, EngineState::PSO_MULTI_CLEAN_D6,
+            EngineState::PSO_MULTI_D3,       EngineState::PSO_MULTI_D4,
+            EngineState::PSO_MULTI_D5,       EngineState::PSO_MULTI_D6
+        };
+        for (auto id : optOrder) {
+            if (id == prioClean || id == prioFull) continue;
+            if (!warmOne(id, 35)) return 0;
+        }
     }
     return 0;
 }
@@ -813,10 +817,10 @@ static bool tryFusedMultiDispatch(
         copyFn(cp->fgDevice, 1, {sliceCpu + (SIZE_T)(9 + k) * inc}, {capT[k]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
 
-    // 1b. Bind t8 (depth0 = Frame 0 log2(z)) & t9 (depth1 = Frame 1 log2(z)) when Depth-Aware Z-buffer is ready!
+    // 1b. Bind t8 (depth0 = Frame 0 log2(z)) & t9 (depth1 = Frame 1 log2(z)) when Depth-Aware OR Halo Guard is active!
     //     Match exact frameID when populated so Async=ON NEVER binds a 1-frame-ahead Z-buffer!
     bool depthReady = false;
-    if (isDepthAwareWanted() && g_mfg.depthValidFrames.load(std::memory_order_acquire) >= 2) {
+    if (isAnyDepthConsumerWanted() && g_mfg.depthValidFrames.load(std::memory_order_acquire) >= 2) {
         std::lock_guard<std::mutex> dlk(g_mfg.depthMtx);
         int s0 = -1;
         int s1 = -1;

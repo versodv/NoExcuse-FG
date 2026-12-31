@@ -697,10 +697,10 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
     g_mfg.vrrMode = cfg.vrrMode;
     g_mfg.atomicSelectedMode.store(cfg.selectedMode, std::memory_order_release);
     const bool prevDepth = g_mfg.depthAwareLive.exchange(cfg.depthAware, std::memory_order_acq_rel);
-    if (prevDepth && !cfg.depthAware) {
+    const bool prevGuard = g_mfg.fgGuardLive.exchange(cfg.fgGuard, std::memory_order_acq_rel);
+    if ((prevDepth || prevGuard) && !cfg.depthAware && !cfg.fgGuard) {
         g_mfg.depthValidFrames.store(0, std::memory_order_release);
     }
-    g_mfg.fgGuardLive.store(cfg.fgGuard, std::memory_order_release);
     g_mfg.antiGhostLive.store(cfg.antiGhost, std::memory_order_release);
     g_mfg.tele.onMfgQualityFlags(cfg.depthAware, cfg.fgGuard);
     if (multChanged) {
@@ -969,6 +969,9 @@ static inline bool isDepthAwareWanted() {
 static inline bool isFgGuardWanted() {
     return g_mfg.fgGuardLive.load(std::memory_order_acquire);
 }
+static inline bool isAnyDepthConsumerWanted() {
+    return isDepthAwareWanted() || isFgGuardWanted();
+}
 static inline bool isAntiGhostWanted() {
     return g_mfg.antiGhostLive.load(std::memory_order_acquire);
 }
@@ -1225,7 +1228,7 @@ static void launchDepthPrewarmAsync(ID3D12Device* dev) {
 }
 
 static void onPrepareDispatchDepth(const void* prepDesc) {
-    if (!prepDesc || !isDepthAwareWanted() || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return;
+    if (!prepDesc || !isAnyDepthConsumerWanted() || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return;
 
     const uint8_t* pr = (const uint8_t*)prepDesc;
     const uint64_t prepFrameId = *(const uint64_t*)(pr + 16);
