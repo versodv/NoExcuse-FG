@@ -266,6 +266,30 @@ public:
         return (rTid != 0u && pTid != 0u && rTid != pTid);
     }
 
+    bool isTwoThreadReflexActive() const {
+        return (activePath.load(std::memory_order_relaxed) == QC_PATH_REFLEX) &&
+               liveActive.load(std::memory_order_relaxed) &&
+               isReflexSeparateThread();
+    }
+
+    float getHwGpuPeriodMs() const {
+        if (m_hwSamples.load(std::memory_order_relaxed) < 4ULL) return 0.0f;
+        const float hw = m_hwGpuPeriodMs.load(std::memory_order_relaxed);
+        return (hw >= 3.0f && hw <= 80.0f) ? hw : 0.0f;
+    }
+
+    float getReflexSimCpuMs() const {
+        return m_reflexEmaSimMs.load(std::memory_order_relaxed);
+    }
+
+    float getRawSleepEmaMs() const {
+        return liveEmaSleepMs.load(std::memory_order_relaxed);
+    }
+
+    float getLiveReflexClockMs() const {
+        return m_reflexClockPeriodMs.load(std::memory_order_relaxed);
+    }
+
     float getLiveReflexSimMs() const {
         return m_reflexPeriodEstMs.load(std::memory_order_relaxed);
     }
@@ -274,25 +298,35 @@ public:
         return m_reflexPhaseOffsetMs.load(std::memory_order_relaxed);
     }
 
+    // Returns the sleep duration that QueueCut ACTUALLY shifted out of Render Thread's Present().
+    // - QC_PATH_PXY & single-thread QC_PATH_REFLEX: liveSleepMs / liveEmaSleepMs (1:1 shifted from Present).
+    // - 2-thread QC_PATH_REFLEX (Game Thread != Render Thread): 0.0f! Game Thread's parallel T - C_sim
+    //   wait is NOT Render Thread Present backpressure; adding it to emaOrigProxyMs falsely triggered
+    //   Adaptive effBaseMs throttling (causing premature K=2 bursts & r2g=7.3ms spikes) and disabled
+    //   GPU-Phase Alignment & adaptPeakBusyGpu calibration.
+    float getShiftedPresentMs() const {
+        const int p = activePath.load(std::memory_order_relaxed);
+        if (p == QC_PATH_PXY) return liveSleepMs.load(std::memory_order_relaxed);
+        if (p == QC_PATH_REFLEX && !isReflexSeparateThread()) return liveSleepMs.load(std::memory_order_relaxed);
+        return 0.0f;
+    }
+
+    float getShiftedPresentEmaMs() const {
+        const int p = activePath.load(std::memory_order_relaxed);
+        if (p == QC_PATH_PXY) return liveEmaSleepMs.load(std::memory_order_relaxed);
+        if (p == QC_PATH_REFLEX && !isReflexSeparateThread()) return liveEmaSleepMs.load(std::memory_order_relaxed);
+        return 0.0f;
+    }
+
     // Returns and clears QueueCut's Reflex sleep duration spent since the previous Present,
     // so mfg_proxy_present.h keeps gameEngineMs 100% pure CPU work on single-thread engines.
     // On 2-thread engines (Game Thread != Render Thread), Render Thread's t_enter(N+1) - t_exit(N)
-    // equals (C_cpu + appliedOffset), where appliedOffset can be positive (wait after PresentExit)
-    // or negative (overlap before PresentExit). Returning the signed applied offset keeps
-    // emaGameEngineMs & m_pxyEmaCpuJitMs constant across offset == 0 (preventing targetPxy inflation
-    // and false cpuFloorMs throttling in Adaptive MFG).
+    // does NOT include Game Thread's parallel ReflexSleep, so returning 0.0 keeps emaGameEngineMs
+    // and targetPxyMs clean and free from phase-offset feedback oscillation.
     double consumeLastReflexSleepMs() {
         const double slp = (double)m_accumReflexSleepMs.exchange(0.0f, std::memory_order_acq_rel);
         if (!isReflexSeparateThread()) return slp;
-        if (!liveActive.load(std::memory_order_relaxed) ||
-            activePath.load(std::memory_order_relaxed) != QC_PATH_REFLEX) {
-            return 0.0;
-        }
-        const double offMs = (double)m_reflexPhaseOffsetMs.load(std::memory_order_relaxed);
-        if (offMs >= 0.0) {
-            return std::min(slp, offMs);
-        }
-        return (slp > 0.05) ? std::max(-6.0, offMs) : 0.0;
+        return 0.0;
     }
 
     // Live Reflex silence timeout check (called once per real frame):
@@ -708,9 +742,11 @@ public:
         const int curMode = mode.load(std::memory_order_acquire);
         if (curMode == QC_MODE_OFF) return;
         if (isAnyExternalHardwareLlActive() || yieldedToNativeAl2.load(std::memory_order_acquire) || yieldedToRealReflex.load(std::memory_order_acquire)) return;
-        // Signal GPU fence only for the AL2-absent GPU-fence path (Direct-SC or FG=OFF). FFX-SC + FG=ON + AL2=OFF uses
-        // the post-Present asymmetric pxy - margin engine (QC_PATH_PXY) with zero extra GPU fence overhead!
-        const bool wantFence = isDirectSc || !fgActive;
+        // Signal GPU fence for Direct-SC, FG=OFF, AND Pre-Input Reflex path (FFX-SC + FG=ON + Reflex):
+        // <5us GPU signal gives 2-thread Smooth Pace Clock true hardware T_gpu (m_hwGpuPeriodMs),
+        // inFlight<=1 hard queue cap, and zero-starvation early-wake on sudden scene speedups!
+        const bool wantFence = isDirectSc || !fgActive ||
+            (reflexEnabledCfg.load(std::memory_order_acquire) && reflexLive.load(std::memory_order_acquire));
         if (!wantFence) return;
 
         LARGE_INTEGER now{};
@@ -798,7 +834,10 @@ public:
         float vrrWaitMs,
         int adaptK = 0,
         double adaptSubDtMs = 0.0,
-        float peakGpuPct = 95.0f)
+        float peakGpuPct = 95.0f,
+        float adaptPhase = -1.0f,
+        float adaptRatio = 0.0f,
+        float r2gExcessMs = 0.0f)
     {
         LARGE_INTEGER tExitNow{};
         QueryPerformanceCounter(&tExitNow);
@@ -901,21 +940,33 @@ public:
             const bool  validSample = (origProxyMs >= 0.0 && origProxyMs <= 45.0) &&
                                       (baseDtMs <= 0.0 || baseDtMs <= 80.0);
 
-            // Fractional Adaptive MFG (K=2..6) 2-frame delayed burst-timing model:
-            // FFX-SC Presenter backpressure lags Dispatch(K) by exactly 2 frames (verified via live QC-TRACE:
-            // 25/25 frames aligned!). For any fractional ratio R = T_gpu / subDt between K_low and K_high:
-            //   - Fast-K (K * subDt < T_frame - 0.5ms): Presenter finishes BEFORE GPU -> origProxyMs is
-            //     naturally ~0.3ms even when GPU is 95% saturated! Never misread Fast-K as underflow!
-            //   - Pacing-K (K * subDt >= T_frame - 0.5ms): Presenter adds unavoidable excess
-            //     max(0, K * subDt - T_gpu_est) above targetPxyMs. Targeting (targetPxyMs + kBurstExcess)
-            //     keeps GPU 94-97% saturated (zero starvation, full Base FPS) AND pins Pacing-K cleanly!
+            // Fractional Adaptive MFG (K=2..6) 2-frame delayed Bresenham phase-buffer model:
+            // FFX-SC Presenter backpressure lags Dispatch(K, phase) by exactly 2 frames.
+            // Under fractional ratio R = T_gpu / subDt (1.02 < R < 5.995), K_high frames accumulate
+            // buffer and K_low frames drain (R - floor(R)) * subDt in a single step, following the
+            // exact Bresenham invariant: Q_i + phase_i * subDt = const -> expected sawtooth buffer
+            // kPhaseBufMs = (1.0 - effPhase) * subDt. Preserving this mandatory sawtooth cushion
+            // eliminates K_low Presenter starvation (r2g = 6.3-7.3ms output ms peaks) across BOTH
+            // QC_PATH_PXY and QC_PATH_REFLEX!
             const bool isAdaptK = (adaptK >= 2 && adaptK <= 6);
             int effAdaptK = adaptK;
+            double effAdaptPhase = (double)adaptPhase;
             if (isAdaptK) {
                 const uint64_t kSlot = m_pxyAdaptTick;
                 const int prevK2 = m_pxyAdaptKDelay[kSlot & 1ULL];
                 m_pxyAdaptKDelay[kSlot & 1ULL] = adaptK;
                 if (prevK2 >= 2 && prevK2 <= 6) effAdaptK = prevK2;
+
+                const double prevPh2 = m_pxyAdaptPhaseDelay[kSlot & 1ULL];
+                if (adaptPhase >= 0.0f && adaptPhase <= 1.0f) {
+                    m_pxyAdaptPhaseDelay[kSlot & 1ULL] = (double)adaptPhase;
+                }
+                if (prevPh2 >= 0.0 && prevPh2 <= 1.0) effAdaptPhase = prevPh2;
+            }
+            if (isAdaptK && effAdaptPhase >= 0.0 && effAdaptPhase < 0.01) {
+                if (m_pxyZeroPhaseStreak < 16) m_pxyZeroPhaseStreak++;
+            } else {
+                m_pxyZeroPhaseStreak = 0;
             }
 
             const double rawPeriodMs = (baseDtMs >= 3.0 && baseDtMs <= 80.0)
@@ -928,6 +979,16 @@ public:
             const double burstDurMs = haveAdaptTiming ? ((double)effAdaptK * adaptSubDtMs) : 0.0;
             const bool isFastAdaptK = haveAdaptTiming && (burstDurMs < periodMs - 0.50);
             const double kBurstExcessMs = haveAdaptTiming ? std::clamp(burstDurMs - tGpuEstMs, 0.0, 6.0) : 0.0;
+            // Near integer ratios (e.g. 2.91..3.09x), Adaptive snaps adaptLastIsReal=true -> adaptPhase=0.0
+            // every frame (constant K, ZERO sawtooth!). Only treat ph==0 as peak-of-sawtooth for 1 frame;
+            // >=2 consecutive ph==0 frames mean snapped constant-K (kPhaseBufMs = 0.0, no fake +subDt target!).
+            const bool snappedIntegerK = (m_pxyZeroPhaseStreak >= 2);
+            const bool hasPhaseSawtooth = haveAdaptTiming && !snappedIntegerK &&
+                                          (effAdaptPhase >= 0.0 && effAdaptPhase <= 1.0) &&
+                                          (adaptRatio > 1.02f && adaptRatio < 5.995f);
+            const double kPhaseBufMs = hasPhaseSawtooth
+                ? std::clamp((1.0 - effAdaptPhase) * adaptSubDtMs, 0.0, adaptSubDtMs)
+                : (snappedIntegerK ? 0.0 : kBurstExcessMs);
 
             double effProxyMs = origProxyMs;
             if (isAdaptK && validSample) {
@@ -940,7 +1001,7 @@ public:
                 m_pxyAdaptSeenTick[effAdaptK] = tick;
 
                 if (haveAdaptTiming) {
-                    effProxyMs = std::clamp(origProxyMs - kBurstExcessMs, 0.0, 45.0);
+                    effProxyMs = std::clamp(origProxyMs - kPhaseBufMs, 0.0, 45.0);
                 } else {
                     double minActiveK = 1e9;
                     int activeKCount = 0;
@@ -957,23 +1018,36 @@ public:
                 }
             }
 
+            // Use clean GT simulation jitter on 2-thread Reflex (immune to RT GPU-fence wait swings)
+            const double cpuJitForTarget = twoThreadReflex
+                ? std::clamp((double)m_reflexEmaSimJitMs.load(std::memory_order_relaxed), 0.15, 2.0)
+                : m_pxyEmaCpuJitMs;
+
             if (curMode == QC_MODE_CONSERVATIVE) {
-                // Active across 2x-6x while capping sleep fraction tightly so GPU% and 1% Low stay identical to Off.
-                targetPxyMs = twoThreadReflex
-                    ? std::clamp(2.10 + 0.50 * m_pxyEmaCpuJitMs, 2.10, 2.90)
-                    : std::clamp(2.10 + 0.75 * m_pxyEmaCpuJitMs, 2.10, 4.00);
+                if (hasPhaseSawtooth) {
+                    targetPxyMs = std::clamp(2.00 + 0.35 * cpuJitForTarget, 2.00, 2.70);
+                } else {
+                    targetPxyMs = twoThreadReflex
+                        ? std::clamp(2.10 + 0.50 * cpuJitForTarget, 2.10, 2.90)
+                        : std::clamp(2.10 + 0.75 * cpuJitForTarget, 2.10, 4.00);
+                }
                 autoEffectiveProfile.store(QC_MODE_CONSERVATIVE, std::memory_order_relaxed);
             } else if (curMode == QC_MODE_AGGRESSIVE) {
-                targetPxyMs = twoThreadReflex
-                    ? std::clamp(1.20 + 0.40 * m_pxyEmaCpuJitMs, 1.20, 2.10)
-                    : std::clamp(1.20 + 0.60 * m_pxyEmaCpuJitMs, 1.20, 3.20);
+                if (hasPhaseSawtooth) {
+                    targetPxyMs = std::clamp(1.20 + 0.25 * cpuJitForTarget, 1.20, 1.75);
+                } else {
+                    targetPxyMs = twoThreadReflex
+                        ? std::clamp(1.20 + 0.40 * cpuJitForTarget, 1.20, 2.10)
+                        : std::clamp(1.20 + 0.60 * cpuJitForTarget, 1.20, 3.20);
+                }
                 autoEffectiveProfile.store(QC_MODE_AGGRESSIVE, std::memory_order_relaxed);
             } else {
                 // QC_MODE_AUTO: starts at 2.20ms, gently tightens toward 1.75ms after 24 healthy GPU-bound frames,
                 // immediately relaxes up to 3.50ms on any real underflow or GPU starvation (never on healthy Fast-K!).
                 const bool fastKHealthy = isFastAdaptK && (!gpuTrusted || (double)gpuPctNow >= effPeakGpuPct - 5.0);
-                const bool autoUnderflow = fastKHealthy ? false
-                    : (isAdaptK ? (origProxyMs < 0.50 || m_pxyUnderflowStreak >= 2) : (origProxyMs < 1.00));
+                const bool autoUnderflow = (r2gExcessMs > 0.35f) ? true
+                    : (fastKHealthy ? false
+                        : (isAdaptK ? (origProxyMs < 0.50 || m_pxyUnderflowStreak >= 2) : (origProxyMs < 1.00)));
                 if (!validSample) {
                     m_pxyAutoTightenScore = 0;
                 } else if (autoUnderflow || gpuStarving) {
@@ -985,9 +1059,14 @@ public:
                         m_pxyAutoBaseMs = std::max(1.75, m_pxyAutoBaseMs - 0.025);
                     }
                 }
-                targetPxyMs = twoThreadReflex
-                    ? std::clamp(m_pxyAutoBaseMs + 0.50 * m_pxyEmaCpuJitMs, 1.75, 3.20)
-                    : std::clamp(m_pxyAutoBaseMs + 0.85 * m_pxyEmaCpuJitMs, 1.75, 4.50);
+                if (hasPhaseSawtooth) {
+                    const double baseFloor = std::clamp(m_pxyAutoBaseMs - 0.70, 1.05, 2.20);
+                    targetPxyMs = std::clamp(baseFloor + 0.35 * cpuJitForTarget, 1.05, 2.50);
+                } else {
+                    targetPxyMs = twoThreadReflex
+                        ? std::clamp(m_pxyAutoBaseMs + 0.50 * cpuJitForTarget, 1.75, 3.20)
+                        : std::clamp(m_pxyAutoBaseMs + 0.85 * cpuJitForTarget, 1.75, 4.50);
+                }
                 autoEffectiveProfile.store((m_pxyAutoTightenScore >= 24) ? QC_MODE_AGGRESSIVE : QC_MODE_CONSERVATIVE,
                                            std::memory_order_relaxed);
             }
@@ -997,117 +1076,86 @@ public:
             // Asymmetric slew-rate PI update (decay cleanly on loading/PSO stall outliers > 45ms!)
             if (!validSample) {
                 // Major stall / loading screen: only full-reset on genuine loading pauses (>150ms);
-                // preserve phase offset across brief 45..150ms traversal hitches so Present never spikes!
+                // preserve smooth clock across brief 45..150ms traversal hitches so Present never spikes!
                 m_pxyStableFrames = 0;
                 m_pxyUnderflowStreak = 0;
                 m_reflexEmaPxyMs = 0.0;
                 m_reflexEmaErrMs = 0.0;
                 m_reflexEmaErrInit = false;
                 m_reflexHighPxyStreak.store(0u, std::memory_order_relaxed);
+                m_reflexDeltaPhaseMs.store(0.0f, std::memory_order_release);
                 const bool realPause = (baseDtMs > 150.0 || origProxyMs > 150.0);
                 m_pxySleepMs = realPause ? 0.0 : (m_pxySleepMs * 0.80);
-                m_phaseOffsetMs = realPause ? 0.0 : (m_phaseOffsetMs * 0.85);
-                m_reflexPhaseOffsetMs.store((float)m_phaseOffsetMs, std::memory_order_release);
+                m_phaseOffsetMs = 0.0;
+                if (realPause) {
+                    m_reflexClockPeriodMs.store(0.0f, std::memory_order_release);
+                }
+                m_reflexPhaseOffsetMs.store(0.0f, std::memory_order_release);
             } else if (twoThreadReflex) {
                 // 2-Thread Pipelined Engine (Game Thread ReflexSleep + Render Thread Present):
-                // Continuous Frame-Anchored Phase Controller (0-discontinuity across offset == 0!):
-                //   offset >= 0: wait for Present(wantSeq), wake at t_exit(wantSeq) + offset
-                //   offset <  0: ensure Present(wantSeq-1) done, wake at min(t_exit(wantSeq-1) + T + offset, t_exit(wantSeq))
-                //   Both branches advance anchorSeq -> wantSeq so crossing 0.0 is 100% continuous!
-                //   Extra queue-depth trimmer drains any +1 buffered frame in a single step when high-pxy persists.
+                // Smooth Pace Clock + Hardware GPU-Fence + One-Shot Bresenham-Aware Phase Trim:
+                //   - GT wakes at m_reflexPrevWakeQpc + T_clk + deltaPhaseMs (100% immune to K=2/K=3 t_exit jumps!)
+                //   - ZERO integrator windup (no negative off<-4ms dead-zone pileup, no +15.2ms wall-hit spikes!)
+                //   - GPU-bound normal frames (pxy <= targetPxyForK, r2g healthy, inFlight >= 1) apply delta = 0.0ms!
+                //   - True Presenter starvation (r2gExcess > 0.35ms) or GPU bubble (inFlight == 0) backs off immediately!
+                //   - Genuine excess Present queue trims smoothly at <= +0.30..+0.55ms/frame (zero dt spikes!).
                 if (m_pxyStableFrames < 30) m_pxyStableFrames++;
                 m_reflexPeriodEstMs.store((float)periodMs, std::memory_order_relaxed);
 
-                const double targetPxyForK = targetPxyMs + kBurstExcessMs;
-                const double instErrMs     = origProxyMs - targetPxyForK;
-                const double minOff = -std::min(periodMs * 0.45, 7.0);
-                const double maxOff = std::clamp(periodMs * 0.72, 0.0, 22.0);
-                const double cpuEstMs = (m_pxyEmaCpuMs >= 0.5) ? m_pxyEmaCpuMs : 4.0;
-                const double fastKFloorOff = std::clamp(tGpuEstMs - cpuEstMs - targetPxyMs - 0.50, minOff, maxOff);
+                const double targetPxyForK = targetPxyMs + kPhaseBufMs;
+                const double hwGpuMs  = (double)m_hwGpuPeriodMs.load(std::memory_order_relaxed);
+                const uint64_t hwN    = m_hwSamples.load(std::memory_order_relaxed);
+                const bool haveHwGpu  = (hwN >= 4 && hwGpuMs >= 3.0 && hwGpuMs <= 80.0);
+                const int  inFlNow    = liveInFlight.load(std::memory_order_relaxed);
 
-                if (m_reflexTrimAck.exchange(false, std::memory_order_acq_rel)) {
-                    // Game Thread just trimmed +1 extra buffered frame; reset offset to 0.0 cleanly
-                    m_phaseOffsetMs = std::min(m_phaseOffsetMs, 0.0);
-                    m_reflexEmaErrMs = instErrMs;
-                    m_reflexEmaErrInit = true;
+                // Smooth flow-anchored base clock period:
+                // Use the true end-to-end flowing period `periodMs` (covers BOTH gameQueue AND separate
+                // presentQueue MLFG when sameAsGame=0!). Never lock tClkMs to gameQueue-only `hwGpuMs`
+                // (which runs 0.5-1.5ms faster than true frame time and drains sleep monotonically to 0ms!).
+                // Instead, gently pull GT faster via negative `deltaMs` ONLY when GPU utilization is genuinely
+                // below peak (`gpuUnderPeak`), keeping GPU at 94-96% while preserving steady sleep!
+                const double tClkMs = periodMs;
+                m_reflexClockPeriodMs.store((float)std::clamp(tClkMs, 2.0, 80.0), std::memory_order_release);
+
+                const bool presStarved    = (r2gExcessMs > 0.35f);
+                const bool gpuBubble      = haveHwGpu && (inFlNow <= 0) && (origProxyMs < 1.2);
+                const bool fixedUnderflow = !isAdaptK && (origProxyMs < 0.70);
+                const bool adaptUnderflow = isAdaptK && (origProxyMs < 0.65) &&
+                                            (!gpuTrusted || (double)gpuPctNow < effPeakGpuPct - 5.0);
+                const bool gpuStarve      = gpuTrusted && (gpuPctNow < 80.0f) && (origProxyMs < 1.2);
+                const bool gpuUnderPeak   = gpuTrusted && ((double)gpuPctNow < effPeakGpuPct - 4.0);
+                const bool gpuHealthyTrim = !gpuTrusted || (gpuPctNow >= 85.0f);
+                const double deadband     = (curMode == QC_MODE_AGGRESSIVE) ? 0.35 : 0.55;
+                const double lowDeadband  = (curMode == QC_MODE_AGGRESSIVE) ? 0.65 : 0.90;
+
+                double deltaMs = 0.0;
+                const bool heavyPresentBacklog = (origProxyMs > targetPxyForK + 3.5);
+                if (presStarved || gpuBubble || fixedUnderflow || adaptUnderflow || gpuStarve) {
+                    starveCount.fetch_add(1, std::memory_order_relaxed);
+                    double backMs = 0.60;
+                    if (presStarved) backMs = std::max(backMs, std::clamp((double)r2gExcessMs * 0.75, 0.50, 2.50));
+                    if (gpuBubble || gpuStarve) backMs = std::max(backMs, 1.20);
+                    deltaMs = -backMs;
+                } else if (origProxyMs < targetPxyForK - lowDeadband) {
+                    // Symmetric cushion recovery: refill eroded sawtooth cushion BEFORE ph->0.9 starves G0!
+                    const double deficit = targetPxyForK - origProxyMs;
+                    deltaMs = -std::min(deficit * 0.35, 1.00);
+                } else if (gpuUnderPeak && origProxyMs < targetPxyForK) {
+                    // GPU has genuine headroom (e.g. 87% vs 95% peak) and Present isn't bloated -> gently speed up GT!
+                    const double deficitPct = effPeakGpuPct - (double)gpuPctNow;
+                    deltaMs = -std::clamp(deficitPct * 0.08, 0.25, 0.80);
+                } else if (origProxyMs > targetPxyForK + deadband && (gpuHealthyTrim || heavyPresentBacklog) && (!haveHwGpu || inFlNow >= 1)) {
+                    // Trim excess Present queue smoothly (even at 86-92% GPU when Adaptive holds target FPS!)
+                    const double excess = origProxyMs - targetPxyForK;
+                    const double maxStep = heavyPresentBacklog ? 0.55
+                                         : ((curMode == QC_MODE_AGGRESSIVE) ? 0.40 : 0.30);
+                    deltaMs = std::min(excess * 0.14, maxStep);
                 }
 
-                if (origProxyMs > targetPxyForK + 3.5) {
-                    const uint32_t s = m_reflexHighPxyStreak.load(std::memory_order_relaxed);
-                    if (s < 30u) m_reflexHighPxyStreak.store(s + 1u, std::memory_order_release);
-                } else {
-                    m_reflexHighPxyStreak.store(0u, std::memory_order_release);
-                }
-
-                if (isFastAdaptK && origProxyMs <= targetPxyMs + 2.0) {
-                    // Fast-K (e.g. K=2 @ 8.64ms while T_gpu = 11.8ms): Presenter drains faster than GPU,
-                    // so origProxyMs ~0.3ms is NORMAL and NOT underflow! Do NOT pollute m_reflexEmaErrMs
-                    // or collapse m_phaseOffsetMs negative (which caused 9-10ms Present spikes on the next K=3!).
-                    // Only gently release offset if GPU genuinely has spare room AND offset is above GPU-safe floor.
-                    m_pxyUnderflowStreak = 0;
-                    const bool fastKHasGpuRoom = gpuTrusted && ((double)gpuPctNow < effPeakGpuPct - 5.0);
-                    if (origProxyMs < 0.70 && fastKHasGpuRoom && m_phaseOffsetMs > fastKFloorOff) {
-                        m_phaseOffsetMs = std::max(fastKFloorOff, m_phaseOffsetMs - 0.25);
-                    }
-                } else {
-                    // Pacing-K (or Fixed 2x-6x, or Fast-K with genuine high Present backlog!):
-                    if (!isFastAdaptK && origProxyMs < 0.45) {
-                        if (m_pxyUnderflowStreak < 10) m_pxyUnderflowStreak++;
-                    } else {
-                        m_pxyUnderflowStreak = 0;
-                    }
-
-                    if (!m_reflexEmaErrInit) {
-                        m_reflexEmaErrMs = instErrMs;
-                        m_reflexEmaErrInit = true;
-                    } else {
-                        m_reflexEmaErrMs = m_reflexEmaErrMs * 0.60 + instErrMs * 0.40;
-                    }
-
-                    const double emaErrMs = m_reflexEmaErrMs;
-                    // D3DKMT GPU% updates every ~200ms (~15 frames): require BOTH genuine GPU drop (<78%)
-                    // AND drained queue (origProxyMs < 1.0ms) with gentle -0.25ms step so stale samples never collapse off.
-                    const bool realGpuStarve = gpuTrusted && (gpuPctNow < 78.0f) && (origProxyMs < 1.0);
-                    const bool gpuVeryLow    = gpuTrusted && (gpuPctNow < 70.0f);
-                    if (realGpuStarve) {
-                        if (m_phaseOffsetMs > -0.5) starveCount.fetch_add(1, std::memory_order_relaxed);
-                        m_phaseOffsetMs -= 0.25;
-                    } else if (m_pxyUnderflowStreak >= 2) {
-                        starveCount.fetch_add(1, std::memory_order_relaxed);
-                        m_phaseOffsetMs -= 0.50;
-                    } else if (!isAdaptK && origProxyMs < 0.50) {
-                        starveCount.fetch_add(1, std::memory_order_relaxed);
-                        m_phaseOffsetMs -= std::max(0.45, (targetPxyMs - origProxyMs) * 0.45);
-                    } else if (emaErrMs < -0.25) {
-                        m_phaseOffsetMs += std::max(emaErrMs * 0.25, -0.75);
-                    } else if (instErrMs < -0.60 && !isAdaptK) {
-                        m_phaseOffsetMs += std::max(instErrMs * 0.30, -0.75);
-                    } else if (emaErrMs > 0.25 && !gpuVeryLow) {
-                        const bool bigBacklog = (emaErrMs > 3.0 && origProxyMs > targetPxyForK + 2.5);
-                        const double maxStep = bigBacklog ? 1.80
-                                             : ((curMode == QC_MODE_AGGRESSIVE) ? 0.80
-                                                : ((curMode == QC_MODE_AUTO) ? 0.65 : 0.55));
-                        const double gain = bigBacklog ? 0.38 : 0.22;
-                        m_phaseOffsetMs += std::min(emaErrMs * gain, maxStep);
-                    }
-                }
-
-                m_phaseOffsetMs = std::clamp(m_phaseOffsetMs, minOff, maxOff);
-                m_reflexPhaseOffsetMs.store((float)m_phaseOffsetMs, std::memory_order_release);
-                m_pxySleepMs = std::max(0.0, m_phaseOffsetMs);
-
-                // Compact diagnostic trace (two steady windows + up to 15 high-pxy events)
-                const uint32_t tf = ++m_reflexTraceFrame;
-                const bool wantSteadyTrace = (tf >= 300u && tf < 320u) || (tf >= 900u && tf < 915u);
-                const bool wantSpikeTrace  = (tf >= 60u && (origProxyMs > 8.0 || origProxyMs > targetPxyForK + 3.5) && m_reflexSpikeTraces < 15u);
-                if ((wantSteadyTrace || wantSpikeTrace) && m_log) {
-                    if (wantSpikeTrace && !wantSteadyTrace) m_reflexSpikeTraces++;
-                    m_log("[RDNA-MLFG] [QC-TRACE] f=%u K=%d/%d fast=%d dt=%.2f pxy=%.2f tK=%.2f err=%.2f off=%.2f slp=%.2f T=%.2f tGpu=%.2f cpu=%.2f gpu=%.0f%% st=%d\n",
-                          tf, adaptK, effAdaptK, isFastAdaptK ? 1 : 0, baseDtMs, origProxyMs, targetPxyForK,
-                          m_reflexEmaErrMs, m_phaseOffsetMs, liveSleepMs.load(std::memory_order_relaxed),
-                          periodMs, tGpuEstMs, m_pxyEmaCpuMs, gpuPctNow,
-                          m_lastReflexBranch.load(std::memory_order_relaxed));
-                }
+                m_reflexDeltaPhaseMs.store((float)deltaMs, std::memory_order_release);
+                m_phaseOffsetMs = deltaMs;
+                m_reflexPhaseOffsetMs.store((float)deltaMs, std::memory_order_release);
+                m_pxySleepMs = std::max(0.0, tClkMs - (double)m_reflexEmaSimMs.load(std::memory_order_relaxed));
             } else {
                 if (m_pxyStableFrames < 30) m_pxyStableFrames++;
                 const bool warmupDone = (curMode != QC_MODE_AUTO) || (m_pxyStableFrames >= 6);
@@ -1192,7 +1240,8 @@ public:
                 hybridSleepUntil(t0.QuadPart + (int64_t)(m_pxySleepMs * qpcMs), 0ULL);
                 QueryPerformanceCounter(&t1);
                 const double actualMs = (double)(t1.QuadPart - t0.QuadPart) / qpcMs;
-                liveSleepMs.store((float)actualMs, std::memory_order_relaxed);
+                m_prevReflexSlept = (actualMs >= 1.00);
+            liveSleepMs.store((float)actualMs, std::memory_order_relaxed);
                 const float prevEma = liveEmaSleepMs.load(std::memory_order_relaxed);
                 liveEmaSleepMs.store(prevEma * 0.80f + (float)actualMs * 0.20f, std::memory_order_relaxed);
                 pxyShiftCount.fetch_add(1, std::memory_order_relaxed);
@@ -1450,19 +1499,21 @@ private:
     std::atomic<int64_t>  m_lastPresentExitQpc{0};
     std::atomic<float>    m_reflexPhaseOffsetMs{0.0f};
     std::atomic<float>    m_reflexPeriodEstMs{0.0f};
+    std::atomic<float>    m_reflexClockPeriodMs{0.0f};
+    std::atomic<float>    m_reflexDeltaPhaseMs{0.0f};
+    std::atomic<float>    m_reflexEmaSimMs{0.0f};
+    std::atomic<float>    m_reflexEmaSimJitMs{0.30f};
     std::atomic<uint32_t> m_reflexHighPxyStreak{0};
     std::atomic<bool>     m_reflexTrimAck{false};
     std::atomic<bool>     m_shuttingDown{false};
-    std::atomic<int>      m_lastReflexBranch{0};
     HANDLE                m_presentExitEvt = nullptr;
     double                m_phaseOffsetMs = 0.0;
     double                m_reflexEmaPxyMs = 0.0;
     double                m_reflexEmaErrMs = 0.0;
     bool                  m_reflexEmaErrInit = false;
     int64_t               m_reflexPrevWakeQpc = 0;
+    bool                  m_prevReflexSlept = false;
     uint64_t              m_reflexAnchorSeq = 0;
-    uint32_t              m_reflexTraceFrame = 0;
-    uint32_t              m_reflexSpikeTraces = 0;
 
     // Watcher-updated hardware GPU completion metrics (atomic for lock-free reads on input thread)
     std::atomic<float>    m_hwGpuPeriodMs{0.0f};
@@ -1488,6 +1539,8 @@ private:
     double                m_pxyAdaptEmaByK[7]{};
     uint64_t              m_pxyAdaptSeenTick[7]{};
     int                   m_pxyAdaptKDelay[2]{};
+    double                m_pxyAdaptPhaseDelay[2]{-1.0, -1.0};
+    int                   m_pxyZeroPhaseStreak = 0;
     uint64_t              m_pxyAdaptTick = 0;
 
     void clearAdaptPxyState() {
@@ -1497,6 +1550,9 @@ private:
         }
         m_pxyAdaptKDelay[0] = 0;
         m_pxyAdaptKDelay[1] = 0;
+        m_pxyAdaptPhaseDelay[0] = -1.0;
+        m_pxyAdaptPhaseDelay[1] = -1.0;
+        m_pxyZeroPhaseStreak = 0;
         m_pxyAdaptTick = 0;
     }
 
@@ -1604,92 +1660,65 @@ private:
             const LARGE_INTEGER t0 = tEnterSlp;
             int64_t targetQpc = t0.QuadPart;
             bool capDominated = false;
-            bool didWaitForPresent = false;
-            uint64_t earlyBreakSeq = 0ULL;
+            bool didFenceClamp = false;
+            uint64_t safeGpuWakeAfterSub = 0ULL;
 
-            const bool useFrameAnchored = sepThread && (vrrNow < 0.5f) &&
-                                          (m_presentExitEvt != nullptr) &&
-                                          !m_shuttingDown.load(std::memory_order_acquire);
-            if (useFrameAnchored) {
-                const double offsetMs = (double)m_reflexPhaseOffsetMs.load(std::memory_order_acquire);
-                const float  rawPer   = m_reflexPeriodEstMs.load(std::memory_order_relaxed);
-                const double periodEstMs = (rawPer >= 3.0f && rawPer <= 80.0f) ? (double)rawPer : 12.5;
-                uint64_t curSeq = m_presentFrameSeq.load(std::memory_order_acquire);
-                if (m_reflexAnchorSeq == 0ULL || curSeq > m_reflexAnchorSeq + 3ULL) {
-                    m_reflexAnchorSeq = curSeq;
-                }
-                uint64_t wantSeq = m_reflexAnchorSeq + 1ULL;
-                const double maxWaitMs = std::clamp(periodEstMs * 1.65, 12.0, 35.0);
-
-                // Extra-frame queue-depth trimmer: if Present(wantSeq) already completed BEFORE
-                // Game Thread arrived AND high-pxy persisted >=3 frames, wait 1 extra Present
-                // to drain the +1 buffered frame cleanly in a single step!
-                if (curSeq >= wantSeq && offsetMs >= 0.0 &&
-                    m_reflexHighPxyStreak.load(std::memory_order_acquire) >= 3u) {
-                    wantSeq = curSeq + 1ULL;
-                    m_reflexHighPxyStreak.store(0u, std::memory_order_release);
-                    m_reflexTrimAck.store(true, std::memory_order_release);
-                }
-
-                auto waitUntilSeq = [&](uint64_t reqSeq) -> bool {
-                    curSeq = m_presentFrameSeq.load(std::memory_order_acquire);
-                    while (curSeq < reqSeq && !m_shuttingDown.load(std::memory_order_acquire)) {
-                        LARGE_INTEGER tw{};
-                        QueryPerformanceCounter(&tw);
-                        const double waitedMs = (double)(tw.QuadPart - t0.QuadPart) / qpcMs;
-                        if (waitedMs >= maxWaitMs) return false;
-                        const DWORD remMs = std::max<DWORD>(1u, (DWORD)std::ceil(maxWaitMs - waitedMs));
-                        WaitForSingleObject(m_presentExitEvt, remMs);
-                        curSeq = m_presentFrameSeq.load(std::memory_order_acquire);
-                    }
-                    return (curSeq >= reqSeq);
-                };
-
-                if (offsetMs >= 0.0) {
-                    const bool ok = waitUntilSeq(wantSeq);
-                    LARGE_INTEGER tAfterW{};
-                    QueryPerformanceCounter(&tAfterW);
-                    didWaitForPresent = (tAfterW.QuadPart > t0.QuadPart + (int64_t)(0.15 * qpcMs));
-                    if (ok) {
-                        const int64_t tExit = m_lastPresentExitQpc.load(std::memory_order_acquire);
-                        const int64_t maxQpc = tAfterW.QuadPart + (int64_t)(30.0 * qpcMs);
-                        targetQpc = (tExit > 0)
-                            ? std::min(tExit + (int64_t)(offsetMs * qpcMs), maxQpc)
-                            : tAfterW.QuadPart;
-                        m_reflexAnchorSeq = (curSeq > wantSeq) ? curSeq : wantSeq;
-                        m_lastReflexBranch.store(didWaitForPresent ? 1 : 2, std::memory_order_relaxed);
+            // Measure pure Game Thread simulation duration (C_sim) on 2-thread engines.
+            // Ignore frames where GT blocked on the engine's internal GT->RT sync (prev sleep=0 while RT was blocked in Present).
+            if (sepThread && m_reflexPrevWakeQpc > 0 && t0.QuadPart > m_reflexPrevWakeQpc &&
+                (m_prevReflexSlept || m_lastOrigProxyMs.load(std::memory_order_relaxed) < 1.5f)) {
+                const double rawSimMs = (double)(t0.QuadPart - m_reflexPrevWakeQpc) / qpcMs;
+                if (rawSimMs >= 0.2 && rawSimMs <= 50.0) {
+                    const float prevSim = m_reflexEmaSimMs.load(std::memory_order_relaxed);
+                    if (prevSim <= 0.01f) {
+                        m_reflexEmaSimMs.store((float)rawSimMs, std::memory_order_relaxed);
+                        m_reflexEmaSimJitMs.store(0.30f, std::memory_order_relaxed);
                     } else {
-                        targetQpc = tAfterW.QuadPart;
-                        m_reflexAnchorSeq = curSeq;
-                        m_lastReflexBranch.store(9, std::memory_order_relaxed);
+                        const double dev = std::min(std::fabs(rawSimMs - (double)prevSim), 4.0);
+                        const float prevJit = m_reflexEmaSimJitMs.load(std::memory_order_relaxed);
+                        m_reflexEmaSimJitMs.store(prevJit * 0.85f + (float)dev * 0.15f, std::memory_order_relaxed);
+                        m_reflexEmaSimMs.store(prevSim * 0.85f + (float)rawSimMs * 0.15f, std::memory_order_relaxed);
+                    }
+                }
+            }
+
+            const bool useSmoothPaceClock = sepThread && (vrrNow < 0.5f) &&
+                                            !m_shuttingDown.load(std::memory_order_acquire);
+            if (useSmoothPaceClock) {
+                // 1) Hard inFlight <= 1 hardware GPU queue cap (prevents +1 extra buffered frame pileup!)
+                const uint64_t subAtEnter = m_submittedSeq.load(std::memory_order_acquire);
+                if (m_fence && m_fenceEvt && subAtEnter > 1ULL) {
+                    const uint64_t compNow = m_fence->GetCompletedValue();
+                    if (subAtEnter > compNow + 1ULL) {
+                        const uint64_t waitSeq = subAtEnter - 1ULL;
+                        queueCapWaitCount.fetch_add(1, std::memory_order_relaxed);
+                        didFenceClamp = true;
+                        ResetEvent(m_fenceEvt);
+                        if (SUCCEEDED(m_fence->SetEventOnCompletion(waitSeq, m_fenceEvt))) {
+                            WaitForSingleObject(m_fenceEvt, 20);
+                        }
+                    }
+                }
+                safeGpuWakeAfterSub = subAtEnter;
+
+                // 2) Smooth Pace Clock: targetQpc = m_reflexPrevWakeQpc + T_clk + deltaPhaseMs
+                //    Completely immune to Adaptive K=2 (8.64ms) <-> K=3 (12.96ms) t_exit jumps!
+                const float  clkMsF  = m_reflexClockPeriodMs.load(std::memory_order_acquire);
+                const double tClkMs  = (clkMsF >= 2.0f && clkMsF <= 80.0f) ? (double)clkMsF : 0.0;
+                const double deltaMs = (double)m_reflexDeltaPhaseMs.exchange(0.0f, std::memory_order_acq_rel);
+                LARGE_INTEGER tAfterClamp{};
+                QueryPerformanceCounter(&tAfterClamp);
+                if (tClkMs >= 2.0 && m_reflexPrevWakeQpc > 0) {
+                    const double stepMs = std::clamp(tClkMs + deltaMs, 1.0, 85.0);
+                    const int64_t candQpc = m_reflexPrevWakeQpc + (int64_t)(stepMs * qpcMs);
+                    const int64_t maxQpc  = tAfterClamp.QuadPart + (int64_t)(std::min(stepMs, 45.0) * qpcMs);
+                    if (candQpc > tAfterClamp.QuadPart) {
+                        targetQpc = std::min(candQpc, maxQpc);
+                    } else {
+                        targetQpc = tAfterClamp.QuadPart;
                     }
                 } else {
-                    // Negative offset (Game overlaps Render): ensure Present(wantSeq-1) completed
-                    // so Game Thread can NEVER run >1 frame ahead, then sleep to t_exit(wantSeq-1) + (T + offset),
-                    // waking IMMEDIATELY if Present(wantSeq) finishes early (e.g. Adaptive K=2 burst)!
-                    const uint64_t prevReqSeq = (wantSeq > 0ULL) ? (wantSeq - 1ULL) : 0ULL;
-                    const bool prevOk = (prevReqSeq == 0ULL) ? true : waitUntilSeq(prevReqSeq);
-                    LARGE_INTEGER tAfterW{};
-                    QueryPerformanceCounter(&tAfterW);
-                    didWaitForPresent = (tAfterW.QuadPart > t0.QuadPart + (int64_t)(0.15 * qpcMs));
-                    if (prevOk && curSeq < wantSeq) {
-                        const int64_t tExitPrev = m_lastPresentExitQpc.load(std::memory_order_acquire);
-                        const double earlyOffMs = std::max(0.0, periodEstMs + offsetMs);
-                        if (tExitPrev > 0 && earlyOffMs > 0.15) {
-                            const int64_t candQpc = tExitPrev + (int64_t)(earlyOffMs * qpcMs);
-                            const int64_t maxQpc  = tAfterW.QuadPart + (int64_t)(30.0 * qpcMs);
-                            targetQpc = (candQpc > tAfterW.QuadPart) ? std::min(candQpc, maxQpc) : tAfterW.QuadPart;
-                        } else {
-                            targetQpc = tAfterW.QuadPart;
-                        }
-                        earlyBreakSeq = wantSeq;
-                        m_reflexAnchorSeq = wantSeq;
-                        m_lastReflexBranch.store(-1, std::memory_order_relaxed);
-                    } else {
-                        targetQpc = tAfterW.QuadPart;
-                        m_reflexAnchorSeq = (curSeq >= wantSeq) ? curSeq : wantSeq;
-                        m_lastReflexBranch.store(-2, std::memory_order_relaxed);
-                    }
+                    targetQpc = tAfterClamp.QuadPart;
                 }
             } else {
                 // Single-thread engine (or VRR cap active): execute closed-loop Pxy duration sleep
@@ -1704,7 +1733,7 @@ private:
                 if (capTargetQpc > targetQpc && capTargetQpc <= capMaxQpc) {
                     targetQpc = capTargetQpc;
                     capDominated = true;
-                    earlyBreakSeq = 0ULL;
+                    safeGpuWakeAfterSub = 0ULL;
                 }
             }
 
@@ -1712,19 +1741,33 @@ private:
             QueryPerformanceCounter(&tNowPre);
             const double remMsToTarget = (double)(targetQpc - tNowPre.QuadPart) / qpcMs;
             double actualMs = 0.0;
+            bool wokeEarlyGpu = false;
             if (remMsToTarget >= 0.20) {
-                if (earlyBreakSeq > 0ULL && m_presentExitEvt) {
-                    // Interruptible hybrid wait: wakes immediately if Present(earlyBreakSeq) finishes early!
+                if (safeGpuWakeAfterSub > 0ULL && m_fence && !capDominated) {
+                    // Safe GPU early-wake: only wakes early if RT submitted a NEW frame (> subAtEnter)
+                    // AND the GPU already finished it (true inFlight == 0 on sudden scene speedup!).
+                    HANDLE hTimer = getThreadTimer();
                     for (;;) {
-                        if (m_presentFrameSeq.load(std::memory_order_acquire) >= earlyBreakSeq ||
-                            m_shuttingDown.load(std::memory_order_acquire)) break;
+                        if (m_shuttingDown.load(std::memory_order_acquire)) break;
+                        const uint64_t latestSub = m_submittedSeq.load(std::memory_order_acquire);
+                        if (latestSub > safeGpuWakeAfterSub && m_fence->GetCompletedValue() >= latestSub) {
+                            wokeEarlyGpu = true;
+                            break;
+                        }
                         LARGE_INTEGER tCur{};
                         QueryPerformanceCounter(&tCur);
                         if (tCur.QuadPart >= targetQpc) break;
                         const double rem = (double)(targetQpc - tCur.QuadPart) / qpcMs;
-                        if (rem > 2.0) {
-                            const DWORD wMs = std::max<DWORD>(1u, (DWORD)std::floor(rem - 1.5));
-                            WaitForSingleObject(m_presentExitEvt, wMs);
+                        if (hTimer && rem > 0.50) {
+                            const double stepSleepMs = std::min(rem - 0.30, 1.50);
+                            const int64_t wait100ns = (int64_t)(stepSleepMs * 10000.0);
+                            if (wait100ns > 1000LL) {
+                                LARGE_INTEGER due{};
+                                due.QuadPart = -wait100ns;
+                                if (SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                                    WaitForSingleObject(hTimer, 5);
+                                }
+                            }
                         } else {
                             YieldProcessor();
                         }
@@ -1735,14 +1778,16 @@ private:
                 LARGE_INTEGER t1{};
                 QueryPerformanceCounter(&t1);
                 actualMs = std::max(0.0, (double)(t1.QuadPart - t0.QuadPart) / qpcMs);
-                m_reflexPrevWakeQpc = (capDominated && std::fabs((double)(t1.QuadPart - targetQpc) / qpcMs) <= 1.5)
+                // Anchor to exact targetQpc when wakeup landed within 1.2ms so OS timer jitter never drifts!
+                m_reflexPrevWakeQpc = (!wokeEarlyGpu && std::fabs((double)(t1.QuadPart - targetQpc) / qpcMs) <= 1.2)
                     ? targetQpc : t1.QuadPart;
                 pxyShiftCount.fetch_add(1, std::memory_order_relaxed);
             } else {
                 actualMs = std::max(0.0, (double)(tNowPre.QuadPart - t0.QuadPart) / qpcMs);
                 m_reflexPrevWakeQpc = tNowPre.QuadPart;
-                if (didWaitForPresent) pxyShiftCount.fetch_add(1, std::memory_order_relaxed);
+                if (didFenceClamp) pxyShiftCount.fetch_add(1, std::memory_order_relaxed);
             }
+            m_prevReflexSlept = (actualMs >= 1.00);
             liveSleepMs.store((float)actualMs, std::memory_order_relaxed);
             const float prevEmaSlp = liveEmaSleepMs.load(std::memory_order_relaxed);
             liveEmaSleepMs.store(prevEmaSlp * 0.80f + (float)actualMs * 0.20f, std::memory_order_relaxed);
@@ -1919,15 +1964,18 @@ private:
         m_pxyUnderflowStreak = 0;
         m_pxyLastMult = 0;
         m_reflexPrevWakeQpc = 0;
+        m_prevReflexSlept = false;
         m_reflexAnchorSeq = 0;
         m_phaseOffsetMs = 0.0;
         m_reflexEmaPxyMs = 0.0;
         m_reflexEmaErrMs = 0.0;
         m_reflexEmaErrInit = false;
-        m_reflexTraceFrame = 0;
-        m_reflexSpikeTraces = 0;
         m_reflexPhaseOffsetMs.store(0.0f, std::memory_order_relaxed);
         m_reflexPeriodEstMs.store(0.0f, std::memory_order_relaxed);
+        m_reflexClockPeriodMs.store(0.0f, std::memory_order_relaxed);
+        m_reflexDeltaPhaseMs.store(0.0f, std::memory_order_relaxed);
+        m_reflexEmaSimMs.store(0.0f, std::memory_order_relaxed);
+        m_reflexEmaSimJitMs.store(0.30f, std::memory_order_relaxed);
         m_reflexHighPxyStreak.store(0u, std::memory_order_relaxed);
         m_reflexTrimAck.store(false, std::memory_order_relaxed);
         m_lastPresentExitQpc.store(0, std::memory_order_relaxed);

@@ -8117,7 +8117,80 @@ static int case_noexcuse_qc_reflex_binding_and_override() {
         qc.shutdown();
     }
 
-    // --- Part D: Clean restore verification after shutdown() ---
+    // --- Part D: 2-Thread Smooth Pace Clock + Bresenham Sawtooth Cushion + Zero Present-Shift Inflation ---
+    bool twoThreadSmoothOk = false;
+    {
+        g_c58NvSleepCalls.store(0);
+        mfg::NoExcuseQC qc;
+        qc.init(nullptr, mfg::QC_MODE_CONSERVATIVE);
+        qc.setOptiHostContext(true, mfg::NoExcuseQC::kOptiLlFpsLimiter, 0.0f, false);
+        qc.setPipelineContext(true, false, false);
+        qc.installDirectReflexHooksForTest(
+            reinterpret_cast<void*>(&c58_mockNvD3DSleep),
+            reinterpret_cast<void*>(&c58_mockNvSetSleepMode),
+            nullptr, nullptr, nullptr, nullptr,
+            false, "mock-2t-smooth");
+
+        // Establish separate Game Thread TID vs Render Thread TID
+        HANDLE hGt = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+            IUnknown* d = reinterpret_cast<IUnknown*>(p);
+            for (int i = 0; i < 6; ++i) {
+                Sleep(3);
+                c58_mockNvD3DSleep(d);
+            }
+            return 0;
+        }, fakeDev, 0, nullptr);
+        for (int f = 0; f < 6; ++f) {
+            // Adaptive 2.85x @ 4.32ms subDt, phase=0.15 -> kPhaseBuf = 0.85 * 4.32 = 3.67ms, targetPxyForK ~ 5.77ms
+            // origProxyMs = 5.4ms is INSIDE the deadband around targetPxyForK -> deltaPhase must stay 0.0!
+            qc.onPostProxyPresent(nullptr, true, 5.4, 5.0, 12.3, 0.0f, 3, 4.32, 95.0f, 0.15f, 2.85f, 0.0f);
+            Sleep(4);
+        }
+        if (hGt) { WaitForSingleObject(hGt, 2000); CloseHandle(hGt); }
+
+        const bool sepOk      = qc.isReflexSeparateThread();
+        const bool shiftZero  = (qc.getShiftedPresentMs() == 0.0f) && (qc.getShiftedPresentEmaMs() == 0.0f);
+        const bool consZero   = (qc.consumeLastReflexSleepMs() == 0.0);
+        const bool noTrimSaw  = (std::fabs(qc.getLiveReflexOffsetMs()) < 0.05f);
+
+        // Eroded sawtooth cushion (pxy=2.2ms << targetPxyForK~5.77ms, even at 95% GPU) must proactively recover!
+        qc.onRealFrameSubmitted(nullptr, 95.0f, true, 0.0f, true, 100, false, 1.8f, 0, 2.2f, 0.0f, false);
+        qc.onPostProxyPresent(nullptr, true, 2.2, 5.0, 12.3, 0.0f, 3, 4.32, 95.0f, 0.15f, 2.85f, 0.0f);
+        const bool cushionRecoverOk = (qc.getLiveReflexOffsetMs() <= -0.50f);
+
+        // Moderate 92% GPU with excess pxy (7.5ms > targetPxyForK+0.55ms) must trim positively (never bloat pxy!)
+        qc.onRealFrameSubmitted(nullptr, 92.0f, true, 0.0f, true, 100, false, 1.8f, 0, 7.5f, 0.0f, false);
+        qc.onPostProxyPresent(nullptr, true, 7.5, 5.0, 12.3, 0.0f, 3, 4.32, 96.0f, 0.15f, 2.85f, 0.0f);
+        const bool midGpuTrimOk = (qc.getLiveReflexOffsetMs() >= 0.15f);
+
+        // Now inject genuine Presenter r2g starvation -> must immediately issue negative deltaPhase backoff!
+        qc.onPostProxyPresent(nullptr, true, 1.0, 5.0, 12.3, 0.0f, 3, 4.32, 95.0f, 0.85f, 2.85f, 1.8f);
+        const bool starveBackoffOk = (qc.getLiveReflexOffsetMs() <= -0.5f);
+
+        // Underutilized GPU (87% < 95%-4%) with pxy below target pulls gently negative,
+        // while genuine heavy Present backlog (11.0ms >> targetPxyForK+3.5ms) still trims smoothly!
+        qc.onRealFrameSubmitted(nullptr, 87.0f, true, 0.0f, true, 100, false, 1.8f, 0, 5.2f, 0.0f, false);
+        qc.onPostProxyPresent(nullptr, true, 5.2, 5.0, 13.5, 0.0f, 3, 4.32, 95.0f, 0.85f, 3.03f, 0.0f);
+        const bool gpuPullNeg      = (qc.getLiveReflexOffsetMs() <= -0.20f);
+        qc.onPostProxyPresent(nullptr, true, 11.0, 5.0, 13.5, 0.0f, 3, 4.32, 95.0f, 0.85f, 3.03f, 0.0f);
+        const bool heavyTrimOk     = (qc.getLiveReflexOffsetMs() >= 0.25f);
+        const bool clkFollowsFlow  = (qc.getLiveReflexClockMs() >= 11.5f && qc.getLiveReflexClockMs() <= 14.5f);
+
+        // Snapped constant-K integer ratio (ph==0.0 for >=2 consecutive frames, e.g. 3.03x -> K=3,3,3...):
+        // must NOT invent a fake +subDt (+4.32ms) sawtooth cushion! Healthy pxy=4.8ms must trim positively, never back off!
+        qc.onRealFrameSubmitted(nullptr, 94.0f, true, 0.0f, true, 100, false, 1.8f, 0, 4.8f, 0.0f, false);
+        for (int zf = 0; zf < 4; ++zf) {
+            qc.onPostProxyPresent(nullptr, true, 4.8, 5.0, 13.0, 0.0f, 3, 4.32, 95.0f, 0.00f, 3.03f, 0.0f);
+        }
+        const bool snapIntKNoFalseBackoff = (qc.getLiveReflexOffsetMs() >= 0.15f);
+
+        twoThreadSmoothOk = sepOk && shiftZero && consZero && noTrimSaw && cushionRecoverOk &&
+                            midGpuTrimOk && starveBackoffOk && gpuPullNeg && heavyTrimOk &&
+                            clkFollowsFlow && snapIntKNoFalseBackoff;
+        qc.shutdown();
+    }
+
+    // --- Part E: Clean restore verification after shutdown() ---
     const int beforeCall = g_c58NvSleepCalls.load();
     c58_mockNvD3DSleep(fakeDev);
     const bool cleanRestored = (g_c58NvSleepCalls.load() == beforeCall + 1);
@@ -8125,12 +8198,12 @@ static int case_noexcuse_qc_reflex_binding_and_override() {
     const bool allOk = hookedOk && optiDisarmed && preInputActive && postPresentZeroMs &&
                        swallowVerified && dedupOk && reflexSlept && handbackRestored &&
                        mode7HostDeductOk && timeoutFallbackOk && pclFallbackOk &&
-                       realNvYieldOk && cleanRestored;
-    printf("[CASE58 noexcuse_qc_reflex_binding_and_override] hook=%d disarm=%d preIn=%d pp0=%d swl=%d dedup=%d slp=%d handback=%d m7=%d to=%d pcl=%d realNv=%d rest=%d\n",
+                       realNvYieldOk && twoThreadSmoothOk && cleanRestored;
+    printf("[CASE58 noexcuse_qc_reflex_binding_and_override] hook=%d disarm=%d preIn=%d pp0=%d swl=%d dedup=%d slp=%d handback=%d m7=%d to=%d pcl=%d realNv=%d twoT=%d rest=%d\n",
            hookedOk ? 1 : 0, optiDisarmed ? 1 : 0, preInputActive ? 1 : 0, postPresentZeroMs ? 1 : 0,
            swallowVerified ? 1 : 0, dedupOk ? 1 : 0, reflexSlept ? 1 : 0, handbackRestored ? 1 : 0,
            mode7HostDeductOk ? 1 : 0, timeoutFallbackOk ? 1 : 0, pclFallbackOk ? 1 : 0,
-           realNvYieldOk ? 1 : 0, cleanRestored ? 1 : 0);
+           realNvYieldOk ? 1 : 0, twoThreadSmoothOk ? 1 : 0, cleanRestored ? 1 : 0);
     return allOk ? 0 : 58;
 }
 

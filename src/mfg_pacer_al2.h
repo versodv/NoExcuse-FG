@@ -472,9 +472,7 @@ static uint32_t handleAmdPacerHookImpl(
             const bool aboveVrr = (!vrrCapped) || (g_mfg.pacerLastBaseT > vrrFloorTicks + (int64_t)(0.5 * qpcMs));
             const float gpuPctNow = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
             const float origProxyNow = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
-            const int qcPathNow1 = g_mfg.qc.activePath.load(std::memory_order_relaxed);
-            const float qcPxySlpNow = (qcPathNow1 == QC_PATH_PXY || qcPathNow1 == QC_PATH_REFLEX)
-                ? g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed) : 0.0f;
+            const float qcPxySlpNow = g_mfg.qc.getShiftedPresentMs();
             const float effProxyNow = origProxyNow + qcPxySlpNow;
             const bool haveGpuNow = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed) && (gpuPctNow > 1.0f);
             // Unwind both genuine scene speedups (>4.5% faster) AND true self-sustaining Presenter ratchet traps
@@ -570,14 +568,10 @@ static uint32_t handleAmdPacerHookImpl(
 
         const bool isDirectMode = g_mfg.directSwapChainMode.load(std::memory_order_relaxed);
         const float origProxyCur = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
-        const int qcPathCur1 = g_mfg.qc.activePath.load(std::memory_order_relaxed);
-        const float qcPxySlpCur  = (qcPathCur1 == QC_PATH_PXY || qcPathCur1 == QC_PATH_REFLEX)
-            ? g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed) : 0.0f;
+        const float qcPxySlpCur  = g_mfg.qc.getShiftedPresentMs();
         const float effProxyCur  = origProxyCur + qcPxySlpCur;
         const float emaPxyAdapt  = isDirectMode ? 0.0f
-            : (g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed) +
-               ((qcPathCur1 == QC_PATH_PXY || qcPathCur1 == QC_PATH_REFLEX)
-                    ? g_mfg.qc.liveEmaSleepMs.load(std::memory_order_relaxed) : 0.0f));
+            : (g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed) + g_mfg.qc.getShiftedPresentEmaMs());
         const float gpuCurAdapt  = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
         const bool  haveGpuAdapt = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed) && (gpuCurAdapt > 1.0f);
 
@@ -666,9 +660,7 @@ static uint32_t handleAmdPacerHookImpl(
         //     and every sub-frame scans out evenly!
         const bool atVrrCeiling = vrrCapped && (baseT <= vrrFloorTicks + (int64_t)(0.5 * qpcMs));
         const float origProxyCur = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
-        const int qcPathCur1 = g_mfg.qc.activePath.load(std::memory_order_relaxed);
-        const float qcPxySlpCur  = (qcPathCur1 == QC_PATH_PXY || qcPathCur1 == QC_PATH_REFLEX)
-            ? g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed) : 0.0f;
+        const float qcPxySlpCur  = g_mfg.qc.getShiftedPresentMs();
         const float effProxyCur  = origProxyCur + qcPxySlpCur;
         const float gpuCurNow    = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
         const bool haveGpuCur    = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed) && (gpuCurNow > 1.0f);
