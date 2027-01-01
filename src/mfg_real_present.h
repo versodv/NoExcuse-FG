@@ -1506,6 +1506,7 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers(
         flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     }
     g_mfg.scResizing.store(true, std::memory_order_seq_cst);
+    g_mfg.swapChainResizeEpoch.fetch_add(1, std::memory_order_acq_rel);
     waitForActivePresentsZero(500);
     HRESULT hr = S_OK;
     {
@@ -1596,6 +1597,7 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
         passQueues = extQueues;
     }
     g_mfg.scResizing.store(true, std::memory_order_seq_cst);
+    g_mfg.swapChainResizeEpoch.fetch_add(1, std::memory_order_acq_rel);
     waitForActivePresentsZero(500);
     HRESULT hr = S_OK;
     {

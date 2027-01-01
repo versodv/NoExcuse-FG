@@ -349,10 +349,41 @@ static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
 static void onTeleDeviceBound(ID3D12Device* dev) { g_mfg.tele.bindAdapterFromDevice(dev); }
 static void onTeleFgCreate(uint32_t dW, uint32_t dH, uint32_t rW, uint32_t rH) { g_mfg.tele.onFgCreate(dW, dH, rW, rH); }
 static void setDisableHudlessCfg(int mode) {
-    g_mfg.disableHudlessCfg.store(mode, std::memory_order_release);
-    if (mode == 2) {
+    const int clamped = std::clamp(mode, 0, 2);
+    g_mfg.disableHudlessCfg.store(clamped, std::memory_order_release);
+    if (clamped == 2) {
         g_mfg.autoDisableHudless.store(false, std::memory_order_release);
         g_mfg.hudlessGuardChecked = true;
+    } else if (clamped == 1) {
+        g_mfg.autoDisableHudless.store(false, std::memory_order_release);
+        g_mfg.hudlessGuardChecked = true;
+    }
+}
+static int getDisableHudlessCfg() {
+    return g_mfg.disableHudlessCfg.load(std::memory_order_acquire);
+}
+static uint64_t getSwapChainResizeEpoch() {
+    return g_mfg.swapChainResizeEpoch.load(std::memory_order_acquire);
+}
+static void onB0HudAttObserved(int hudAtt) {
+    if (hudAtt != 0) {
+        g_mfg.hudlessB0ZeroStreak = 0;
+        return;
+    }
+    if (!g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire)) {
+        g_mfg.hudlessB0ZeroStreak = 0;
+        return;
+    }
+    if (++g_mfg.hudlessB0ZeroStreak >= 2) {
+        g_mfg.hudlessCurrentlyAttached.store(false, std::memory_order_release);
+        const int st = (hasPostHudComposite() && g_mfg.hudFixEnabled) ? 4
+                     : (g_mfg.autoDisableHudless.load(std::memory_order_acquire) ? 2 : 0);
+        g_mfg.hudlessGuardStatus.store(st, std::memory_order_release);
+        g_mfg.hudlessGuardChecked = true;
+        if (!g_mfg.hudlessB0MismatchLogged && g_mfg.log) {
+            g_mfg.hudlessB0MismatchLogged = true;
+            g_mfg.log("[RDNA-MLFG] HUDLESS-B0-SYNC: AMD core reported B0.hudAtt=0 despite attached HUDLess -> syncing CPU state to HUDLess=NO (status=%d)\n", st);
+        }
     }
 }
 static void onTeleFgConfigure(bool asyncW, bool hudless, bool rawHudless = false) {
@@ -362,9 +393,10 @@ static void onTeleFgConfigure(bool asyncW, bool hudless, bool rawHudless = false
         asyncW,
         g_mfg.directSwapChainMode.load(std::memory_order_acquire));
     g_mfg.lastFgConfigureTick.store(GetTickCount64(), std::memory_order_release);
-    bool prevRaw = g_mfg.rawHudlessAttached.exchange(rawHudless || hudless, std::memory_order_acq_rel);
-    if ((rawHudless || hudless) && !prevRaw && g_mfg.disableHudlessCfg.load(std::memory_order_relaxed) == 0 &&
-        !g_mfg.hudlessGuardConfirmedGameplayTrip) {
+    const bool effRaw = (rawHudless || hudless);
+    const bool prevRaw = g_mfg.rawHudlessAttached.exchange(effRaw, std::memory_order_acq_rel);
+    const int dhCfg = g_mfg.disableHudlessCfg.load(std::memory_order_acquire);
+    if (effRaw && !prevRaw && dhCfg == 0 && !g_mfg.hudlessGuardConfirmedGameplayTrip) {
         // Clean reset on HUDLESS-CHANGE (hudless=NULL -> non-NULL) only if gameplay has NOT already confirmed a broken HUDLess.
         // Once gameplay confirms broken HUDLess (hudlessGuardConfirmedGameplayTrip), keep autoDisableHudless latched across
         // pause/settings menus so toggling RT/settings never re-attaches broken HUDLess for ~270 frames!
@@ -373,15 +405,24 @@ static void onTeleFgConfigure(bool asyncW, bool hudless, bool rawHudless = false
         g_mfg.hudlessGuardBlackStreak = 0;
         g_mfg.hudlessGuardOkStreak = 0;
         g_mfg.hudlessGuardProbeLogCount = 0;
+        g_mfg.hudlessB0ZeroStreak = 0;
         g_mfg.diagInspSeq = 0;
         g_mfg.diagInspLastDispatchSeq = 0;
         g_mfg.diagInspPending = false;
     }
+    if (hudless) {
+        g_mfg.hudlessB0ZeroStreak = 0;
+    }
     g_mfg.hudlessCurrentlyAttached.store(hudless, std::memory_order_release);
+    const bool isFsr31Arch = (g_mfg.backendArchGen.load(std::memory_order_relaxed) == 7);
     int st = 0;
-    if (g_mfg.autoDisableHudless.load(std::memory_order_acquire) && !hudless) st = 2; // FALLBACK
-    else if (hudless) st = g_mfg.hudlessGuardChecked ? 1 : 3;             // OK or CHECK
-    else if (hasPostHudComposite() && g_mfg.hudFixEnabled) st = 4; // HUD-FIX
+    if ((dhCfg == 1 || g_mfg.autoDisableHudless.load(std::memory_order_acquire)) && effRaw && !hudless) {
+        st = 2; // FALLBACK (forced off or auto-detached)
+    } else if (hudless) {
+        st = (g_mfg.hudlessGuardChecked || dhCfg == 2 || isFsr31Arch) ? 1 : 3; // OK or CHECK
+    } else if (hasPostHudComposite() && g_mfg.hudFixEnabled) {
+        st = 4; // HUD-FIX
+    }
     g_mfg.hudlessGuardStatus.store(st, std::memory_order_release);
     if (g_mfg.fgConfiguredEnabled.load(std::memory_order_relaxed) || hudless) {
         g_mfg.tele.onFgConfigure(asyncW, hudless);
@@ -389,8 +430,16 @@ static void onTeleFgConfigure(bool asyncW, bool hudless, bool rawHudless = false
 }
 static bool shouldAutoDisableHudless() { return g_mfg.autoDisableHudless.load(std::memory_order_acquire); }
 static bool needsHudlessDetachReconfigure() {
-    return g_mfg.autoDisableHudless.load(std::memory_order_acquire) &&
-           g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire);
+    const int dhCfg = g_mfg.disableHudlessCfg.load(std::memory_order_acquire);
+    const bool wantOff = (dhCfg == 1) || (dhCfg == 0 && g_mfg.autoDisableHudless.load(std::memory_order_acquire));
+    return wantOff && g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire);
+}
+static bool needsHudlessReattachReconfigure() {
+    const int dhCfg = g_mfg.disableHudlessCfg.load(std::memory_order_acquire);
+    if (dhCfg == 1) return false;
+    if (dhCfg == 0 && g_mfg.autoDisableHudless.load(std::memory_order_acquire)) return false;
+    return g_mfg.rawHudlessAttached.load(std::memory_order_acquire) &&
+           !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire);
 }
 static void maybeTickHudlessSelfHeal(bool isResetFrame = false) {
     if (!g_mfg.autoDisableHudless.load(std::memory_order_acquire) ||
@@ -2038,6 +2087,9 @@ static void finishDestroyContext(void* ctx) {
             g_mfg.hudlessGuardBlackStreak = 0;
             g_mfg.hudlessGuardOkStreak = 0;
             g_mfg.hudlessGuardProbeLogCount = 0;
+            g_mfg.hudlessB0ZeroStreak = 0;
+            g_mfg.hudlessB0MismatchLogged = false;
+            g_mfg.hasT7MissingLogged = false;
             g_mfg.autoDisableHudless.store(false, std::memory_order_release);
             g_mfg.hudlessGuardStatus.store(0, std::memory_order_release);
             if (g_mfg.directSwapChainMode.load(std::memory_order_acquire)) {

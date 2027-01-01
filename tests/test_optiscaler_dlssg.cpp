@@ -1507,6 +1507,45 @@ int main() {
                       "FazB.B7f.EnableInterp0+MissingDepth+FlipMeterCustomT", stMsg);
         }
 
+        // ---- B7g: Group 4 (_SRGB) Backbuffer + FP16/UNORM HUDLess RegionConvert & State Handling ----
+        {
+            const bool grp4FmtOk = (getHudlessTargetDxgiFormat(4) == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+            const bool encFp16ToSrgb = shouldEncodeSrgbForHudlessConvert(DXGI_FORMAT_R16G16B16A16_FLOAT, 4, false);
+            const bool encSrgbToFp16 = !shouldEncodeSrgbForHudlessConvert(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1, false);
+            const bool encUnormToSrgb = !shouldEncodeSrgbForHudlessConvert(DXGI_FORMAT_R8G8B8A8_UNORM, 4, false);
+
+            ID3D12Resource* texBbSrgb = gpu.createTex2D(DISP_W, DISP_H, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                                                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ID3D12Resource* texHudFp16 = gpu.createTex2D(DISP_W, DISP_H, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            bool okSrgb = (texBbSrgb && texHudFp16 && grp4FmtOk && encFp16ToSrgb && encSrgbToFp16 && encUnormToSrgb);
+            if (okSrgb) {
+                std::vector<uint8_t> bbBytes((size_t)DISP_W * DISP_H * 4, 180u);
+                okSrgb &= gpu.uploadTexture(texBbSrgb, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, bbBytes.data(), DISP_W * 4);
+                std::vector<uint16_t> fp16Bytes((size_t)DISP_W * DISP_H * 4, 0x3800u); // 0.5f linear
+                okSrgb &= gpu.uploadTexture(texHudFp16, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, fp16Bytes.data(), DISP_W * 8);
+            }
+            PixelStats stSrgb{};
+            for (int f = 1; f <= 3 && okSrgb; ++f) {
+                const UINT fid = frameSeq++;
+                setupCommonNgxEvalParams(&mockParam, texBbSrgb, texOutUav, texDepthDisp, texMvDisp, texHudFp16,
+                                         DISP_W, DISP_H, DISP_W, DISP_H, 1u, 1u, fid, (f == 1) ? 1u : 0u);
+                ngxSetUI(&mockParam, "DLSSG.HUDLessState", (unsigned int)D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                okSrgb &= evalOnce(&mockParam, texOutUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                   true, (f == 3), &stSrgb);
+            }
+            if (texHudFp16) texHudFp16->Release();
+            if (texBbSrgb)  texBbSrgb->Release();
+            char sMsg[192];
+            snprintf(sMsg, sizeof(sMsg), "grp4=%d enc=(%d,%d,%d) srgb_nz=%llu/%llu devRem=0x%08lX",
+                     grp4FmtOk ? 1 : 0, encFp16ToSrgb ? 1 : 0, encSrgbToFp16 ? 1 : 0, encUnormToSrgb ? 1 : 0,
+                     (unsigned long long)stSrgb.nonZeroPixels, (unsigned long long)stSrgb.totalPixels,
+                     gpu.dev->GetDeviceRemovedReason());
+            checkCond(okSrgb && stSrgb.nonZeroPixels > (stSrgb.totalPixels / 2) &&
+                      SUCCEEDED(gpu.dev->GetDeviceRemovedReason()),
+                      "FazB.B7g.SrgbGroup4Backbuffer+Fp16HudlessRegionConvert", sMsg);
+        }
+
         // ---- B8: ReleaseFeature -> Shutdown1 -> 4-arg Init/Shutdown -> FreeLibrary (DLL_PROCESS_DETACH) ----
         NVSDK_NGX_Result rRel = ngx.ReleaseFeature(handle);
         NVSDK_NGX_Result rShut1 = ngx.Shutdown1(gpu.dev);

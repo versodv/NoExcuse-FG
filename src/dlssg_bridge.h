@@ -494,13 +494,13 @@ static inline int ffxFormatPrecisionGroup(uint32_t ffxFmt) {
     }
 }
 
-static FfxRes makeFfxRes(ID3D12Resource* res, uint32_t ffxState, bool isDepth = false) {
+static FfxRes makeFfxRes(ID3D12Resource* res, uint32_t ffxState, bool isDepth = false, uint32_t overrideFfxFormat = 0u) {
     FfxRes r{};
     if (!res) return r;
     D3D12_RESOURCE_DESC d = res->GetDesc();
     r.resource = res;
     r.description.type     = 2u; // FFX_API_RESOURCE_TYPE_TEXTURE2D
-    r.description.format   = dxgiToFfxFormat(d.Format);
+    r.description.format   = (overrideFfxFormat != 0u) ? overrideFfxFormat : dxgiToFfxFormat(d.Format);
     r.description.width    = (uint32_t)d.Width;
     r.description.height   = (uint32_t)d.Height;
     r.description.depth    = (uint32_t)d.DepthOrArraySize;
@@ -512,6 +512,19 @@ static FfxRes makeFfxRes(ID3D12Resource* res, uint32_t ffxState, bool isDepth = 
     if (isDepth || (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) r.description.usage |= (1u << 2);
     r.state = ffxState;
     return r;
+}
+
+static inline uint32_t d3d12StateToFfxState(D3D12_RESOURCE_STATES st) {
+    if (st == D3D12_RESOURCE_STATE_COMMON) return (1u << 0); // FFX_API_RESOURCE_STATE_COMMON
+    if ((st & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0) return (1u << 1);
+    if ((st & D3D12_RESOURCE_STATE_COPY_DEST) != 0) return (1u << 5);
+    if ((st & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0) return (1u << 4);
+    if ((st & D3D12_RESOURCE_STATE_RENDER_TARGET) != 0) return (1u << 8);
+    uint32_t ffx = 0u;
+    if ((st & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) != 0) ffx |= (1u << 2);
+    if ((st & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) != 0)     ffx |= (1u << 3);
+    if (ffx != 0u) return ffx;
+    return (1u << 0);
 }
 
 static void barrierTransition(ID3D12GraphicsCommandList* cl, ID3D12Resource* res,
@@ -808,10 +821,41 @@ static inline DXGI_FORMAT getHudlessTargetDxgiFormat(int precisionGroup) {
         case 0: return DXGI_FORMAT_R32G32B32A32_FLOAT;
         case 1: return DXGI_FORMAT_R16G16B16A16_FLOAT;
         case 2: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case 4: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         case 5: return DXGI_FORMAT_R11G11B10_FLOAT;
         case 6: return DXGI_FORMAT_R10G10B10A2_UNORM;
         default: return DXGI_FORMAT_UNKNOWN;
     }
+}
+
+static inline bool isFloatColorDxgiFormat(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool shouldEncodeSrgbForHudlessConvert(DXGI_FORMAT srcFmt, int dstPrecisionGroup, bool isHdr) {
+    const bool srcReadsLinear = (srcFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                 srcFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                                 isFloatColorDxgiFormat(srcFmt));
+    if (dstPrecisionGroup == 4) {
+        // Group 4 (_SRGB target backed by TYPELESS resource + UNORM UAV): UAV does not apply linear->sRGB hardware encoding.
+        return srcReadsLinear;
+    }
+    if (dstPrecisionGroup == 2) {
+        // Group 2 (8-bit UNORM SDR target): re-encode if SRV hardware-decoded _SRGB, or if converting SDR linear float -> 8-bit UNORM.
+        if (srcFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || srcFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) return true;
+        return !isHdr && isFloatColorDxgiFormat(srcFmt);
+    }
+    return false;
 }
 
 static inline DXGI_FORMAT resolveSrvFormat(DXGI_FORMAT fmt, bool isDepth) {
@@ -1210,7 +1254,11 @@ static ID3D12Resource* ensureRegionConvertTargetLocked(
 {
     if (!dev || w == 0 || h == 0 || fmt == DXGI_FORMAT_UNKNOWN) return nullptr;
     drainRetiredRegionTargetsLocked(false);
-    if (slot.tex && slot.w == w && slot.h == h && slot.fmt == fmt) return slot.tex;
+    // D3D12 forbids ALLOW_UNORDERED_ACCESS on concrete _SRGB formats; back _SRGB targets with TYPELESS + UNORM UAV.
+    const DXGI_FORMAT resFmt = (fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ? DXGI_FORMAT_R8G8B8A8_TYPELESS
+                             : (fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ? DXGI_FORMAT_B8G8R8A8_TYPELESS
+                             : fmt;
+    if (slot.tex && slot.w == w && slot.h == h && slot.fmt == resFmt) return slot.tex;
     if (slot.tex) {
         // Defer Release() by 8 frames so in-flight GPU work during DRS resolution changes never hits UAF/TDR!
         g_dlssg.rcRetired.push_back({ slot.tex, g_dlssg.frameIdSeq });
@@ -1225,7 +1273,7 @@ static ID3D12Resource* ensureRegionConvertTargetLocked(
     rd.Height = h;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
-    rd.Format = fmt;
+    rd.Format = resFmt;
     rd.SampleDesc.Count = 1;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (FAILED(dev->CreateCommittedResource(
@@ -1233,7 +1281,7 @@ static ID3D12Resource* ensureRegionConvertTargetLocked(
         slot.tex = nullptr;
         return nullptr;
     }
-    slot.w = w; slot.h = h; slot.fmt = fmt;
+    slot.w = w; slot.h = h; slot.fmt = resFmt;
     return slot.tex;
 }
 
@@ -1276,7 +1324,9 @@ static ID3D12Resource* dispatchRegionConvertLocked(
     dev->CreateShaderResourceView(field ? field : src, &s1, { cpuBase + 1u * g_dlssg.rcDescInc });
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC u0{};
-    u0.Format = dstFmt;
+    u0.Format = (dstFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ? DXGI_FORMAT_R8G8B8A8_UNORM
+              : (dstFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ? DXGI_FORMAT_B8G8R8A8_UNORM
+              : dstFmt;
     u0.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     dev->CreateUnorderedAccessView(dst, nullptr, &u0, { cpuBase + 2u * g_dlssg.rcDescInc });
 

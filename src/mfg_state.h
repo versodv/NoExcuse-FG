@@ -654,7 +654,7 @@ struct EngineState {
     std::atomic<PfnDevCopySimple> origDevCopySimple{nullptr};
     std::atomic<DWORD>            curDispatchTid{0};
     struct RecentDescCopy { SIZE_T dst; SIZE_T src; UINT num; };
-    static constexpr uint32_t RECENT_COPY_CAP = 32u;
+    static constexpr uint32_t RECENT_COPY_CAP = 128u;
     RecentDescCopy       recentCopies[RECENT_COPY_CAP]{};
     uint32_t             recentCopyHead = 0;
     ID3D12DescriptorHeap* curAmdHeaps[2] = {};
@@ -666,6 +666,7 @@ struct EngineState {
     UINT64                curAmdCbv[4] = {};
     bool                  multiDispatchLogged = false;
     bool                  multiFallbackLogged = false;
+    bool                  hasT7MissingLogged = false;
 
     std::atomic<ID3D12GraphicsCommandList*> curDispatchCl{nullptr};
     ID3D12PipelineState* curClPso = nullptr;
@@ -770,6 +771,9 @@ struct EngineState {
     int                  hudlessGuardTrips = 0;
     uint64_t             hudlessGuardTripTick = 0;
     bool                 hudlessGuardConfirmedGameplayTrip = false;
+    int                  hudlessB0ZeroStreak = 0;
+    bool                 hudlessB0MismatchLogged = false;
+    std::atomic<uint64_t> swapChainResizeEpoch{0};
 
     // Cross-engine state tracking: explicit FFX transfer function (0=SDR, 1=PQ, 2=scRGB, -1=unknown)
     // and actual DXGI SwapChain buffer count after fallback-aware creation/resize.
