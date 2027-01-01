@@ -8003,6 +8003,309 @@ static int case_luma_dual_swapchain_shared_vtable_and_idle_al2_direct() {
             auxPresentsDone >= 200 && hasLive3x && realPresClean && !hasDirectAl2Act && stallCnt == 0) ? 0 : 58;
 }
 
+// =========================================================================
+// CASE 59: Reflex-Bound NoExcuse-QC (x64 InlineDetour, OptiScaler Takeover,
+//          Handback, Mode 7 Host-Sleep Deduct, PCL Fallback, Timeout, Real NV Yield)
+// =========================================================================
+static std::atomic<int> g_c58NvSleepCalls{0};
+static std::atomic<int> g_c58SlSleepCalls{0};
+static std::atomic<int> g_c58PclMarkerCalls{0};
+static std::atomic<int> g_c58LastNvLowLat{-1};
+static std::atomic<int> g_c58LastSlMode{-1};
+static std::atomic<int> g_c58MockHostSleepMs{0};
+static std::atomic<bool> g_c58SlCallsNv{false};
+
+static __attribute__((noinline)) int32_t __cdecl c58_mockNvD3DSleep(IUnknown* pDev) {
+    volatile uintptr_t keep = reinterpret_cast<uintptr_t>(pDev);
+    (void)keep;
+    g_c58NvSleepCalls.fetch_add(1, std::memory_order_relaxed);
+    const int ms = g_c58MockHostSleepMs.load(std::memory_order_relaxed);
+    if (ms > 0) Sleep((DWORD)ms);
+    return 0;
+}
+
+static __attribute__((noinline)) int32_t __cdecl c58_mockNvSetSleepMode(IUnknown* pDev, void* pParams) {
+    volatile uintptr_t keep = reinterpret_cast<uintptr_t>(pDev);
+    (void)keep;
+    if (pParams) {
+        const auto* v = reinterpret_cast<const mfg::NvSetSleepModeParamsView*>(pParams);
+        g_c58LastNvLowLat.store((int)v->bLowLatencyMode, std::memory_order_release);
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int32_t __cdecl c58_mockNvSetLatencyMarker(IUnknown* pDev, void* pParams) {
+    volatile uintptr_t keep = reinterpret_cast<uintptr_t>(pDev);
+    (void)keep;
+    if (pParams) {
+        const auto* v = reinterpret_cast<const mfg::NvLatencyMarkerParamsView*>(pParams);
+        if (v->markerType == 0u) g_c58PclMarkerCalls.fetch_add(1, std::memory_order_relaxed);
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int32_t c58_mockSlReflexSleep(const void* frameToken) {
+    volatile uintptr_t keep = reinterpret_cast<uintptr_t>(frameToken);
+    (void)keep;
+    g_c58SlSleepCalls.fetch_add(1, std::memory_order_relaxed);
+    if (g_c58SlCallsNv.load(std::memory_order_relaxed)) {
+        c58_mockNvD3DSleep(reinterpret_cast<IUnknown*>(0x1234));
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int32_t c58_mockSlReflexSetOptions(const void* options) {
+    if (options) {
+        const auto* v = reinterpret_cast<const mfg::SlReflexOptionsView*>(options);
+        g_c58LastSlMode.store((int)v->mode, std::memory_order_release);
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int32_t c58_mockSlPclSetMarker(uint32_t marker, const void* frameToken) {
+    volatile uintptr_t keep = reinterpret_cast<uintptr_t>(frameToken);
+    (void)keep;
+    if (marker == 0u) g_c58PclMarkerCalls.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+static int case_noexcuse_qc_reflex_binding_and_override() {
+    g_c58NvSleepCalls.store(0);
+    g_c58SlSleepCalls.store(0);
+    g_c58PclMarkerCalls.store(0);
+    g_c58LastNvLowLat.store(-1);
+    g_c58LastSlMode.store(-1);
+    g_c58MockHostSleepMs.store(0);
+    g_c58SlCallsNv.store(true);
+
+    LARGE_INTEGER qpcFreq{};
+    QueryPerformanceFrequency(&qpcFreq);
+    const double qpcMs = (qpcFreq.QuadPart > 0) ? ((double)qpcFreq.QuadPart / 1000.0) : 10000.0;
+    IUnknown* fakeDev = reinterpret_cast<IUnknown*>(0x1234);
+    uint32_t fakeTok = 1u;
+
+    // --- Part A: OptiScaler LowLatencyOutput=auto takeover, Pre-Input Reflex sleep, handback, Mode 7 hostSleep deduct ---
+    bool hookedOk = false, optiDisarmed = false, preInputActive = false, postPresentZeroMs = true;
+    bool swallowVerified = false, dedupOk = false, reflexSlept = false;
+    bool handbackRestored = false, mode7HostDeductOk = false, timeoutFallbackOk = false;
+    {
+        mfg::NoExcuseQC qc;
+        qc.init(nullptr, mfg::QC_MODE_AGGRESSIVE);
+        qc.setOptiHostContext(true, mfg::NoExcuseQC::kOptiLlAuto, 0.0f, false);
+        qc.setPipelineContext(true, false, false);
+        hookedOk = qc.installDirectReflexHooksForTest(
+            reinterpret_cast<void*>(&c58_mockNvD3DSleep),
+            reinterpret_cast<void*>(&c58_mockNvSetSleepMode),
+            reinterpret_cast<void*>(&c58_mockNvSetLatencyMarker),
+            reinterpret_cast<void*>(&c58_mockSlReflexSleep),
+            reinterpret_cast<void*>(&c58_mockSlReflexSetOptions),
+            reinterpret_cast<void*>(&c58_mockSlPclSetMarker),
+            false, "mock-opti");
+
+        // 1) Game turns Reflex ON -> QueueCut disarms OptiScaler fakenvapi (bLowLatencyMode=0)
+        alignas(8) uint8_t nvParams[48] = {};
+        const uint32_t ver = (1u << 16) | 48u;
+        memcpy(nvParams, &ver, 4);
+        nvParams[4] = 1u; // bLowLatencyMode = true
+        nvParams[5] = 1u; // bLowLatencyBoost = true
+        c58_mockNvSetSleepMode(fakeDev, nvParams);
+        optiDisarmed = (g_c58LastNvLowLat.load() == 0) && qc.reflexOverridingOpti.load();
+
+        // 2) Pump 10 frames: onPostProxyPresent computes Pxy target (0ms sleep in Present!),
+        //    then nested slReflexSleep -> NvAPI_D3D_Sleep executes exactly 1 pre-input QueueCut sleep!
+        double maxPostPresentMs = 0.0;
+        double sumReflexSleepMs = 0.0;
+        for (int f = 1; f <= 10; ++f) {
+            fakeTok = (uint32_t)f;
+            LARGE_INTEGER p0{}, p1{};
+            QueryPerformanceCounter(&p0);
+            qc.onPostProxyPresent(nullptr, true, 9.0, 5.0, 14.0, 0.0f, 0);
+            QueryPerformanceCounter(&p1);
+            const double ppMs = (double)(p1.QuadPart - p0.QuadPart) / qpcMs;
+            if (f >= 2 && ppMs > maxPostPresentMs) maxPostPresentMs = ppMs;
+            c58_mockSlReflexSleep(&fakeTok);
+            // Calling SIMULATION_START right after Sleep must NOT double-sleep!
+            c58_mockSlPclSetMarker(0u, &fakeTok);
+            sumReflexSleepMs += qc.consumeLastReflexSleepMs();
+        }
+        preInputActive    = (qc.activePath.load() == mfg::QC_PATH_REFLEX) && qc.liveActive.load() && qc.reflexLive.load();
+        postPresentZeroMs = (maxPostPresentMs < 1.0);
+        swallowVerified   = (g_c58NvSleepCalls.load() == 0) && (g_c58SlSleepCalls.load() == 0);
+        dedupOk           = (qc.reflexSleepCount.load() == 10ULL) && (qc.reflexMarkerFallbackCount.load() == 0ULL);
+        reflexSlept       = (sumReflexSleepMs > 3.0);
+
+        // 3) Live handback when user sets QueueCut = Off -> restores original bLowLatencyMode=1 & passthrough!
+        qc.setMode(mfg::QC_MODE_OFF);
+        const bool restoredMode = (g_c58LastNvLowLat.load() == 1);
+        g_c58SlCallsNv.store(false);
+        c58_mockSlReflexSleep(&fakeTok);
+        handbackRestored = restoredMode && (g_c58SlSleepCalls.load() == 1) && !qc.reflexOverridingOpti.load();
+
+        // 4) OptiScaler LowLatencyOutput=7 (FPS Limiter): calls origSleep & subtracts hostSleepMs!
+        qc.setMode(mfg::QC_MODE_AGGRESSIVE);
+        qc.setOptiHostContext(true, mfg::NoExcuseQC::kOptiLlFpsLimiter, 120.0f, false);
+        g_c58MockHostSleepMs.store(6);
+        for (int f = 0; f < 4; ++f) {
+            qc.onPostProxyPresent(nullptr, true, 9.0, 5.0, 14.0, 0.0f, 0);
+            c58_mockNvD3DSleep(fakeDev);
+        }
+        const double extraQcSlp = qc.consumeLastReflexSleepMs();
+        mode7HostDeductOk = (g_c58NvSleepCalls.load() >= 4) &&
+                            (qc.liveHostSleepMs.load() >= 4.0f) &&
+                            (extraQcSlp < 1.5);
+        g_c58MockHostSleepMs.store(0);
+
+        // 5) Reflex silence timeout (>=3 frames & >=500ms) -> clean fallback to QC_PATH_PXY
+        const uint64_t tNow = GetTickCount64() + 1000ULL;
+        qc.tickReflexActivityTimeout(tNow);
+        qc.tickReflexActivityTimeout(tNow + 16ULL);
+        const bool timedOut = qc.tickReflexActivityTimeout(tNow + 32ULL);
+        timeoutFallbackOk = timedOut && !qc.reflexLive.load() && (qc.activePath.load() == mfg::QC_PATH_PXY);
+
+        qc.shutdown();
+    }
+
+    // --- Part B: PCL-Only SIMULATION_START fallback (no Sleep calls at all) ---
+    bool pclFallbackOk = false;
+    {
+        g_c58PclMarkerCalls.store(0);
+        mfg::NoExcuseQC qc;
+        qc.init(nullptr, mfg::QC_MODE_AGGRESSIVE);
+        qc.setOptiHostContext(false, mfg::NoExcuseQC::kOptiLlAuto, 0.0f, false);
+        qc.setPipelineContext(true, false, false);
+        qc.installDirectReflexHooksForTest(
+            nullptr, nullptr, nullptr,
+            nullptr, nullptr, reinterpret_cast<void*>(&c58_mockSlPclSetMarker),
+            false, "mock-pcl");
+        for (int f = 1; f <= 4; ++f) {
+            fakeTok = (uint32_t)f;
+            qc.onPostProxyPresent(nullptr, true, 8.5, 4.5, 13.0, 0.0f, 0);
+            c58_mockSlPclSetMarker(0u, &fakeTok);
+        }
+        pclFallbackOk = (qc.activePath.load() == mfg::QC_PATH_REFLEX) &&
+                        (qc.reflexMarkerFallbackCount.load() >= 3ULL) &&
+                        (g_c58PclMarkerCalls.load() >= 4);
+        qc.shutdown();
+    }
+
+    // --- Part C: Real Hardware NVIDIA Reflex -> Strict Yield (QC_PATH_NATIVE_REFLEX) ---
+    bool realNvYieldOk = false;
+    {
+        g_c58NvSleepCalls.store(0);
+        g_c58LastNvLowLat.store(-1);
+        mfg::NoExcuseQC qc;
+        qc.init(nullptr, mfg::QC_MODE_AUTO);
+        qc.setOptiHostContext(false, mfg::NoExcuseQC::kOptiLlAuto, 0.0f, true);
+        qc.setPipelineContext(true, false, false);
+        qc.installDirectReflexHooksForTest(
+            reinterpret_cast<void*>(&c58_mockNvD3DSleep),
+            reinterpret_cast<void*>(&c58_mockNvSetSleepMode),
+            nullptr, nullptr, nullptr, nullptr,
+            true, "mock-real-nvapi");
+        alignas(8) uint8_t nvParams[48] = {};
+        const uint32_t ver = (1u << 16) | 48u;
+        memcpy(nvParams, &ver, 4);
+        nvParams[4] = 1u;
+        c58_mockNvSetSleepMode(fakeDev, nvParams);
+        c58_mockNvD3DSleep(fakeDev);
+        realNvYieldOk = qc.realNvidiaReflexActive.load() &&
+                        qc.yieldedToRealReflex.load() &&
+                        (qc.activePath.load() == mfg::QC_PATH_NATIVE_REFLEX) &&
+                        (g_c58LastNvLowLat.load() == 1) &&
+                        (g_c58NvSleepCalls.load() == 1);
+        qc.shutdown();
+    }
+
+    // --- Part D: 2-Thread Smooth Pace Clock + Bresenham Sawtooth Cushion + Zero Present-Shift Inflation ---
+    bool twoThreadSmoothOk = false;
+    {
+        g_c58NvSleepCalls.store(0);
+        mfg::NoExcuseQC qc;
+        qc.init(nullptr, mfg::QC_MODE_CONSERVATIVE);
+        qc.setOptiHostContext(true, mfg::NoExcuseQC::kOptiLlFpsLimiter, 0.0f, false);
+        qc.setPipelineContext(true, false, false);
+        qc.installDirectReflexHooksForTest(
+            reinterpret_cast<void*>(&c58_mockNvD3DSleep),
+            reinterpret_cast<void*>(&c58_mockNvSetSleepMode),
+            nullptr, nullptr, nullptr, nullptr,
+            false, "mock-2t-smooth");
+
+        // Establish separate Game Thread TID vs Render Thread TID
+        HANDLE hGt = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+            IUnknown* d = reinterpret_cast<IUnknown*>(p);
+            for (int i = 0; i < 6; ++i) {
+                Sleep(3);
+                c58_mockNvD3DSleep(d);
+            }
+            return 0;
+        }, fakeDev, 0, nullptr);
+        for (int f = 0; f < 6; ++f) {
+            // Adaptive 2.85x @ 4.32ms subDt, phase=0.15 -> kPhaseBuf = 0.85 * 4.32 = 3.67ms, targetPxyForK ~ 5.77ms
+            // origProxyMs = 5.4ms is INSIDE the deadband around targetPxyForK -> deltaPhase must stay 0.0!
+            qc.onPostProxyPresent(nullptr, true, 5.4, 5.0, 12.3, 0.0f, 3, 4.32, 95.0f, 0.15f, 2.85f, 0.0f);
+            Sleep(4);
+        }
+        if (hGt) { WaitForSingleObject(hGt, 2000); CloseHandle(hGt); }
+
+        const bool sepOk      = qc.isReflexSeparateThread();
+        const bool shiftZero  = (qc.getShiftedPresentMs() == 0.0f) && (qc.getShiftedPresentEmaMs() == 0.0f);
+        const bool consZero   = (qc.consumeLastReflexSleepMs() == 0.0);
+        const bool noTrimSaw  = (std::fabs(qc.getLiveReflexOffsetMs()) < 0.05f);
+
+        // Eroded sawtooth cushion (pxy=2.2ms << targetPxyForK~5.77ms, even at 95% GPU) must proactively recover!
+        qc.onRealFrameSubmitted(nullptr, 95.0f, true, 0.0f, true, 100, false, 1.8f, 0, 2.2f, 0.0f, false);
+        qc.onPostProxyPresent(nullptr, true, 2.2, 5.0, 12.3, 0.0f, 3, 4.32, 95.0f, 0.15f, 2.85f, 0.0f);
+        const bool cushionRecoverOk = (qc.getLiveReflexOffsetMs() <= -0.50f);
+
+        // Moderate 92% GPU with excess pxy (7.5ms > targetPxyForK+0.55ms) must trim positively (never bloat pxy!)
+        qc.onRealFrameSubmitted(nullptr, 92.0f, true, 0.0f, true, 100, false, 1.8f, 0, 7.5f, 0.0f, false);
+        qc.onPostProxyPresent(nullptr, true, 7.5, 5.0, 12.3, 0.0f, 3, 4.32, 96.0f, 0.15f, 2.85f, 0.0f);
+        const bool midGpuTrimOk = (qc.getLiveReflexOffsetMs() >= 0.15f);
+
+        // Now inject genuine Presenter r2g starvation -> must immediately issue negative deltaPhase backoff!
+        qc.onPostProxyPresent(nullptr, true, 1.0, 5.0, 12.3, 0.0f, 3, 4.32, 95.0f, 0.85f, 2.85f, 1.8f);
+        const bool starveBackoffOk = (qc.getLiveReflexOffsetMs() <= -0.5f);
+
+        // Underutilized GPU (87% < 95%-4%) with pxy below target pulls gently negative,
+        // while genuine heavy Present backlog (11.0ms >> targetPxyForK+3.5ms) still trims smoothly!
+        qc.onRealFrameSubmitted(nullptr, 87.0f, true, 0.0f, true, 100, false, 1.8f, 0, 5.2f, 0.0f, false);
+        qc.onPostProxyPresent(nullptr, true, 5.2, 5.0, 13.5, 0.0f, 3, 4.32, 95.0f, 0.85f, 3.03f, 0.0f);
+        const bool gpuPullNeg      = (qc.getLiveReflexOffsetMs() <= -0.20f);
+        qc.onPostProxyPresent(nullptr, true, 11.0, 5.0, 13.5, 0.0f, 3, 4.32, 95.0f, 0.85f, 3.03f, 0.0f);
+        const bool heavyTrimOk     = (qc.getLiveReflexOffsetMs() >= 0.25f);
+        const bool clkFollowsFlow  = (qc.getLiveReflexClockMs() >= 11.5f && qc.getLiveReflexClockMs() <= 14.5f);
+
+        // Snapped constant-K integer ratio (ph==0.0 for >=2 consecutive frames, e.g. 3.03x -> K=3,3,3...):
+        // must NOT invent a fake +subDt (+4.32ms) sawtooth cushion! Healthy pxy=4.8ms must trim positively, never back off!
+        qc.onRealFrameSubmitted(nullptr, 94.0f, true, 0.0f, true, 100, false, 1.8f, 0, 4.8f, 0.0f, false);
+        for (int zf = 0; zf < 4; ++zf) {
+            qc.onPostProxyPresent(nullptr, true, 4.8, 5.0, 13.0, 0.0f, 3, 4.32, 95.0f, 0.00f, 3.03f, 0.0f);
+        }
+        const bool snapIntKNoFalseBackoff = (qc.getLiveReflexOffsetMs() >= 0.15f);
+
+        twoThreadSmoothOk = sepOk && shiftZero && consZero && noTrimSaw && cushionRecoverOk &&
+                            midGpuTrimOk && starveBackoffOk && gpuPullNeg && heavyTrimOk &&
+                            clkFollowsFlow && snapIntKNoFalseBackoff;
+        qc.shutdown();
+    }
+
+    // --- Part E: Clean restore verification after shutdown() ---
+    const int beforeCall = g_c58NvSleepCalls.load();
+    c58_mockNvD3DSleep(fakeDev);
+    const bool cleanRestored = (g_c58NvSleepCalls.load() == beforeCall + 1);
+
+    const bool allOk = hookedOk && optiDisarmed && preInputActive && postPresentZeroMs &&
+                       swallowVerified && dedupOk && reflexSlept && handbackRestored &&
+                       mode7HostDeductOk && timeoutFallbackOk && pclFallbackOk &&
+                       realNvYieldOk && twoThreadSmoothOk && cleanRestored;
+    printf("[CASE59 noexcuse_qc_reflex_binding_and_override] hook=%d disarm=%d preIn=%d pp0=%d swl=%d dedup=%d slp=%d handback=%d m7=%d to=%d pcl=%d realNv=%d twoT=%d rest=%d\n",
+           hookedOk ? 1 : 0, optiDisarmed ? 1 : 0, preInputActive ? 1 : 0, postPresentZeroMs ? 1 : 0,
+           swallowVerified ? 1 : 0, dedupOk ? 1 : 0, reflexSlept ? 1 : 0, handbackRestored ? 1 : 0,
+           mode7HostDeductOk ? 1 : 0, timeoutFallbackOk ? 1 : 0, pclFallbackOk ? 1 : 0,
+           realNvYieldOk ? 1 : 0, twoThreadSmoothOk ? 1 : 0, cleanRestored ? 1 : 0);
+    return allOk ? 0 : 59;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 3 && strcmp(argv[1], "--case") == 0) {
@@ -8065,6 +8368,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "fsr31_mfg_fallback_routing_and_4x_adaptive") == 0) return case_fsr31_mfg_fallback_routing_and_4x_adaptive();
         if (strcmp(c, "noexcuse_qc_idle_privdata_and_al2_timeout") == 0) return case_noexcuse_qc_idle_privdata_and_al2_timeout();
         if (strcmp(c, "luma_dual_swapchain_shared_vtable_and_idle_al2_direct") == 0) return case_luma_dual_swapchain_shared_vtable_and_idle_al2_direct();
+        if (strcmp(c, "noexcuse_qc_reflex_binding_and_override") == 0) return case_noexcuse_qc_reflex_binding_and_override();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -8129,9 +8433,10 @@ int main(int argc, char** argv) {
         "issue20_3x4x_silhouette_and_haloguard_depth",
         "fsr31_mfg_fallback_routing_and_4x_adaptive",
         "noexcuse_qc_idle_privdata_and_al2_timeout",
-        "luma_dual_swapchain_shared_vtable_and_idle_al2_direct"
+        "luma_dual_swapchain_shared_vtable_and_idle_al2_direct",
+        "noexcuse_qc_reflex_binding_and_override"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (58 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (59 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

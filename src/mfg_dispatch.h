@@ -563,26 +563,38 @@ static uint32_t dispatchFrameGenMfg(
         // genuinely GPU-bound (gpuUtil >= peakGpu) and CPU-bound (cpuFloorMs >= baseMs) streams untouched.
         double effBaseMs = baseMs;
         bool gpuThrottled = false;
+        const float r2gExMs = (!isDirect) ? g_mfg.emaAdaptR2gExcessMs.load(std::memory_order_relaxed) : 0.0f;
         if (!isDirect) {
-            const double emaPxyMs   = (double)g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed);
-            const float  r2gExMs    = g_mfg.emaAdaptR2gExcessMs.load(std::memory_order_relaxed);
+            const double emaPxyRaw  = (double)g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed);
+            const double qcSlpDisp  = (double)g_mfg.qc.getShiftedPresentEmaMs();
+            const double emaPxyMs   = emaPxyRaw + qcSlpDisp;
             const bool   haveGpu    = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed);
             const double gpuUtil    = g_mfg.emaGpuUtil.load(std::memory_order_relaxed);
             const double peakGpu    = std::clamp(g_mfg.adaptPeakBusyGpu.load(std::memory_order_relaxed), 0.85, 0.99);
             const double engMs      = (double)g_mfg.emaGameEngineMs.load(std::memory_order_relaxed);
             const double cpuFloorMs = (engMs > 0.5) ? (engMs + 2.0) : 0.0;
-            if (r2gExMs < 0.8f && emaPxyMs > 6.0) {
-                const double pxyRamp = std::clamp((emaPxyMs - 6.0) / 4.0, 0.0, 1.0);
-                if (haveGpu && gpuUtil > 0.10) {
+            const double rawSlpEma  = (double)g_mfg.qc.getRawSleepEmaMs();
+            const bool   twoThreadThrottled = g_mfg.qc.isTwoThreadReflexActive() &&
+                                              (rawSlpEma >= 2.0 || emaPxyRaw >= 4.5);
+
+            // 1) True Presenter-starvation feed-forward (never uses raw K_high prevDtMs, which self-ratchets K=3/4!):
+            if (r2gExMs > 0.25f) {
+                effBaseMs += std::min((double)r2gExMs * 0.65, 3.0);
+            } else if (emaPxyMs > 6.0 || twoThreadThrottled) {
+                // 2) Genuine GPU-underutilization unwind (never fires when GPU is already saturated >= 95% of peak!):
+                const double throttleRamp = (emaPxyMs > 6.0)
+                    ? std::clamp((emaPxyMs - 6.0) / 4.0, 0.0, 1.0)
+                    : std::clamp(std::max((rawSlpEma - 2.0) / 4.0, (emaPxyRaw - 4.5) / 3.5), 0.0, 1.0);
+                if (haveGpu && gpuUtil > 0.10 && gpuUtil < peakGpu * 0.95) {
                     const double gpuBusyMs   = baseMs * std::clamp(gpuUtil / peakGpu, 0.20, 1.0);
                     const double estRenderMs = std::clamp(std::max(cpuFloorMs, gpuBusyMs), outMs * minR, baseMs);
                     if (estRenderMs < baseMs - 0.15) {
-                        effBaseMs = baseMs - (baseMs - estRenderMs) * pxyRamp;
-                        if (gpuUtil < peakGpu * 0.96 && emaPxyMs >= 8.0) {
+                        effBaseMs = baseMs - (baseMs - estRenderMs) * throttleRamp;
+                        if (gpuUtil < peakGpu * 0.94 && throttleRamp >= 0.5) {
                             gpuThrottled = true;
                         }
                     }
-                } else if (emaPxyMs > 12.0 && engMs > 0.5 && engMs < baseMs * 0.50) {
+                } else if (!haveGpu && emaPxyMs > 12.0 && engMs > 0.5 && engMs < baseMs * 0.50) {
                     const double fbRamp    = std::clamp((emaPxyMs - 12.0) / 6.0, 0.0, 1.0);
                     const double excessPxy = std::min(emaPxyMs - 12.0, baseMs * 0.25);
                     effBaseMs = std::max(std::max(outMs * minR, cpuFloorMs), baseMs - excessPxy * 0.45 * fbRamp);
@@ -606,9 +618,10 @@ static uint32_t dispatchFrameGenMfg(
             g_mfg.adaptLastT    = 1.0;
             g_mfg.adaptCeilingLocked = false;
         } else {
-            // Downward-favored EMA (0.22 up / 0.30 down): eliminates upward ratchet during K/K+1 alternation
-            // while unwinding promptly when scene load drops or Presenter backpressure is stripped.
-            const double ratioAlpha = (rawR > g_mfg.adaptEmaRatio) ? 0.22 : 0.30;
+            // Fast upward response (0.40) only on real Presenter starvation; downward-favored 0.22/0.30 otherwise
+            const double ratioAlpha = (rawR > g_mfg.adaptEmaRatio)
+                ? ((r2gExMs > 0.25f) ? 0.40 : 0.22)
+                : 0.30;
             g_mfg.adaptEmaRatio = g_mfg.adaptEmaRatio * (1.0 - ratioAlpha) + rawR * ratioAlpha;
         }
         double effR = std::clamp(g_mfg.adaptEmaRatio, minR, 6.0);
@@ -681,6 +694,7 @@ static uint32_t dispatchFrameGenMfg(
         }
         adaptExtraCnt = std::max(0, adaptSynthCnt - 1);
         g_mfg.liveAdaptiveTotalK.store(adaptTotalK, std::memory_order_release);
+        g_mfg.liveAdaptivePhase.store((float)g_mfg.adaptPhase, std::memory_order_release);
         effMult = std::clamp((int)std::lround(effR), 2, 6);
     } else if (dlssgCustomTNow) {
         adaptActiveFrame = true;
@@ -696,6 +710,7 @@ static uint32_t dispatchFrameGenMfg(
         g_mfg.adaptLastT = 1.0;
         g_mfg.adaptRatioSeeded = false;
         g_mfg.adaptCeilingLocked = false;
+        g_mfg.liveAdaptivePhase.store(-1.0f, std::memory_order_relaxed);
         g_mfg.emaAdaptR2gExcessMs.store(0.0f, std::memory_order_relaxed);
     }
 
@@ -914,8 +929,11 @@ static ID3D12Resource* getLastDlssgExtraFrame(int extraIdx) {
     return g_mfg.extraRing[slot][extraIdx];
 }
 
-static void setOptiPluginHosted(bool hosted) {
+static void setOptiPluginHosted(bool hosted, HMODULE hOptiMod = nullptr) {
     g_mfg.optiPluginHosted.store(hosted, std::memory_order_release);
+    if (hOptiMod) {
+        g_mfg.qc.setOptiModule(hOptiMod);
+    }
     if (hosted) {
         g_mfg.overlay.m_menuOpen = false;
         g_mfg.overlay.m_compactBadge = false;
@@ -944,6 +962,7 @@ struct OptiFgSnapshot {
     float outFps = 0.0f;
     float mlfgGpuMs = 0.0f;
     bool  al2Detected = false;
+    bool  realReflexDetected = false;
     bool  dlssgBridge = false;
     bool  llActive = false;
     bool  llYieldedNative = false;
@@ -971,10 +990,12 @@ static void getOptiUiSnapshot(OptiFgSnapshot& out) {
     out.baseFps       = g_mfg.liveBaseFps.load(std::memory_order_relaxed);
     out.outFps        = g_mfg.liveOutFps.load(std::memory_order_relaxed);
     out.mlfgGpuMs     = g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed);
-    out.al2Detected   = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
-    out.dlssgBridge   = g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed);
-    out.llActive      = g_mfg.qc.liveActive.load(std::memory_order_relaxed);
-    out.llYieldedNative = g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed);
+    out.al2Detected        = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
+    out.realReflexDetected = g_mfg.qc.realNvidiaReflexActive.load(std::memory_order_relaxed);
+    out.dlssgBridge        = g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed);
+    out.llActive           = g_mfg.qc.liveActive.load(std::memory_order_relaxed);
+    out.llYieldedNative    = g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed) ||
+                             g_mfg.qc.yieldedToRealReflex.load(std::memory_order_relaxed);
     out.llPath        = g_mfg.qc.activePath.load(std::memory_order_relaxed);
     out.llRenderLatMs = g_mfg.qc.liveRenderLatencyMs.load(std::memory_order_relaxed);
     out.llSleepMs     = g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed);

@@ -2650,10 +2650,12 @@ static void optiFgDrawTab(void*) {
                             : (isIntelSm66 ? "Intel Arc [SM6.6]"
                             : (isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting")))));
         const char* qcTag = snap.al2Detected ? "Off (AL2 Active)"
+            : (snap.realReflexDetected ? "Off (Reflex Active)"
             : (snap.dlssgBridge ? "Host / FlipMeter"
             : ((cfg.llMode == 0) ? "Off"
+            : ((snap.llPath == 4 && snap.llActive) ? "Reflex"
             : ((snap.llPath == 2 && snap.llActive) ? "Pxy"
-            : ((snap.llPath == 3 && snap.llActive) ? "Fence" : mfg::queueCutModeName(cfg.llMode)))));
+            : ((snap.llPath == 3 && snap.llActive) ? "Fence" : mfg::queueCutModeName(cfg.llMode)))))));
         if (cfg.selectedMode == mfg::MODE_DFG && cfg.dfgAdaptive && snap.adaptiveRatio >= 1.0f && !snap.dlssgBridge) {
             snprintf(stBuf, sizeof(stBuf), "Live: %.2fx (Adapt) | %.1f->%.1f FPS | MLFG %.2fms | QC: %s | %s @ %dHz",
                      snap.adaptiveRatio, snap.baseFps, snap.outFps, snap.mlfgGpuMs, qcTag, archStr, snap.monHz);
@@ -2816,24 +2818,27 @@ static void optiFgDrawTab(void*) {
     }
 
     if (OPTI_API_HAS(api, Section)) api->Section("Low Latency (QueueCut)");
-    if (snap.al2Detected || snap.dlssgBridge) {
+    if (snap.al2Detected || snap.realReflexDetected || snap.dlssgBridge) {
         const char* qcItemsLocked[4] = { "Off", "Auto (Recommended)", "Conservative", "Aggressive" };
         int32_t lockedIdx = 0;
         if (OPTI_API_HAS(api, Disabled)) api->Disabled(true);
         if (OPTI_API_HAS(api, Combo)) api->Combo("QueueCut##ne_fg_qc", &lockedIdx, qcItemsLocked, 4, nullptr);
         if (OPTI_API_HAS(api, Disabled)) api->Disabled(false);
         if (OPTI_API_HAS(api, SameLine)) api->SameLine();
-        const char* lockBadge = snap.al2Detected ? "AL2 Active" : "Host / FlipMeter";
+        const char* lockBadge = snap.al2Detected ? "AL2 Active"
+            : (snap.realReflexDetected ? "Reflex Active" : "Host / FlipMeter");
         if (OPTI_API_HAS(api, TextColored)) {
-            if (snap.al2Detected) api->TextColored(0.98f, 0.72f, 0.22f, 1.0f, lockBadge);
-            else                  api->TextColored(0.58f, 0.78f, 0.98f, 1.0f, lockBadge);
+            if (snap.al2Detected || snap.realReflexDetected) api->TextColored(0.98f, 0.72f, 0.22f, 1.0f, lockBadge);
+            else                                             api->TextColored(0.58f, 0.78f, 0.98f, 1.0f, lockBadge);
         } else if (OPTI_API_HAS(api, TextDisabled)) {
             api->TextDisabled(lockBadge);
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
             api->ItemTooltip(snap.al2Detected
-                ? "QueueCut is locked Off while AMD Anti-Lag 2 is active in-game (zero conflict)."
-                : "QueueCut is managed by the host SwapChain in DLSSG / FlipMeter mode (no SwapChain hook).");
+                ? "QueueCut is locked Off while native AMD Anti-Lag 2 is active in-game (zero conflict)."
+                : (snap.realReflexDetected
+                    ? "QueueCut is locked Off while native hardware NVIDIA Reflex is active (zero conflict)."
+                    : "QueueCut is managed by the host SwapChain in DLSSG / FlipMeter mode (no SwapChain hook)."));
         }
     } else {
         const char* qcItems[4] = { "Off", "Auto (Recommended)", "Conservative", "Aggressive" };
@@ -2846,7 +2851,7 @@ static void optiFgDrawTab(void*) {
             }
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
-            api->ItemTooltip("Cuts render-queue input latency when Anti-Lag 2 is absent. Automatically yields & locks Off if Anti-Lag 2 activates.");
+            api->ItemTooltip("Cuts render-queue input latency (binds directly to Reflex/PCL Sleep when available, cleanly taking over OptiScaler fakenvapi; automatically yields to native AL2 & real NVIDIA Reflex).");
         }
     }
 
@@ -3021,7 +3026,11 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
 
     bool ok = api->RegisterTab(plugin, "NoExcuse-FG", "FSR 4 ML Frame Generation (Auto / 2x-6x)", &optiFgDrawTab, nullptr);
     if (ok) {
-        mfg::setOptiPluginHosted(true);
+        HMODULE hOptiMod = nullptr;
+        GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(api->RegisterTab), &hOptiMod);
+        mfg::setOptiPluginHosted(true, hOptiMod);
         logMsg("[RDNA-MLFG] OptiScaler plugin tab registered -> built-in [Home] overlay menu suppressed\n");
         if (OPTI_API_HAS(api, Log)) {
             char regMsg[128];

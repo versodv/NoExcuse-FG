@@ -543,10 +543,10 @@ static void submitSubFrameBlitAsync(
             g_mfg.qc.liveActive.load(std::memory_order_relaxed),
             g_mfg.qc.autoEffectiveProfile.load(std::memory_order_relaxed),
             g_mfg.qc.liveRenderLatencyMs.load(std::memory_order_relaxed),
-            g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed),
+            g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed) || g_mfg.qc.yieldedToRealReflex.load(std::memory_order_relaxed),
             g_mfg.qc.activePath.load(std::memory_order_relaxed),
             g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
-            g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed),
+            g_mfg.qc.isAnyExternalHardwareLlActive(),
             g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed));
     }
 
@@ -661,10 +661,10 @@ static void submitSaveRealAndBlitFirstGAsync(
             g_mfg.qc.liveActive.load(std::memory_order_relaxed),
             g_mfg.qc.autoEffectiveProfile.load(std::memory_order_relaxed),
             g_mfg.qc.liveRenderLatencyMs.load(std::memory_order_relaxed),
-            g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed),
+            g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed) || g_mfg.qc.yieldedToRealReflex.load(std::memory_order_relaxed),
             g_mfg.qc.activePath.load(std::memory_order_relaxed),
             g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
-            g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed),
+            g_mfg.qc.isAnyExternalHardwareLlActive(),
             g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed));
     } else {
         D3D12_RESOURCE_BARRIER bOut[2] = {};

@@ -97,6 +97,7 @@ struct EngineState {
     std::atomic<double> adaptiveGoalOutFps{0.0}; // active fractional target output FPS (always >=40 in Adaptive mode)
     std::atomic<float> liveAdaptiveRatio{0.0f}; // live fractional ratio 1.00..6.00 (0 when inactive)
     std::atomic<int>   liveAdaptiveTotalK{0};   // live fractional burst K (1..6, 0 when inactive) for QueueCut K-compensation
+    std::atomic<float> liveAdaptivePhase{-1.0f}; // live Bresenham phase [0.0..1.0) for QueueCut Adaptive sawtooth buffer compensation
     std::atomic<float> emaAdaptR2gExcessMs{0.0f}; // Presenter-side smoothed r2g starvation (> step+1.2ms, <25ms hitch-filtered) for zero-ratchet Adaptive feed-forward
     std::atomic<bool> al2K1CircuitBroken{false}; // session circuit breaker if AL2=ON + K=1 triggers Delag >35ms stalls
     int al2K1StallStreak = 0;

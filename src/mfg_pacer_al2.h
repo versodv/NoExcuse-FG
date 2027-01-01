@@ -472,8 +472,7 @@ static uint32_t handleAmdPacerHookImpl(
             const bool aboveVrr = (!vrrCapped) || (g_mfg.pacerLastBaseT > vrrFloorTicks + (int64_t)(0.5 * qpcMs));
             const float gpuPctNow = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
             const float origProxyNow = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
-            const float qcPxySlpNow = (g_mfg.qc.activePath.load(std::memory_order_relaxed) == QC_PATH_PXY)
-                ? g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed) : 0.0f;
+            const float qcPxySlpNow = g_mfg.qc.getShiftedPresentMs();
             const float effProxyNow = origProxyNow + qcPxySlpNow;
             const bool haveGpuNow = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed) && (gpuPctNow > 1.0f);
             // Unwind both genuine scene speedups (>4.5% faster) AND true self-sustaining Presenter ratchet traps
@@ -569,10 +568,10 @@ static uint32_t handleAmdPacerHookImpl(
 
         const bool isDirectMode = g_mfg.directSwapChainMode.load(std::memory_order_relaxed);
         const float origProxyCur = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
-        const float qcPxySlpCur  = (g_mfg.qc.activePath.load(std::memory_order_relaxed) == QC_PATH_PXY)
-            ? g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed) : 0.0f;
+        const float qcPxySlpCur  = g_mfg.qc.getShiftedPresentMs();
         const float effProxyCur  = origProxyCur + qcPxySlpCur;
-        const float emaPxyAdapt  = isDirectMode ? 0.0f : g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed);
+        const float emaPxyAdapt  = isDirectMode ? 0.0f
+            : (g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed) + g_mfg.qc.getShiftedPresentEmaMs());
         const float gpuCurAdapt  = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
         const bool  haveGpuAdapt = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed) && (gpuCurAdapt > 1.0f);
 
@@ -661,8 +660,7 @@ static uint32_t handleAmdPacerHookImpl(
         //     and every sub-frame scans out evenly!
         const bool atVrrCeiling = vrrCapped && (baseT <= vrrFloorTicks + (int64_t)(0.5 * qpcMs));
         const float origProxyCur = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
-        const float qcPxySlpCur  = (g_mfg.qc.activePath.load(std::memory_order_relaxed) == QC_PATH_PXY)
-            ? g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed) : 0.0f;
+        const float qcPxySlpCur  = g_mfg.qc.getShiftedPresentMs();
         const float effProxyCur  = origProxyCur + qcPxySlpCur;
         const float gpuCurNow    = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
         const bool haveGpuCur    = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed) && (gpuCurNow > 1.0f);
@@ -946,6 +944,7 @@ enum class Al2Source : int {
 };
 
 static bool isNativeAmdAntiLag2Ext(void* pExt, char* outModName = nullptr, size_t outModCap = 0);
+static bool isNativeAmdAntiLag2Vtable(void* pExt, char* outVtModName = nullptr, size_t outVtModCap = 0);
 
 static void* acquireDirectAmdAntiLag2Ext() {
     if (g_mfg.al2DirectMarkFailed) return nullptr;
@@ -983,17 +982,21 @@ static void* acquireDirectAmdAntiLag2Ext() {
     }
     if (SUCCEEDED(hrExt) && ext) {
         char modName[64] = {};
-        if (!isNativeAmdAntiLag2Ext(ext, modName, sizeof(modName))) {
+        char vtModName[64] = {};
+        const bool nativeFn = isNativeAmdAntiLag2Ext(ext, modName, sizeof(modName));
+        const bool nativeVt = nativeFn || isNativeAmdAntiLag2Vtable(ext, vtModName, sizeof(vtModName));
+        if (!nativeVt) {
             if (g_mfg.log) {
-                g_mfg.log("[RDNA-MLFG] MFG: Rejecting non-native direct IAmdExtAntiLagApi (%p mod=%s) — never caching proxy AL2 pointer\n",
-                    ext, modName[0] ? modName : "unknown");
+                g_mfg.log("[RDNA-MLFG] MFG: Rejecting non-native direct IAmdExtAntiLagApi (%p fnMod=%s vtMod=%s) — never caching proxy AL2 pointer\n",
+                    ext, modName[0] ? modName : "unknown", vtModName[0] ? vtModName : "unknown");
             }
             ((IUnknown*)ext)->Release();
             return nullptr;
         }
         g_mfg.al2DirectExt = ext;
         if (g_mfg.log) {
-            g_mfg.log("[RDNA-MLFG] MFG: Acquired direct IAmdExtAntiLagApi (%p) from amdxc64.dll -> fallback Delag keepalive armed (al2Tags unchanged until PrivateData active)\n", ext);
+            g_mfg.log("[RDNA-MLFG] MFG: Acquired direct IAmdExtAntiLagApi (%p) from amdxc64.dll (fnMod=%s vtMod=%s) -> observer & fallback keepalive armed\n",
+                ext, modName[0] ? modName : "amdxc64.dll", vtModName[0] ? vtModName : "amdxc64.dll");
         }
         return ext;
     }
@@ -1001,6 +1004,30 @@ static void* acquireDirectAmdAntiLag2Ext() {
         g_mfg.log("[RDNA-MLFG] MFG: Direct IAmdExtAntiLagApi unavailable (hr=0x%08lX)\n", hrExt);
     }
     return nullptr;
+}
+
+static bool isNativeAmdAntiLag2Vtable(void* pExt, char* outVtModName, size_t outVtModCap) {
+    if (outVtModName && outVtModCap > 0) outVtModName[0] = '\0';
+    if (!pExt) return false;
+    void** vt = *(void***)pExt;
+    if (!vt || !vt[3]) return false;
+    HMODULE hMod = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(vt), &hMod) || !hMod) {
+        return false;
+    }
+    char modPath[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameA(hMod, modPath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    const char* base = modPath;
+    for (const char* p = modPath; *p; ++p) {
+        if (*p == '\\' || *p == '/') base = p + 1;
+    }
+    if (outVtModName && outVtModCap > 0) {
+        snprintf(outVtModName, outVtModCap, "%s", base);
+    }
+    return (_stricmp(base, "amdxc64.dll") == 0 || _stricmp(base, "amdxcstub64.dll") == 0);
 }
 
 static bool isNativeAmdAntiLag2Ext(void* pExt, char* outModName, size_t outModCap) {
@@ -1041,6 +1068,82 @@ static bool isUsableAmdAntiLag2Ext(void* pExt, bool* outIsNative = nullptr, char
            ((*(void***)pExt)[3] != nullptr);
 }
 
+// Reads OptiScaler.ini [fakenvapi] LowLatencyOutput & [Framerate] FramerateLimit (1s throttled, zero hot-path I/O)
+// and synchronizes NoExcuse-QC's OptiScaler host context.
+// Returns true when OptiScaler's non-native AL2 SwapChain PrivateData shim should be ignored so QueueCut unlocks:
+//   - LowLatencyOutput == 7 (FPS Limiter, Anti-Lag 2 OFF), OR
+//   - QueueCut is actively taking over OptiScaler fakenvapi Reflex calls (excluding real NVIDIA Reflex = 6).
+static bool syncOptiScalerLowLatencyAndCheckAl2Off() {
+    const bool hosted = g_mfg.optiPluginHosted.load(std::memory_order_acquire);
+    if (!hosted) return false;
+    static std::atomic<uint64_t> sLastReadTick{0};
+    static std::atomic<int>      sLlOutCode{NoExcuseQC::kOptiLlAuto};
+    static std::atomic<float>    sFpsLimit{0.0f};
+    static std::atomic<bool>     sLoggedFpsLim{false};
+    const uint64_t now = GetTickCount64();
+    const uint64_t prev = sLastReadTick.load(std::memory_order_relaxed);
+    int llCode = sLlOutCode.load(std::memory_order_acquire);
+    float fpsLim = sFpsLimit.load(std::memory_order_acquire);
+
+    if (prev == 0ULL || (now - prev) >= 1000ULL) {
+        sLastReadTick.store(now, std::memory_order_relaxed);
+        llCode = NoExcuseQC::kOptiLlAuto;
+        fpsLim = 0.0f;
+
+        char exePath[MAX_PATH] = {};
+        DWORD len = GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            char* slash = strrchr(exePath, '\\');
+            if (!slash) slash = strrchr(exePath, '/');
+            if (slash) {
+                *(slash + 1) = '\0';
+                std::string optiIni = std::string(exePath) + "OptiScaler.ini";
+                if (GetFileAttributesA(optiIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    char val[64] = {};
+                    GetPrivateProfileStringA("fakenvapi", "LowLatencyOutput", "auto", val, sizeof(val), optiIni.c_str());
+                    char* p = val;
+                    while (*p == ' ' || *p == '\t') ++p;
+                    size_t n = strlen(p);
+                    while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\r' || p[n - 1] == '\n')) p[--n] = '\0';
+                    if (n > 0 && _stricmp(p, "auto") != 0) {
+                        char* endp = nullptr;
+                        long code = strtol(p, &endp, 10);
+                        if (endp && *endp == '\0') {
+                            llCode = (int)code;
+                        }
+                    }
+
+                    char limVal[64] = {};
+                    GetPrivateProfileStringA("Framerate", "FramerateLimit", "0", limVal, sizeof(limVal), optiIni.c_str());
+                    char* lp = limVal;
+                    while (*lp == ' ' || *lp == '\t') ++lp;
+                    if (*lp && _stricmp(lp, "auto") != 0) {
+                        float f = (float)atof(lp);
+                        if (f >= 15.0f && f <= 1000.0f) fpsLim = f;
+                    }
+                }
+            }
+        }
+        const int prevCode = sLlOutCode.exchange(llCode, std::memory_order_acq_rel);
+        sFpsLimit.store(fpsLim, std::memory_order_release);
+        if (llCode == NoExcuseQC::kOptiLlFpsLimiter &&
+            (prevCode != llCode || !sLoggedFpsLim.exchange(true, std::memory_order_relaxed)) && g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] NoExcuse-QC (QueueCut): OptiScaler [fakenvapi] LowLatencyOutput=7 (FPS Limiter, AL2 OFF, limit=%.1f) -> ignoring OptiScaler AL2 PrivateData shim, QueueCut unlocked\n",
+                      fpsLim);
+        }
+    }
+
+    const bool isNvGpu = (g_mfg.tele.liveGpuVendorId.load(std::memory_order_relaxed) == 0x10DEu);
+    g_mfg.qc.setOptiHostContext(true, llCode, fpsLim, isNvGpu);
+
+    // Ignore OptiScaler's non-native AL2 PrivateData shim when:
+    //   1) LowLatencyOutput == 7 (FPS Limiter, AL2 explicitly OFF), OR
+    //   2) QueueCut is actively taking over OptiScaler fakenvapi Reflex (excluding real NVIDIA Reflex = 6).
+    if (llCode == NoExcuseQC::kOptiLlFpsLimiter) return true;
+    if (llCode != NoExcuseQC::kOptiLlNvidiaReflex && g_mfg.qc.isReflexTakingOverOpti()) return true;
+    return false;
+}
+
 static inline bool shouldMarkAl2Keepalive(bool isNative, Al2Source src = Al2Source::RealScPrivData) {
     // When our native amdxc64.dll passive observer is installed and confirms Anti-Lag 2 is
     // idle/off (no live game AL2 ticks), do not send unsolicited DirectFallback 0x0C/0x04 pokes.
@@ -1050,8 +1153,9 @@ static inline bool shouldMarkAl2Keepalive(bool isNative, Al2Source src = Al2Sour
         return false;
     }
     if (isNative) return true;
-    // Never poke a non-native OptiScaler/fakenvapi proxy vtable when our native amdxc64.dll
-    // passive observer confirms Anti-Lag 2 is idle/off (zero UAF or state-feedback risk).
+    // Never poke a non-native OptiScaler/fakenvapi proxy vtable when Anti-Lag 2 is confirmed OFF
+    // or QueueCut has cleanly taken over OptiScaler's fakenvapi Reflex layer.
+    if (syncOptiScalerLowLatencyAndCheckAl2Off()) return false;
     return !g_mfg.qc.hookInstalled.load(std::memory_order_acquire) ||
            g_mfg.qc.gameAl2Enabled.load(std::memory_order_acquire);
 }
@@ -1094,12 +1198,12 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
                     g_mfg.qc.attachExt(pExt, true);
                 } else {
                     ensureNativeAl2ObserverAttached();
-                    g_mfg.qc.notifyExternalAl2State(true);
+                    g_mfg.qc.notifyExternalAl2State(!syncOptiScalerLowLatencyAndCheckAl2Off());
                 }
                 return pExt;
             }
             ensureNativeAl2ObserverAttached();
-            g_mfg.qc.notifyExternalAl2State(true);
+            g_mfg.qc.notifyExternalAl2State(!syncOptiScalerLowLatencyAndCheckAl2Off());
             g_mfg.al2NegCachedSc = sc;
             g_mfg.al2NegProbeTick = nowTick;
             static std::atomic<bool> sLoggedNonNativeReal{false};
@@ -1136,12 +1240,12 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc, Al2Source* outSource = nu
                         g_mfg.qc.attachExt(pExt, true);
                     } else {
                         ensureNativeAl2ObserverAttached();
-                        g_mfg.qc.notifyExternalAl2State(true);
+                        g_mfg.qc.notifyExternalAl2State(!syncOptiScalerLowLatencyAndCheckAl2Off());
                     }
                     return pExt;
                 }
                 ensureNativeAl2ObserverAttached();
-                g_mfg.qc.notifyExternalAl2State(true);
+                g_mfg.qc.notifyExternalAl2State(!syncOptiScalerLowLatencyAndCheckAl2Off());
                 g_mfg.al2NegCachedSc = sc;
                 g_mfg.al2NegProbeTick = nowTick;
                 static std::atomic<bool> sLoggedNonNativePxy{false};

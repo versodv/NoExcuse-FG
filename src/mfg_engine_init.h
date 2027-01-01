@@ -180,6 +180,16 @@ static void initEngine(
         }
         g_mfg.qc.init(logFn, qcModeInit);
         {
+            char qrBuf[16] = {};
+            bool qrInit = true;
+            if (GetEnvironmentVariableA("MLFG_QUEUECUT_REFLEX", qrBuf, sizeof(qrBuf)) > 0) {
+                qrInit = (atoi(qrBuf) != 0 || _stricmp(qrBuf, "true") == 0 || _stricmp(qrBuf, "on") == 0);
+            } else {
+                qrInit = (GetPrivateProfileIntA("Settings", "QueueCutReflex", 1, iniPath.c_str()) != 0);
+            }
+            g_mfg.qc.setReflexEnabled(qrInit);
+        }
+        {
             char apfBuf[16] = {};
             bool apfInit = true;
             if (GetEnvironmentVariableA("MLFG_AL2_PAUSE_FIX", apfBuf, sizeof(apfBuf)) > 0) {
@@ -195,10 +205,11 @@ static void initEngine(
         const int depthEff     = g_mfg.depthAwareLive.load(std::memory_order_relaxed) ? 1 : 0;
         const int fgGuardEff   = g_mfg.fgGuardLive.load(std::memory_order_relaxed) ? 1 : 0;
         const int antiGhostEff = g_mfg.antiGhostLive.load(std::memory_order_relaxed) ? 1 : 0;
-        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d DirectBufBump=%d IsLarp=%d LarpPostHud=%d DepthAware=%d FgGuard=%d AntiGhost=%d\n",
+        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d DirectBufBump=%d IsLarp=%d LarpPostHud=%d DepthAware=%d FgGuard=%d AntiGhost=%d QueueCutReflex=%d\n",
             g_mfg.highPrioPresentQueue ? 1 : 0,
             g_mfg.tearFreeMailbox.load(std::memory_order_relaxed) ? 1 : 0,
-            g_mfg.directBufBumpCfg, g_mfg.isLarpHost ? 1 : 0, g_mfg.larpPostHudActive ? 1 : 0, depthEff, fgGuardEff, antiGhostEff);
+            g_mfg.directBufBumpCfg, g_mfg.isLarpHost ? 1 : 0, g_mfg.larpPostHudActive ? 1 : 0, depthEff, fgGuardEff, antiGhostEff,
+            g_mfg.qc.reflexEnabledCfg.load(std::memory_order_relaxed) ? 1 : 0);
     }
     g_mfg.overlay.setInputBlockEnabled(blockInputInMenu && !g_mfg.optiPluginHosted.load(std::memory_order_acquire));
     {

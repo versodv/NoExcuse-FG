@@ -35,10 +35,14 @@ static HRESULT handleProxyPresent(
     QueryPerformanceCounter(&enterProxyQpc);
     const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
     const int64_t prevProxyExitQpc = g_mfg.lastProxyExitQpc;
-    const double gameEngineMs = (prevProxyExitQpc > 0)
+    const double reflexSleepSincePrevMs = g_mfg.qc.consumeLastReflexSleepMs();
+    const double rawGameEngineMs = (prevProxyExitQpc > 0)
         ? (double(enterProxyQpc.QuadPart - prevProxyExitQpc) / qpcMs) : 0.0;
+    const double gameEngineMs = std::max(0.0, rawGameEngineMs - reflexSleepSincePrevMs);
 
     const uint64_t nowTick = GetTickCount64();
+    syncOptiScalerLowLatencyAndCheckAl2Off();
+    g_mfg.qc.probeReflexHooks();
 
     // 1. Refresh active desktop/game monitor Hz every 1s so VRR Auto-Cap stays synced across monitor/mode changes!
     if (nowTick - g_mfg.lastMonitorPollTick >= 1000ULL) {
@@ -80,7 +84,7 @@ static HRESULT handleProxyPresent(
     const int curLiveSc  = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
     const bool optiHosted = g_mfg.optiPluginHosted.load(std::memory_order_acquire);
     if (optiHosted) g_mfg.overlay.m_menuOpen = false;
-    const bool al2Now = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
+    const bool al2Now = g_mfg.qc.isAnyExternalHardwareLlActive();
     bool uiChanged = optiHosted ? false : g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog, curArchGen, curLiveI8, curLiveSc, false, al2Now);
     static const bool s_testHotSwap = (GetEnvironmentVariableA("MLFG_TEST_HOTSWAP", nullptr, 0) > 0);
     if (s_testHotSwap) {
@@ -240,6 +244,7 @@ static HRESULT handleProxyPresent(
     g_mfg.adaptiveGoalOutFps.store(adaptModeOn ? dfgGoalOutFps : 0.0, std::memory_order_relaxed);
     if (!adaptModeOn) {
         g_mfg.liveAdaptiveRatio.store(0.0f, std::memory_order_relaxed);
+        g_mfg.liveAdaptivePhase.store(-1.0f, std::memory_order_relaxed);
     }
 
     // 4. Track BOTH CPU render time AND real hardware GPU 3D/Compute busy ratio (D3DKMT) for Dynamic MFG!
@@ -252,15 +257,18 @@ static HRESULT handleProxyPresent(
     if (g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed)) {
         const double gpuNowP = g_mfg.emaGpuUtil.load(std::memory_order_relaxed);
         if (gpuNowP > 0.10) {
-            const float emaPxyP = g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed);
+            const float qcSlpP  = g_mfg.qc.getShiftedPresentEmaMs();
+            const float emaPxyP = g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed) + qcSlpP;
             const float r2gExP  = g_mfg.emaAdaptR2gExcessMs.load(std::memory_order_relaxed);
             double peakG = g_mfg.adaptPeakBusyGpu.load(std::memory_order_relaxed);
+            const bool twoThreadSlpActive = g_mfg.qc.isTwoThreadReflexActive() && (g_mfg.qc.getRawSleepEmaMs() >= 1.0f);
             if (gpuNowP >= peakG) {
                 const double obsUp = std::clamp(gpuNowP, 0.85, 0.99);
                 peakG = std::clamp(peakG * 0.75 + obsUp * 0.25, 0.85, 0.99);
                 g_mfg.adaptPeakBusyGpu.store(peakG, std::memory_order_relaxed);
-            } else if (gpuNowP >= 0.82 && g_mfg.emaVrrWaitMs < 0.5 && (emaPxyP < 6.0f || r2gExP > 0.8f)) {
-                // Calibrate downward ONLY when Presenter is definitely NOT throttling (low pxy or r2g starvation)
+            } else if (gpuNowP >= 0.82 && g_mfg.emaVrrWaitMs < 0.5 &&
+                       (r2gExP > 0.8f || (emaPxyP < 6.0f && !twoThreadSlpActive))) {
+                // Calibrate downward ONLY when neither Presenter nor 2-thread Reflex is throttling!
                 const double obsDn = std::clamp(gpuNowP, 0.85, 0.99);
                 peakG = std::clamp(peakG * 0.92 + obsDn * 0.08, 0.85, 0.99);
                 g_mfg.adaptPeakBusyGpu.store(peakG, std::memory_order_relaxed);
@@ -681,6 +689,11 @@ static HRESULT handleProxyPresent(
     //    - FG=OFF (AL2=OFF)         -> GPU-fence inFlight<=1 controller
     //    Refresh lastProxyExitQpc AFTER post-Present sleep so next frame's gameEngineMs stays pure CPU work!
     if (SUCCEEDED(hr) && !(flags & DXGI_PRESENT_TEST)) {
+        const double adaptSubDtMs = (adaptModeOn && dfgGoalOutFps >= 30.0) ? (1000.0 / dfgGoalOutFps) : 0.0;
+        const float  peakGpuPct   = (float)(g_mfg.adaptPeakBusyGpu.load(std::memory_order_relaxed) * 100.0);
+        const float  adaptPhase   = adaptModeOn ? g_mfg.liveAdaptivePhase.load(std::memory_order_acquire) : -1.0f;
+        const float  adaptRatio   = adaptModeOn ? g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed) : 0.0f;
+        const float  r2gExcess    = adaptModeOn ? g_mfg.emaAdaptR2gExcessMs.load(std::memory_order_relaxed) : 0.0f;
         g_mfg.qc.onPostProxyPresent(
             g_mfg.scGameQueue ? g_mfg.scGameQueue : g_mfg.presentQueue,
             fgOn || frameDispatched,
@@ -688,7 +701,12 @@ static HRESULT handleProxyPresent(
             gameEngineMs,
             dtMs,
             g_mfg.atomicVrrWaitMs.load(std::memory_order_relaxed),
-            adaptModeOn ? g_mfg.liveAdaptiveTotalK.load(std::memory_order_acquire) : 0);
+            adaptModeOn ? g_mfg.liveAdaptiveTotalK.load(std::memory_order_acquire) : 0,
+            adaptSubDtMs,
+            peakGpuPct,
+            adaptPhase,
+            adaptRatio,
+            r2gExcess);
         LARGE_INTEGER pExit{};
         QueryPerformanceCounter(&pExit);
         g_mfg.lastProxyExitQpc = pExit.QuadPart;
@@ -1674,7 +1692,9 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
     const int curLiveSc  = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
     const bool optiHosted = g_mfg.optiPluginHosted.load(std::memory_order_acquire);
     if (optiHosted) g_mfg.overlay.m_menuOpen = false;
-    const bool al2Now = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
+    syncOptiScalerLowLatencyAndCheckAl2Off();
+    g_mfg.qc.probeReflexHooks();
+    const bool al2Now = g_mfg.qc.isAnyExternalHardwareLlActive();
     bool uiChanged = optiHosted ? false : g_mfg.overlay.pollInput(
         g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog,
         curArchGen, curLiveI8, curLiveSc, g_mfg.isLarpHost, al2Now);
@@ -1787,6 +1807,7 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
     g_mfg.adaptiveGoalOutFps.store(adaptModeOn ? dfgGoalOutFps : 0.0, std::memory_order_relaxed);
     if (!adaptModeOn) {
         g_mfg.liveAdaptiveRatio.store(0.0f, std::memory_order_relaxed);
+        g_mfg.liveAdaptivePhase.store(-1.0f, std::memory_order_relaxed);
     }
 
     // 4. Measure true base frame time (R_{n-1} -> R_n) & hardware GPU utilization (D3DKMT)
