@@ -37,6 +37,7 @@
 #include <atomic>
 #include <cmath>
 #include <mutex>
+#include "noexcuse_reflex_hook.h"
 
 namespace mfg {
 
@@ -45,17 +46,21 @@ static constexpr int QC_MODE_AUTO         = 1;
 static constexpr int QC_MODE_CONSERVATIVE = 2;
 static constexpr int QC_MODE_AGGRESSIVE   = 3;
 
-static constexpr int QC_PATH_NONE         = 0; // Off / Standby
-static constexpr int QC_PATH_NATIVE_AL2   = 1; // FFX-SC + FG=ON + AL2=ON (Native AL2 eMode=1 + 0x0C+0x04 preserved)
-static constexpr int QC_PATH_PXY          = 2; // FFX-SC + FG=ON + AL2=OFF (Post-Present asymmetric pxy - margin shift)
-static constexpr int QC_PATH_FENCE        = 3; // Direct-SC or FG=OFF (GPU-fence inFlight<=1 + backlog controller)
+static constexpr int QC_PATH_NONE          = 0; // Off / Standby
+static constexpr int QC_PATH_NATIVE_AL2    = 1; // FFX-SC + FG=ON + AL2=ON (Native AL2 eMode=1 + 0x0C+0x04 preserved)
+static constexpr int QC_PATH_PXY           = 2; // FFX-SC + FG=ON + AL2=OFF (Post-Present asymmetric pxy - margin shift)
+static constexpr int QC_PATH_FENCE         = 3; // Direct-SC or FG=OFF (GPU-fence inFlight<=1 + backlog controller)
+static constexpr int QC_PATH_REFLEX        = 4; // Pre-Input Reflex/PCL Sleep (sleep shifted out of Present to NvAPI_D3D_Sleep / SIMULATION_START)
+static constexpr int QC_PATH_NATIVE_REFLEX = 5; // Real hardware NVIDIA Reflex (System32 nvapi64 / LowLatencyOutput=6 -> yielded)
 
 static inline const char* queueCutPathName(int path) {
     switch (path) {
-        case QC_PATH_NATIVE_AL2: return "NativeAL2";
-        case QC_PATH_PXY:        return "Pxy";
-        case QC_PATH_FENCE:      return "Fence";
-        default:                 return "Off";
+        case QC_PATH_NATIVE_AL2:    return "NativeAL2";
+        case QC_PATH_PXY:           return "Pxy";
+        case QC_PATH_FENCE:         return "Fence";
+        case QC_PATH_REFLEX:        return "Reflex";
+        case QC_PATH_NATIVE_REFLEX: return "NativeReflex";
+        default:                    return "Off";
     }
 }
 
@@ -106,6 +111,12 @@ public:
     static constexpr uint32_t kFlagEndOfFrame     = 0x20u;
     static constexpr uint32_t kAl2IdleTimeoutFrames = 60u;
     static constexpr uint64_t kAl2IdleTimeoutMs     = 1500ULL;
+    static constexpr uint32_t kReflexTimeoutFrames  = 3u;
+    static constexpr uint64_t kReflexTimeoutMs      = 500ULL;
+    static constexpr int      kOptiLlAuto           = -1;
+    static constexpr int      kOptiLlAntiLag2       = 3;
+    static constexpr int      kOptiLlNvidiaReflex   = 6;
+    static constexpr int      kOptiLlFpsLimiter     = 7;
 
     struct FrameSlot {
         uint64_t seq         = 0;
@@ -125,6 +136,7 @@ public:
     std::atomic<int>      activePath{QC_PATH_NONE};    // 0=Off, 1=NativeAL2, 2=Pxy, 3=Fence
     std::atomic<int>      autoEffectiveProfile{QC_MODE_CONSERVATIVE}; // 2=Conservative, 3=Aggressive-lean
     std::atomic<float>    liveSleepMs{0.0f};
+    std::atomic<float>    liveEmaSleepMs{0.0f};
     std::atomic<float>    livePxyTargetMs{2.8f};
     std::atomic<float>    liveCpuWorkMs{0.0f};
     std::atomic<float>    liveFrameMs{0.0f};
@@ -143,6 +155,17 @@ public:
     std::atomic<bool>     al2PauseFallbackActive{false};
     std::atomic<bool>     al2PauseFixEnabled{true};
 
+    // Reflex / PCL pre-input binding telemetry & state
+    std::atomic<bool>     reflexEnabledCfg{true};
+    std::atomic<bool>     reflexHookActive{false};
+    std::atomic<bool>     reflexLive{false};
+    std::atomic<bool>     reflexOverridingOpti{false};
+    std::atomic<bool>     realNvidiaReflexActive{false};
+    std::atomic<bool>     yieldedToRealReflex{false};
+    std::atomic<uint64_t> reflexSleepCount{0};
+    std::atomic<uint64_t> reflexMarkerFallbackCount{0};
+    std::atomic<float>    liveHostSleepMs{0.0f};
+
     NoExcuseQC() {
         QueryPerformanceFrequency(&m_qpcFreq);
         if (m_qpcFreq.QuadPart <= 0) m_qpcFreq.QuadPart = 10000000LL;
@@ -150,14 +173,158 @@ public:
 
     ~NoExcuseQC() {
         shutdown();
+        if (m_presentExitEvt) {
+            CloseHandle(m_presentExitEvt);
+            m_presentExitEvt = nullptr;
+        }
     }
 
     void init(LogFn logFn, int initialMode) {
         m_log = logFn;
+        m_shuttingDown.store(false, std::memory_order_release);
+        if (!m_presentExitEvt) {
+            m_presentExitEvt = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        }
         mode.store(clampQueueCutMode(initialMode), std::memory_order_release);
         QueryPerformanceFrequency(&m_qpcFreq);
         if (m_qpcFreq.QuadPart <= 0) m_qpcFreq.QuadPart = 10000000LL;
+        ReflexHookCallbacks cb{};
+        cb.userCtx          = this;
+        cb.onSleepBegin     = &NoExcuseQC::sReflexSleepBegin;
+        cb.onSleepEnd       = &NoExcuseQC::sReflexSleepEnd;
+        cb.onNvSetSleepMode = &NoExcuseQC::sReflexNvSetSleepMode;
+        cb.onSlSetOptions   = &NoExcuseQC::sReflexSlSetOptions;
+        cb.onMarker         = &NoExcuseQC::sReflexMarker;
+        m_reflexHooks.init(logFn, cb);
         resetTimingState();
+    }
+
+    void setReflexEnabled(bool enabled) {
+        const bool prev = reflexEnabledCfg.exchange(enabled, std::memory_order_acq_rel);
+        if (!enabled && prev) {
+            m_reflexHooks.restoreSavedHostSleepMode();
+            reflexLive.store(false, std::memory_order_release);
+            reflexOverridingOpti.store(false, std::memory_order_release);
+            syncAl2StateAndContext();
+        }
+    }
+
+    void setOptiModule(HMODULE hOpti) {
+        m_reflexHooks.setOptiModule(hOpti);
+    }
+
+    void setOptiHostContext(bool optiHosted, int lowLatencyOutputCode, float optiFpsLimit, bool isNvidiaGpu) {
+        m_optiHosted.store(optiHosted, std::memory_order_release);
+        m_optiLlOutput.store(lowLatencyOutputCode, std::memory_order_release);
+        m_optiFpsLimit.store(optiFpsLimit, std::memory_order_release);
+        m_isNvidiaGpu.store(isNvidiaGpu, std::memory_order_release);
+        const bool optiRealNvReflex = optiHosted && isNvidiaGpu && (lowLatencyOutputCode == kOptiLlNvidiaReflex);
+        if (optiRealNvReflex != m_optiRealNvReflex.exchange(optiRealNvReflex, std::memory_order_acq_rel)) {
+            updateRealNvidiaReflexState();
+        }
+    }
+
+    bool isReflexTakingOverOpti() const {
+        return reflexEnabledCfg.load(std::memory_order_acquire) &&
+               m_optiHosted.load(std::memory_order_acquire) &&
+               !realNvidiaReflexActive.load(std::memory_order_acquire) &&
+               mode.load(std::memory_order_acquire) != QC_MODE_OFF &&
+               m_reflexObserved.load(std::memory_order_acquire);
+    }
+
+    bool isAnyExternalHardwareLlActive() const {
+        return gameAl2Enabled.load(std::memory_order_acquire) ||
+               realNvidiaReflexActive.load(std::memory_order_acquire);
+    }
+
+    void probeReflexHooks() {
+        if (!reflexEnabledCfg.load(std::memory_order_acquire)) return;
+        m_reflexHooks.probeAndAttach(
+            m_optiHosted.load(std::memory_order_acquire),
+            m_isNvidiaGpu.load(std::memory_order_acquire));
+        reflexHookActive.store(m_reflexHooks.anyHookInstalled(), std::memory_order_release);
+    }
+
+    bool installDirectReflexHooksForTest(
+        void* fnNvSleep, void* fnNvMode, void* fnNvMarker,
+        void* fnSlSleep, void* fnSlOpts, void* fnSlPclMarker,
+        bool isRealNvidia, const char* label = "test")
+    {
+        bool ok = m_reflexHooks.installDirectTargets(
+            fnNvSleep, fnNvMode, fnNvMarker,
+            fnSlSleep, fnSlOpts, fnSlPclMarker,
+            isRealNvidia, label);
+        reflexHookActive.store(m_reflexHooks.anyHookInstalled(), std::memory_order_release);
+        return ok;
+    }
+
+    // True when Reflex Sleep runs on a dedicated Game/Simulation thread separate from Render/Present thread
+    // (e.g. RE Engine, UE5, REDengine). Used for feedforward S_eq = T - C_game pacing and clean gameEngineMs.
+    bool isReflexSeparateThread() const {
+        const uint32_t rTid = m_reflexTid.load(std::memory_order_relaxed);
+        const uint32_t pTid = m_presentTid.load(std::memory_order_relaxed);
+        return (rTid != 0u && pTid != 0u && rTid != pTid);
+    }
+
+    float getLiveReflexSimMs() const {
+        return m_reflexPeriodEstMs.load(std::memory_order_relaxed);
+    }
+
+    float getLiveReflexOffsetMs() const {
+        return m_reflexPhaseOffsetMs.load(std::memory_order_relaxed);
+    }
+
+    // Returns and clears QueueCut's Reflex sleep duration spent since the previous Present,
+    // so mfg_proxy_present.h keeps gameEngineMs 100% pure CPU work on single-thread engines.
+    // On 2-thread engines (Game Thread != Render Thread), Render Thread's t_enter(N+1) - t_exit(N)
+    // equals (C_cpu + appliedOffset), where appliedOffset can be positive (wait after PresentExit)
+    // or negative (overlap before PresentExit). Returning the signed applied offset keeps
+    // emaGameEngineMs & m_pxyEmaCpuJitMs constant across offset == 0 (preventing targetPxy inflation
+    // and false cpuFloorMs throttling in Adaptive MFG).
+    double consumeLastReflexSleepMs() {
+        const double slp = (double)m_accumReflexSleepMs.exchange(0.0f, std::memory_order_acq_rel);
+        if (!isReflexSeparateThread()) return slp;
+        if (!liveActive.load(std::memory_order_relaxed) ||
+            activePath.load(std::memory_order_relaxed) != QC_PATH_REFLEX) {
+            return 0.0;
+        }
+        const double offMs = (double)m_reflexPhaseOffsetMs.load(std::memory_order_relaxed);
+        if (offMs >= 0.0) {
+            return std::min(slp, offMs);
+        }
+        return (slp > 0.05) ? std::max(-6.0, offMs) : 0.0;
+    }
+
+    // Live Reflex silence timeout check (called once per real frame):
+    // If Reflex/PCL ticks stop for >= 3 real frames AND >= 500ms (e.g. user disabled Reflex in-game),
+    // smoothly fall back from QC_PATH_REFLEX back to QC_PATH_PXY / QC_PATH_FENCE!
+    bool tickReflexActivityTimeout(uint64_t nowTickMs = 0ULL) {
+        if (!reflexLive.load(std::memory_order_acquire)) {
+            m_reflexSilentFrames.store(0u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t nowMs = (nowTickMs > 0ULL) ? nowTickMs : GetTickCount64();
+        const uint64_t lastSeen = m_lastReflexTickMs.load(std::memory_order_acquire);
+        if (lastSeen == 0ULL || nowMs < lastSeen || (nowMs - lastSeen) < kReflexTimeoutMs) {
+            m_reflexSilentFrames.store(0u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint32_t silent = m_reflexSilentFrames.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        if (silent < kReflexTimeoutFrames) return false;
+        m_reflexSilentFrames.store(0u, std::memory_order_relaxed);
+        reflexLive.store(false, std::memory_order_release);
+        reflexOverridingOpti.store(false, std::memory_order_release);
+        m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
+        if (m_log) {
+            m_log("[RDNA-MLFG] NoExcuse-QC (Reflex): Reflex ticks silent (%u frames / %llums) -> falling back to %s\n",
+                  (unsigned)silent, (unsigned long long)(nowMs - lastSeen),
+                  (m_lastFgActive.load(std::memory_order_relaxed) && !m_isDirectSc.load(std::memory_order_relaxed)) ? "Pxy" : "Fence");
+        }
+        setPipelineContext(
+            m_lastFgActive.load(std::memory_order_acquire),
+            m_lastAllowAsync.load(std::memory_order_acquire),
+            m_isDirectSc.load(std::memory_order_acquire));
+        return true;
     }
 
     void setMode(int newMode) {
@@ -185,40 +352,58 @@ public:
         } else {
             m_pxySleepMs = 0.0;
             m_gpuOffsetMs = 0.0;
+            m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
+            reflexOverridingOpti.store(false, std::memory_order_release);
+            m_reflexHooks.restoreSavedHostSleepMode();
         }
         liveSafetyMarginMs.store((float)m_targetBacklogMs, std::memory_order_relaxed);
         livePxyTargetMs.store((float)m_pxyAutoBaseMs, std::memory_order_relaxed);
 
-        // Zero-Conflict Rule: whenever Anti-Lag 2 is active in the game (ANY path: FFX-SC, Direct-SC, FG=ON/OFF),
-        // QueueCut ALWAYS stays completely disabled and yields to Native Anti-Lag 2!
-        const bool fgNow     = m_lastFgActive.load(std::memory_order_acquire);
-        const bool directNow = m_isDirectSc.load(std::memory_order_acquire);
-        const bool al2On     = gameAl2Enabled.load(std::memory_order_acquire);
-        const bool wantYield = (m != QC_MODE_OFF) && al2On;
+        // Zero-Conflict Rule: whenever Native Anti-Lag 2 or real hardware NVIDIA Reflex is active,
+        // QueueCut ALWAYS stays completely disabled and yields!
+        const bool fgNow      = m_lastFgActive.load(std::memory_order_acquire);
+        const bool directNow  = m_isDirectSc.load(std::memory_order_acquire);
+        const bool al2On      = gameAl2Enabled.load(std::memory_order_acquire);
+        const bool realNvOn   = realNvidiaReflexActive.load(std::memory_order_acquire);
+        const bool wantYield  = (m != QC_MODE_OFF) && al2On;
+        const bool wantNvYld  = (m != QC_MODE_OFF) && !al2On && realNvOn;
         yieldedToNativeAl2.store(wantYield, std::memory_order_release);
+        yieldedToRealReflex.store(wantNvYld, std::memory_order_release);
         amdDelagBypassed.store(false, std::memory_order_release);
 
         if (m == QC_MODE_OFF) {
             liveActive.store(false, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            liveEmaSleepMs.store(0.0f, std::memory_order_relaxed);
             activePath.store(QC_PATH_NONE, std::memory_order_release);
         } else if (wantYield) {
             m_pxySleepMs = 0.0;
             m_gpuOffsetMs = 0.0;
+            m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
             liveActive.store(false, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
             activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
+        } else if (wantNvYld) {
+            m_pxySleepMs = 0.0;
+            m_gpuOffsetMs = 0.0;
+            m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
+            liveActive.store(false, std::memory_order_release);
+            liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            activePath.store(QC_PATH_NATIVE_REFLEX, std::memory_order_release);
+        } else if (reflexEnabledCfg.load(std::memory_order_acquire) && reflexLive.load(std::memory_order_acquire)) {
+            activePath.store(QC_PATH_REFLEX, std::memory_order_release);
         } else if (fgNow && !directNow) {
             activePath.store(QC_PATH_PXY, std::memory_order_release);
         } else {
             activePath.store(QC_PATH_FENCE, std::memory_order_release);
         }
         if (m_log) {
-            m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Mode -> %s (path=%s, al2Detected=%d, yield=%d)\n",
+            m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Mode -> %s (path=%s, al2Detected=%d, realReflex=%d, yield=%d)\n",
                   queueCutModeName(m),
                   queueCutPathName(activePath.load(std::memory_order_relaxed)),
                   al2On ? 1 : 0,
-                  wantYield ? 1 : 0);
+                  realNvOn ? 1 : 0,
+                  (wantYield || wantNvYld) ? 1 : 0);
         }
     }
 
@@ -284,20 +469,33 @@ public:
             m_pxyUnderflowStreak = 0;
             if (!fgActive) {
                 m_pxySleepMs = 0.0;
+                m_phaseOffsetMs = 0.0;
+                m_reflexEmaPxyMs = 0.0;
+                m_reflexEmaErrMs = 0.0;
+                m_reflexEmaErrInit = false;
+                m_reflexPhaseOffsetMs.store(0.0f, std::memory_order_release);
+                m_reflexPeriodEstMs.store(0.0f, std::memory_order_relaxed);
+                m_reflexHighPxyStreak.store(0u, std::memory_order_relaxed);
+                liveEmaSleepMs.store(0.0f, std::memory_order_relaxed);
                 clearAdaptPxyState();
             }
         }
 
         const int curMode = mode.load(std::memory_order_acquire);
         const bool al2On  = gameAl2Enabled.load(std::memory_order_acquire);
+        const bool nvOn   = realNvidiaReflexActive.load(std::memory_order_acquire);
         const bool wantYield = (curMode != QC_MODE_OFF) && al2On;
+        const bool wantNvYld = (curMode != QC_MODE_OFF) && !al2On && nvOn;
         const bool prevYield = yieldedToNativeAl2.exchange(wantYield, std::memory_order_acq_rel);
+        const bool prevNvYld = yieldedToRealReflex.exchange(wantNvYld, std::memory_order_acq_rel);
 
         if (curMode == QC_MODE_OFF) {
             m_pxySleepMs = 0.0;
             m_gpuOffsetMs = 0.0;
+            m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
             liveActive.store(false, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            liveEmaSleepMs.store(0.0f, std::memory_order_relaxed);
             activePath.store(QC_PATH_NONE, std::memory_order_release);
             return;
         }
@@ -305,6 +503,7 @@ public:
         if (wantYield) {
             m_pxySleepMs = 0.0;
             m_gpuOffsetMs = 0.0;
+            m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
             m_pxyStableFrames = 0;
             liveActive.store(false, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
@@ -313,6 +512,19 @@ public:
                 m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Yielding to Native Anti-Lag 2 (AL2 detected, direct=%d fg=%d async=%d; QueueCut locked Off)\n",
                       isDirectSc ? 1 : 0, fgActive ? 1 : 0, allowAsync ? 1 : 0);
             }
+        } else if (wantNvYld) {
+            m_pxySleepMs = 0.0;
+            m_gpuOffsetMs = 0.0;
+            m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
+            m_pxyStableFrames = 0;
+            liveActive.store(false, std::memory_order_release);
+            liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            activePath.store(QC_PATH_NATIVE_REFLEX, std::memory_order_release);
+            if (!prevNvYld && !m_nvYieldLogged.exchange(true, std::memory_order_relaxed) && m_log) {
+                m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Yielding to real hardware NVIDIA Reflex (QueueCut locked Off)\n");
+            }
+        } else if (reflexEnabledCfg.load(std::memory_order_acquire) && reflexLive.load(std::memory_order_acquire)) {
+            activePath.store(QC_PATH_REFLEX, std::memory_order_release);
         } else if (fgActive && !isDirectSc) {
             activePath.store(QC_PATH_PXY, std::memory_order_release);
         } else {
@@ -424,6 +636,19 @@ public:
     }
 
     void shutdown() {
+        m_shuttingDown.store(true, std::memory_order_release);
+        if (m_presentExitEvt) SetEvent(m_presentExitEvt);
+        m_reflexHooks.shutdown();
+        reflexHookActive.store(false, std::memory_order_release);
+        reflexLive.store(false, std::memory_order_release);
+        reflexOverridingOpti.store(false, std::memory_order_release);
+        realNvidiaReflexActive.store(false, std::memory_order_release);
+        yieldedToRealReflex.store(false, std::memory_order_release);
+        m_reflexObserved.store(false, std::memory_order_release);
+        m_realNvLowLatencyFlag.store(false, std::memory_order_release);
+        m_optiRealNvReflex.store(false, std::memory_order_release);
+        m_nvYieldLogged.store(false, std::memory_order_relaxed);
+        m_reflexLogged.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(m_hookMtx);
             if (m_hookedVt && m_origUpdateFn) {
@@ -476,12 +701,13 @@ public:
         m_lastOrigProxyMs.store(origProxyMs, std::memory_order_relaxed);
         m_lastG0ExcessLagMs.store(std::clamp(g0ExcessLagMs, 0.0f, 20.0f), std::memory_order_relaxed);
         tickAl2ActivityTimeout();
+        tickReflexActivityTimeout();
         setPipelineContext(fgActive, allowAsync, isDirectSc);
 
         if (!gameQueue) return;
         const int curMode = mode.load(std::memory_order_acquire);
         if (curMode == QC_MODE_OFF) return;
-        if (gameAl2Enabled.load(std::memory_order_acquire) || yieldedToNativeAl2.load(std::memory_order_acquire)) return;
+        if (isAnyExternalHardwareLlActive() || yieldedToNativeAl2.load(std::memory_order_acquire) || yieldedToRealReflex.load(std::memory_order_acquire)) return;
         // Signal GPU fence only for the AL2-absent GPU-fence path (Direct-SC or FG=OFF). FFX-SC + FG=ON + AL2=OFF uses
         // the post-Present asymmetric pxy - margin engine (QC_PATH_PXY) with zero extra GPU fence overhead!
         const bool wantFence = isDirectSc || !fgActive;
@@ -570,30 +796,57 @@ public:
         double gameEngineMs,
         double baseDtMs,
         float vrrWaitMs,
-        int adaptK = 0)
+        int adaptK = 0,
+        double adaptSubDtMs = 0.0,
+        float peakGpuPct = 95.0f)
     {
+        LARGE_INTEGER tExitNow{};
+        QueryPerformanceCounter(&tExitNow);
+        m_lastPresentExitQpc.store(tExitNow.QuadPart, std::memory_order_release);
+        m_presentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        m_presentFrameSeq.fetch_add(1, std::memory_order_acq_rel);
+        if (m_presentExitEvt) SetEvent(m_presentExitEvt);
+        tickReflexActivityTimeout();
+
         const int curMode = mode.load(std::memory_order_acquire);
         if (curMode == QC_MODE_OFF) {
             m_pxySleepMs = 0.0;
+            m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            liveEmaSleepMs.store(0.0f, std::memory_order_relaxed);
             liveActive.store(false, std::memory_order_release);
             activePath.store(QC_PATH_NONE, std::memory_order_release);
             return;
         }
 
         if (fgActive) {
-            // Rule 1: AL2 Active -> Native AL2 owns the frame loop (zero post-Present sleep!)
+            // Rule 1: Native AL2 or real hardware NVIDIA Reflex -> zero post-Present sleep!
             if (gameAl2Enabled.load(std::memory_order_acquire) || yieldedToNativeAl2.load(std::memory_order_acquire)) {
                 m_pxySleepMs = 0.0;
+                m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
                 m_pxyStableFrames = 0;
                 liveSleepMs.store(0.0f, std::memory_order_relaxed);
+                liveEmaSleepMs.store(0.0f, std::memory_order_relaxed);
                 liveActive.store(false, std::memory_order_release);
                 activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
                 return;
             }
+            if (realNvidiaReflexActive.load(std::memory_order_acquire) || yieldedToRealReflex.load(std::memory_order_acquire)) {
+                m_pxySleepMs = 0.0;
+                m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
+                m_pxyStableFrames = 0;
+                liveSleepMs.store(0.0f, std::memory_order_relaxed);
+                liveEmaSleepMs.store(0.0f, std::memory_order_relaxed);
+                liveActive.store(false, std::memory_order_release);
+                activePath.store(QC_PATH_NATIVE_REFLEX, std::memory_order_release);
+                return;
+            }
+
+            const bool useReflexPath = reflexEnabledCfg.load(std::memory_order_acquire) &&
+                                       reflexLive.load(std::memory_order_acquire);
 
             // Rule 2: FFX-SC + FG=ON + AL2=OFF -> Asymmetric pxy - margin closed-loop shift!
-            activePath.store(QC_PATH_PXY, std::memory_order_release);
+            activePath.store(useReflexPath ? QC_PATH_REFLEX : QC_PATH_PXY, std::memory_order_release);
 
             // Detect live multiplier change (e.g., DFG step or manual 2x->6x): decay stale sleep & re-settle briefly
             const int multNow = m_lastMult.load(std::memory_order_relaxed);
@@ -608,8 +861,10 @@ public:
             // Hard VRR coordination gate: when VRR cap is actively sleeping (>= 0.5ms), disable Pxy sleep
             if (vrrWaitMs >= 0.5f) {
                 m_pxySleepMs = 0.0;
+                m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
                 m_pxyStableFrames = 0;
                 liveSleepMs.store(0.0f, std::memory_order_relaxed);
+                liveEmaSleepMs.store(0.0f, std::memory_order_relaxed);
                 liveActive.store(false, std::memory_order_release);
                 return;
             }
@@ -638,6 +893,7 @@ public:
 
             // Compute mode-specific dynamic targetPxyMs (baseMargin + k * cpuJitter)
             double targetPxyMs = 2.20;
+            const bool  twoThreadReflex = useReflexPath && isReflexSeparateThread();
             const float gpuPctNow   = m_lastGpuUtilPct.load(std::memory_order_relaxed);
             const bool  gpuTrusted  = m_lastGpuProbeTrust.load(std::memory_order_relaxed) && (gpuPctNow > 1.0f);
             const bool  gpuStarving = gpuTrusted && (gpuPctNow < ((curMode == QC_MODE_AUTO) ? 82.0f : 80.0f));
@@ -645,55 +901,79 @@ public:
             const bool  validSample = (origProxyMs >= 0.0 && origProxyMs <= 45.0) &&
                                       (baseDtMs <= 0.0 || baseDtMs <= 80.0);
 
-            // Fractional Adaptive MFG (K=2..6) zero-mean per-K pxy baseline compensation:
-            // Alternating K (e.g. K=2 ~4.47ms vs K=3 ~2.68ms) creates a natural structural pxy step.
-            // Center each K around the recency-weighted mean of recently active K values (<=24 frames;
-            // linear recency decay smoothly fades out stale K values when staying on a single K) so
-            // K=2<->K=3 alternation cancels without dragging average effProxyMs below targetPxyMs.
+            // Fractional Adaptive MFG (K=2..6) 2-frame delayed burst-timing model:
+            // FFX-SC Presenter backpressure lags Dispatch(K) by exactly 2 frames (verified via live QC-TRACE:
+            // 25/25 frames aligned!). For any fractional ratio R = T_gpu / subDt between K_low and K_high:
+            //   - Fast-K (K * subDt < T_frame - 0.5ms): Presenter finishes BEFORE GPU -> origProxyMs is
+            //     naturally ~0.3ms even when GPU is 95% saturated! Never misread Fast-K as underflow!
+            //   - Pacing-K (K * subDt >= T_frame - 0.5ms): Presenter adds unavoidable excess
+            //     max(0, K * subDt - T_gpu_est) above targetPxyMs. Targeting (targetPxyMs + kBurstExcess)
+            //     keeps GPU 94-97% saturated (zero starvation, full Base FPS) AND pins Pacing-K cleanly!
             const bool isAdaptK = (adaptK >= 2 && adaptK <= 6);
+            int effAdaptK = adaptK;
+            if (isAdaptK) {
+                const uint64_t kSlot = m_pxyAdaptTick;
+                const int prevK2 = m_pxyAdaptKDelay[kSlot & 1ULL];
+                m_pxyAdaptKDelay[kSlot & 1ULL] = adaptK;
+                if (prevK2 >= 2 && prevK2 <= 6) effAdaptK = prevK2;
+            }
+
+            const double rawPeriodMs = (baseDtMs >= 3.0 && baseDtMs <= 80.0)
+                ? baseDtMs : (origProxyMs + m_pxyEmaCpuMs);
+            const double periodMs = (m_pxyEmaPeriodMs >= 3.0) ? m_pxyEmaPeriodMs : rawPeriodMs;
+            const double effPeakGpuPct = std::clamp((double)peakGpuPct, 86.0, 99.0);
+            const double gpuRatio = gpuTrusted ? std::clamp((double)gpuPctNow / effPeakGpuPct, 0.50, 1.0) : 1.0;
+            const double tGpuEstMs = periodMs * gpuRatio;
+            const bool haveAdaptTiming = isAdaptK && (adaptSubDtMs >= 1.5 && adaptSubDtMs <= 25.0);
+            const double burstDurMs = haveAdaptTiming ? ((double)effAdaptK * adaptSubDtMs) : 0.0;
+            const bool isFastAdaptK = haveAdaptTiming && (burstDurMs < periodMs - 0.50);
+            const double kBurstExcessMs = haveAdaptTiming ? std::clamp(burstDurMs - tGpuEstMs, 0.0, 6.0) : 0.0;
+
             double effProxyMs = origProxyMs;
             if (isAdaptK && validSample) {
                 const uint64_t tick = ++m_pxyAdaptTick;
-                if (m_pxyAdaptSeenTick[adaptK] == 0 || (tick - m_pxyAdaptSeenTick[adaptK]) > 60ULL) {
-                    m_pxyAdaptEmaByK[adaptK] = origProxyMs;
+                if (m_pxyAdaptSeenTick[effAdaptK] == 0 || (tick - m_pxyAdaptSeenTick[effAdaptK]) > 60ULL) {
+                    m_pxyAdaptEmaByK[effAdaptK] = origProxyMs;
                 } else {
-                    m_pxyAdaptEmaByK[adaptK] = m_pxyAdaptEmaByK[adaptK] * 0.85 + origProxyMs * 0.15;
+                    m_pxyAdaptEmaByK[effAdaptK] = m_pxyAdaptEmaByK[effAdaptK] * 0.85 + origProxyMs * 0.15;
                 }
-                m_pxyAdaptSeenTick[adaptK] = tick;
+                m_pxyAdaptSeenTick[effAdaptK] = tick;
 
-                double weightedSumK = 0.0;
-                double weightTotal  = 0.0;
-                int activeKCount = 0;
-                for (int k = 2; k <= 6; ++k) {
-                    if (m_pxyAdaptSeenTick[k] != 0) {
-                        const uint64_t age = tick - m_pxyAdaptSeenTick[k];
-                        if (age <= 24ULL) {
-                            const double w = (double)(25ULL - age) / 25.0;
-                            weightedSumK += m_pxyAdaptEmaByK[k] * w;
-                            weightTotal  += w;
+                if (haveAdaptTiming) {
+                    effProxyMs = std::clamp(origProxyMs - kBurstExcessMs, 0.0, 45.0);
+                } else {
+                    double minActiveK = 1e9;
+                    int activeKCount = 0;
+                    for (int k = 2; k <= 6; ++k) {
+                        if (m_pxyAdaptSeenTick[k] != 0 && (tick - m_pxyAdaptSeenTick[k]) <= 24ULL) {
+                            if (m_pxyAdaptEmaByK[k] < minActiveK) minActiveK = m_pxyAdaptEmaByK[k];
                             activeKCount++;
                         }
                     }
-                }
-                if (activeKCount >= 2 && weightTotal > 0.0) {
-                    const double meanActiveK = weightedSumK / weightTotal;
-                    const double kDeltaMs = std::clamp(m_pxyAdaptEmaByK[adaptK] - meanActiveK, -1.50, 1.50);
-                    effProxyMs = std::clamp(origProxyMs - kDeltaMs, 0.0, 45.0);
+                    if (activeKCount >= 2 && minActiveK < 1e8) {
+                        const double kSurplusMs = std::clamp(m_pxyAdaptEmaByK[effAdaptK] - minActiveK, 0.0, 5.50);
+                        effProxyMs = std::clamp(origProxyMs - kSurplusMs, 0.0, 45.0);
+                    }
                 }
             }
 
             if (curMode == QC_MODE_CONSERVATIVE) {
-                // Active across 2x-6x (where baseline pxy is often 2.2-4.1ms) while capping sleep fraction
-                // tightly so GPU% and 1% Low stay virtually identical to Off.
-                targetPxyMs = std::clamp(2.10 + 0.75 * m_pxyEmaCpuJitMs, 2.10, 4.00);
+                // Active across 2x-6x while capping sleep fraction tightly so GPU% and 1% Low stay identical to Off.
+                targetPxyMs = twoThreadReflex
+                    ? std::clamp(2.10 + 0.50 * m_pxyEmaCpuJitMs, 2.10, 2.90)
+                    : std::clamp(2.10 + 0.75 * m_pxyEmaCpuJitMs, 2.10, 4.00);
                 autoEffectiveProfile.store(QC_MODE_CONSERVATIVE, std::memory_order_relaxed);
             } else if (curMode == QC_MODE_AGGRESSIVE) {
-                targetPxyMs = std::clamp(1.20 + 0.60 * m_pxyEmaCpuJitMs, 1.20, 3.20);
+                targetPxyMs = twoThreadReflex
+                    ? std::clamp(1.20 + 0.40 * m_pxyEmaCpuJitMs, 1.20, 2.10)
+                    : std::clamp(1.20 + 0.60 * m_pxyEmaCpuJitMs, 1.20, 3.20);
                 autoEffectiveProfile.store(QC_MODE_AGGRESSIVE, std::memory_order_relaxed);
             } else {
                 // QC_MODE_AUTO: starts at 2.20ms, gently tightens toward 1.75ms after 24 healthy GPU-bound frames,
-                // immediately relaxes up to 3.50ms on any underflow or GPU starvation!
-                const bool autoUnderflow = isAdaptK ? (origProxyMs < 0.50 || m_pxyUnderflowStreak >= 2) : (origProxyMs < 1.00);
+                // immediately relaxes up to 3.50ms on any real underflow or GPU starvation (never on healthy Fast-K!).
+                const bool fastKHealthy = isFastAdaptK && (!gpuTrusted || (double)gpuPctNow >= effPeakGpuPct - 5.0);
+                const bool autoUnderflow = fastKHealthy ? false
+                    : (isAdaptK ? (origProxyMs < 0.50 || m_pxyUnderflowStreak >= 2) : (origProxyMs < 1.00));
                 if (!validSample) {
                     m_pxyAutoTightenScore = 0;
                 } else if (autoUnderflow || gpuStarving) {
@@ -705,7 +985,9 @@ public:
                         m_pxyAutoBaseMs = std::max(1.75, m_pxyAutoBaseMs - 0.025);
                     }
                 }
-                targetPxyMs = std::clamp(m_pxyAutoBaseMs + 0.85 * m_pxyEmaCpuJitMs, 1.75, 4.50);
+                targetPxyMs = twoThreadReflex
+                    ? std::clamp(m_pxyAutoBaseMs + 0.50 * m_pxyEmaCpuJitMs, 1.75, 3.20)
+                    : std::clamp(m_pxyAutoBaseMs + 0.85 * m_pxyEmaCpuJitMs, 1.75, 4.50);
                 autoEffectiveProfile.store((m_pxyAutoTightenScore >= 24) ? QC_MODE_AGGRESSIVE : QC_MODE_CONSERVATIVE,
                                            std::memory_order_relaxed);
             }
@@ -714,10 +996,118 @@ public:
 
             // Asymmetric slew-rate PI update (decay cleanly on loading/PSO stall outliers > 45ms!)
             if (!validSample) {
-                // Major stall / loading screen -> decay sleep so post-load frames never stall on stale sleep
+                // Major stall / loading screen: only full-reset on genuine loading pauses (>150ms);
+                // preserve phase offset across brief 45..150ms traversal hitches so Present never spikes!
                 m_pxyStableFrames = 0;
                 m_pxyUnderflowStreak = 0;
-                m_pxySleepMs = (baseDtMs > 80.0 || origProxyMs > 80.0) ? 0.0 : (m_pxySleepMs * 0.50);
+                m_reflexEmaPxyMs = 0.0;
+                m_reflexEmaErrMs = 0.0;
+                m_reflexEmaErrInit = false;
+                m_reflexHighPxyStreak.store(0u, std::memory_order_relaxed);
+                const bool realPause = (baseDtMs > 150.0 || origProxyMs > 150.0);
+                m_pxySleepMs = realPause ? 0.0 : (m_pxySleepMs * 0.80);
+                m_phaseOffsetMs = realPause ? 0.0 : (m_phaseOffsetMs * 0.85);
+                m_reflexPhaseOffsetMs.store((float)m_phaseOffsetMs, std::memory_order_release);
+            } else if (twoThreadReflex) {
+                // 2-Thread Pipelined Engine (Game Thread ReflexSleep + Render Thread Present):
+                // Continuous Frame-Anchored Phase Controller (0-discontinuity across offset == 0!):
+                //   offset >= 0: wait for Present(wantSeq), wake at t_exit(wantSeq) + offset
+                //   offset <  0: ensure Present(wantSeq-1) done, wake at min(t_exit(wantSeq-1) + T + offset, t_exit(wantSeq))
+                //   Both branches advance anchorSeq -> wantSeq so crossing 0.0 is 100% continuous!
+                //   Extra queue-depth trimmer drains any +1 buffered frame in a single step when high-pxy persists.
+                if (m_pxyStableFrames < 30) m_pxyStableFrames++;
+                m_reflexPeriodEstMs.store((float)periodMs, std::memory_order_relaxed);
+
+                const double targetPxyForK = targetPxyMs + kBurstExcessMs;
+                const double instErrMs     = origProxyMs - targetPxyForK;
+                const double minOff = -std::min(periodMs * 0.45, 7.0);
+                const double maxOff = std::clamp(periodMs * 0.72, 0.0, 22.0);
+                const double cpuEstMs = (m_pxyEmaCpuMs >= 0.5) ? m_pxyEmaCpuMs : 4.0;
+                const double fastKFloorOff = std::clamp(tGpuEstMs - cpuEstMs - targetPxyMs - 0.50, minOff, maxOff);
+
+                if (m_reflexTrimAck.exchange(false, std::memory_order_acq_rel)) {
+                    // Game Thread just trimmed +1 extra buffered frame; reset offset to 0.0 cleanly
+                    m_phaseOffsetMs = std::min(m_phaseOffsetMs, 0.0);
+                    m_reflexEmaErrMs = instErrMs;
+                    m_reflexEmaErrInit = true;
+                }
+
+                if (origProxyMs > targetPxyForK + 3.5) {
+                    const uint32_t s = m_reflexHighPxyStreak.load(std::memory_order_relaxed);
+                    if (s < 30u) m_reflexHighPxyStreak.store(s + 1u, std::memory_order_release);
+                } else {
+                    m_reflexHighPxyStreak.store(0u, std::memory_order_release);
+                }
+
+                if (isFastAdaptK && origProxyMs <= targetPxyMs + 2.0) {
+                    // Fast-K (e.g. K=2 @ 8.64ms while T_gpu = 11.8ms): Presenter drains faster than GPU,
+                    // so origProxyMs ~0.3ms is NORMAL and NOT underflow! Do NOT pollute m_reflexEmaErrMs
+                    // or collapse m_phaseOffsetMs negative (which caused 9-10ms Present spikes on the next K=3!).
+                    // Only gently release offset if GPU genuinely has spare room AND offset is above GPU-safe floor.
+                    m_pxyUnderflowStreak = 0;
+                    const bool fastKHasGpuRoom = gpuTrusted && ((double)gpuPctNow < effPeakGpuPct - 5.0);
+                    if (origProxyMs < 0.70 && fastKHasGpuRoom && m_phaseOffsetMs > fastKFloorOff) {
+                        m_phaseOffsetMs = std::max(fastKFloorOff, m_phaseOffsetMs - 0.25);
+                    }
+                } else {
+                    // Pacing-K (or Fixed 2x-6x, or Fast-K with genuine high Present backlog!):
+                    if (!isFastAdaptK && origProxyMs < 0.45) {
+                        if (m_pxyUnderflowStreak < 10) m_pxyUnderflowStreak++;
+                    } else {
+                        m_pxyUnderflowStreak = 0;
+                    }
+
+                    if (!m_reflexEmaErrInit) {
+                        m_reflexEmaErrMs = instErrMs;
+                        m_reflexEmaErrInit = true;
+                    } else {
+                        m_reflexEmaErrMs = m_reflexEmaErrMs * 0.60 + instErrMs * 0.40;
+                    }
+
+                    const double emaErrMs = m_reflexEmaErrMs;
+                    // D3DKMT GPU% updates every ~200ms (~15 frames): require BOTH genuine GPU drop (<78%)
+                    // AND drained queue (origProxyMs < 1.0ms) with gentle -0.25ms step so stale samples never collapse off.
+                    const bool realGpuStarve = gpuTrusted && (gpuPctNow < 78.0f) && (origProxyMs < 1.0);
+                    const bool gpuVeryLow    = gpuTrusted && (gpuPctNow < 70.0f);
+                    if (realGpuStarve) {
+                        if (m_phaseOffsetMs > -0.5) starveCount.fetch_add(1, std::memory_order_relaxed);
+                        m_phaseOffsetMs -= 0.25;
+                    } else if (m_pxyUnderflowStreak >= 2) {
+                        starveCount.fetch_add(1, std::memory_order_relaxed);
+                        m_phaseOffsetMs -= 0.50;
+                    } else if (!isAdaptK && origProxyMs < 0.50) {
+                        starveCount.fetch_add(1, std::memory_order_relaxed);
+                        m_phaseOffsetMs -= std::max(0.45, (targetPxyMs - origProxyMs) * 0.45);
+                    } else if (emaErrMs < -0.25) {
+                        m_phaseOffsetMs += std::max(emaErrMs * 0.25, -0.75);
+                    } else if (instErrMs < -0.60 && !isAdaptK) {
+                        m_phaseOffsetMs += std::max(instErrMs * 0.30, -0.75);
+                    } else if (emaErrMs > 0.25 && !gpuVeryLow) {
+                        const bool bigBacklog = (emaErrMs > 3.0 && origProxyMs > targetPxyForK + 2.5);
+                        const double maxStep = bigBacklog ? 1.80
+                                             : ((curMode == QC_MODE_AGGRESSIVE) ? 0.80
+                                                : ((curMode == QC_MODE_AUTO) ? 0.65 : 0.55));
+                        const double gain = bigBacklog ? 0.38 : 0.22;
+                        m_phaseOffsetMs += std::min(emaErrMs * gain, maxStep);
+                    }
+                }
+
+                m_phaseOffsetMs = std::clamp(m_phaseOffsetMs, minOff, maxOff);
+                m_reflexPhaseOffsetMs.store((float)m_phaseOffsetMs, std::memory_order_release);
+                m_pxySleepMs = std::max(0.0, m_phaseOffsetMs);
+
+                // Compact diagnostic trace (two steady windows + up to 15 high-pxy events)
+                const uint32_t tf = ++m_reflexTraceFrame;
+                const bool wantSteadyTrace = (tf >= 300u && tf < 320u) || (tf >= 900u && tf < 915u);
+                const bool wantSpikeTrace  = (tf >= 60u && (origProxyMs > 8.0 || origProxyMs > targetPxyForK + 3.5) && m_reflexSpikeTraces < 15u);
+                if ((wantSteadyTrace || wantSpikeTrace) && m_log) {
+                    if (wantSpikeTrace && !wantSteadyTrace) m_reflexSpikeTraces++;
+                    m_log("[RDNA-MLFG] [QC-TRACE] f=%u K=%d/%d fast=%d dt=%.2f pxy=%.2f tK=%.2f err=%.2f off=%.2f slp=%.2f T=%.2f tGpu=%.2f cpu=%.2f gpu=%.0f%% st=%d\n",
+                          tf, adaptK, effAdaptK, isFastAdaptK ? 1 : 0, baseDtMs, origProxyMs, targetPxyForK,
+                          m_reflexEmaErrMs, m_phaseOffsetMs, liveSleepMs.load(std::memory_order_relaxed),
+                          periodMs, tGpuEstMs, m_pxyEmaCpuMs, gpuPctNow,
+                          m_lastReflexBranch.load(std::memory_order_relaxed));
+                }
             } else {
                 if (m_pxyStableFrames < 30) m_pxyStableFrames++;
                 const bool warmupDone = (curMode != QC_MODE_AUTO) || (m_pxyStableFrames >= 6);
@@ -766,14 +1156,30 @@ public:
                     ? baseDtMs : (origProxyMs + m_pxyEmaCpuMs + m_pxySleepMs);
                 const double estPeriodMs = (m_pxyEmaPeriodMs >= 3.0)
                     ? std::min(rawPeriodMs, m_pxyEmaPeriodMs) : rawPeriodMs;
-                const double capFrac = (curMode == QC_MODE_AGGRESSIVE) ? 0.80
-                                     : ((curMode == QC_MODE_AUTO) ? 0.62 : 0.54);
+                // Physical maximum drainable queue per frame is (estPeriodMs - targetPxyMs).
+                // Applying capFrac to maxDrainMs (instead of estPeriodMs * capFrac - targetPxyMs)
+                // avoids double-subtracting targetPxyMs so pipelined engines can always drain
+                // Present backlog down to targetPxyMs without hitting an artificial ceiling.
+                const double capFrac = (curMode == QC_MODE_AGGRESSIVE) ? 0.96
+                                     : ((curMode == QC_MODE_AUTO) ? 0.92 : 0.84);
                 const double capAbs  = (curMode == QC_MODE_AGGRESSIVE) ? 35.0 : 28.0;
-                const double maxSleepMs = std::clamp(estPeriodMs * capFrac - targetPxyMs, 0.0, capAbs);
+                const double maxDrainMs = std::max(0.0, estPeriodMs - targetPxyMs);
+                const double maxSleepMs = std::clamp(maxDrainMs * capFrac, 0.0, capAbs);
                 m_pxySleepMs = std::clamp(m_pxySleepMs, 0.0, maxSleepMs);
             }
 
             liveActive.store(true, std::memory_order_release);
+            if (useReflexPath) {
+                // Pre-Input Reflex Mode: publish closed-loop target sleep to onReflexSleepTick() and spend 0.0ms in Present!
+                m_pendingReflexPxySleepMs.store((float)m_pxySleepMs, std::memory_order_release);
+                if (!m_reflexLogged.exchange(true, std::memory_order_relaxed) && m_log) {
+                    m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Pre-Input Reflex Sync ACTIVE (mode=%s targetPxy=%.2fms overrideOpti=%d)\n",
+                          queueCutModeName(curMode), targetPxyMs, reflexOverridingOpti.load(std::memory_order_relaxed) ? 1 : 0);
+                }
+                return;
+            }
+
+            m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
             if (!m_pxyLogged.exchange(true, std::memory_order_relaxed) && m_log) {
                 m_log("[RDNA-MLFG] NoExcuse-QC (QueueCut): Post-Present Pxy-Shift ACTIVE (FFX-SC AL2=OFF; mode=%s targetPxy=%.2fms)\n",
                       queueCutModeName(curMode), targetPxyMs);
@@ -787,15 +1193,19 @@ public:
                 QueryPerformanceCounter(&t1);
                 const double actualMs = (double)(t1.QuadPart - t0.QuadPart) / qpcMs;
                 liveSleepMs.store((float)actualMs, std::memory_order_relaxed);
+                const float prevEma = liveEmaSleepMs.load(std::memory_order_relaxed);
+                liveEmaSleepMs.store(prevEma * 0.80f + (float)actualMs * 0.20f, std::memory_order_relaxed);
                 pxyShiftCount.fetch_add(1, std::memory_order_relaxed);
             } else {
                 liveSleepMs.store(0.0f, std::memory_order_relaxed);
+                liveEmaSleepMs.store(liveEmaSleepMs.load(std::memory_order_relaxed) * 0.80f, std::memory_order_relaxed);
             }
             return;
         }
 
-        // FG=OFF path: reset Pxy state; if AL2 is NOT active, run GPU-fence controller here
+        // FG=OFF path: reset Pxy state; if AL2/real Reflex NOT active, run GPU-fence controller (or defer to Reflex Sleep)
         m_pxySleepMs = 0.0;
+        m_pendingReflexPxySleepMs.store(0.0f, std::memory_order_release);
         m_pxyStableFrames = 0;
         clearAdaptPxyState();
         if (gameAl2Enabled.load(std::memory_order_acquire) || yieldedToNativeAl2.load(std::memory_order_acquire)) {
@@ -804,7 +1214,18 @@ public:
             activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
             return;
         }
+        if (realNvidiaReflexActive.load(std::memory_order_acquire) || yieldedToRealReflex.load(std::memory_order_acquire)) {
+            liveActive.store(false, std::memory_order_release);
+            liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            activePath.store(QC_PATH_NATIVE_REFLEX, std::memory_order_release);
+            return;
+        }
         if (gameQueue && vrrWaitMs < 0.5f) {
+            if (reflexEnabledCfg.load(std::memory_order_acquire) && reflexLive.load(std::memory_order_acquire)) {
+                activePath.store(QC_PATH_REFLEX, std::memory_order_release);
+                liveActive.store(true, std::memory_order_release);
+                return; // Executed at pre-input Reflex Sleep instead of Present exit!
+            }
             activePath.store(QC_PATH_FENCE, std::memory_order_release);
             liveActive.store(true, std::memory_order_release);
             onGameInputTick();
@@ -814,25 +1235,45 @@ public:
         }
     }
 
-    // Post-Present GPU-Fence tick for Direct-SC games without Anti-Lag 2
+    // Post-Present GPU-Fence tick for Direct-SC games without Anti-Lag 2 / real Reflex
     void onPostDirectPresent(float vrrWaitMs) {
+        LARGE_INTEGER tExitNow{};
+        QueryPerformanceCounter(&tExitNow);
+        m_lastPresentExitQpc.store(tExitNow.QuadPart, std::memory_order_release);
+        m_presentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        m_presentFrameSeq.fetch_add(1, std::memory_order_acq_rel);
+        if (m_presentExitEvt) SetEvent(m_presentExitEvt);
+        tickReflexActivityTimeout();
+
         const int curMode = mode.load(std::memory_order_acquire);
         if (curMode == QC_MODE_OFF) {
             liveActive.store(false, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            liveEmaSleepMs.store(0.0f, std::memory_order_relaxed);
             activePath.store(QC_PATH_NONE, std::memory_order_release);
             return;
         }
-        // Zero-Conflict Rule: whenever Anti-Lag 2 is active, NEVER run QueueCut on Direct-SC either!
+        // Zero-Conflict Rule: whenever Anti-Lag 2 or real NVIDIA Reflex is active, NEVER run QueueCut on Direct-SC!
         if (gameAl2Enabled.load(std::memory_order_acquire) || yieldedToNativeAl2.load(std::memory_order_acquire)) {
             liveActive.store(false, std::memory_order_release);
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
             activePath.store(QC_PATH_NATIVE_AL2, std::memory_order_release);
             return;
         }
+        if (realNvidiaReflexActive.load(std::memory_order_acquire) || yieldedToRealReflex.load(std::memory_order_acquire)) {
+            liveActive.store(false, std::memory_order_release);
+            liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            activePath.store(QC_PATH_NATIVE_REFLEX, std::memory_order_release);
+            return;
+        }
         if (vrrWaitMs >= 0.5f) {
             liveSleepMs.store(0.0f, std::memory_order_relaxed);
             return;
+        }
+        if (reflexEnabledCfg.load(std::memory_order_acquire) && reflexLive.load(std::memory_order_acquire)) {
+            activePath.store(QC_PATH_REFLEX, std::memory_order_release);
+            liveActive.store(true, std::memory_order_release);
+            return; // Executed at pre-input Reflex Sleep instead of Present exit!
         }
         activePath.store(QC_PATH_FENCE, std::memory_order_release);
         liveActive.store(true, std::memory_order_release);
@@ -974,7 +1415,9 @@ private:
     std::atomic<bool>     m_lastAllowAsync{false};
     std::atomic<bool>     m_isDirectSc{false};
     std::atomic<bool>     m_yieldLogged{false};
+    std::atomic<bool>     m_nvYieldLogged{false};
     std::atomic<bool>     m_pxyLogged{false};
+    std::atomic<bool>     m_reflexLogged{false};
     std::atomic<bool>     m_al2PrivDataActive{false};
     std::atomic<bool>     m_hookAl2Enabled{false};
     std::atomic<bool>     m_sawExplicitAl2V1{false};
@@ -984,6 +1427,42 @@ private:
     std::atomic<float>    m_lastMlfgGpuMs{0.0f};
     std::atomic<float>    m_lastOrigProxyMs{0.0f};
     std::atomic<float>    m_lastG0ExcessLagMs{0.0f};
+
+    // Reflex / PCL hook bridge & per-frame synchronization state
+    ReflexHookManager     m_reflexHooks;
+    std::atomic<bool>     m_optiHosted{false};
+    std::atomic<int>      m_optiLlOutput{kOptiLlAuto};
+    std::atomic<float>    m_optiFpsLimit{0.0f};
+    std::atomic<bool>     m_isNvidiaGpu{false};
+    std::atomic<bool>     m_realNvLowLatencyFlag{false};
+    std::atomic<bool>     m_optiRealNvReflex{false};
+    std::atomic<bool>     m_reflexObserved{false};
+    std::atomic<uint64_t> m_lastReflexTickMs{0};
+    std::atomic<uint64_t> m_lastReflexSleepCallMs{0};
+    std::atomic<uint32_t> m_reflexSilentFrames{0};
+    std::atomic<uint32_t> m_reflexMinIntervalUs{0};
+    std::atomic<uint64_t> m_presentFrameSeq{0};
+    std::atomic<uint64_t> m_lastReflexConsumedSeq{UINT64_MAX};
+    std::atomic<float>    m_pendingReflexPxySleepMs{0.0f};
+    std::atomic<float>    m_accumReflexSleepMs{0.0f};
+    std::atomic<uint32_t> m_presentTid{0};
+    std::atomic<uint32_t> m_reflexTid{0};
+    std::atomic<int64_t>  m_lastPresentExitQpc{0};
+    std::atomic<float>    m_reflexPhaseOffsetMs{0.0f};
+    std::atomic<float>    m_reflexPeriodEstMs{0.0f};
+    std::atomic<uint32_t> m_reflexHighPxyStreak{0};
+    std::atomic<bool>     m_reflexTrimAck{false};
+    std::atomic<bool>     m_shuttingDown{false};
+    std::atomic<int>      m_lastReflexBranch{0};
+    HANDLE                m_presentExitEvt = nullptr;
+    double                m_phaseOffsetMs = 0.0;
+    double                m_reflexEmaPxyMs = 0.0;
+    double                m_reflexEmaErrMs = 0.0;
+    bool                  m_reflexEmaErrInit = false;
+    int64_t               m_reflexPrevWakeQpc = 0;
+    uint64_t              m_reflexAnchorSeq = 0;
+    uint32_t              m_reflexTraceFrame = 0;
+    uint32_t              m_reflexSpikeTraces = 0;
 
     // Watcher-updated hardware GPU completion metrics (atomic for lock-free reads on input thread)
     std::atomic<float>    m_hwGpuPeriodMs{0.0f};
@@ -1008,6 +1487,7 @@ private:
     int                   m_pxyLastMult = 0;
     double                m_pxyAdaptEmaByK[7]{};
     uint64_t              m_pxyAdaptSeenTick[7]{};
+    int                   m_pxyAdaptKDelay[2]{};
     uint64_t              m_pxyAdaptTick = 0;
 
     void clearAdaptPxyState() {
@@ -1015,6 +1495,8 @@ private:
             m_pxyAdaptEmaByK[k] = 0.0;
             m_pxyAdaptSeenTick[k] = 0;
         }
+        m_pxyAdaptKDelay[0] = 0;
+        m_pxyAdaptKDelay[1] = 0;
         m_pxyAdaptTick = 0;
     }
 
@@ -1035,6 +1517,379 @@ private:
             m_lastFgActive.load(std::memory_order_acquire),
             m_lastAllowAsync.load(std::memory_order_acquire),
             m_isDirectSc.load(std::memory_order_acquire));
+    }
+
+    void updateRealNvidiaReflexState() {
+        const bool realNv = m_realNvLowLatencyFlag.load(std::memory_order_acquire) ||
+                            m_optiRealNvReflex.load(std::memory_order_acquire);
+        const bool prev = realNvidiaReflexActive.exchange(realNv, std::memory_order_acq_rel);
+        if (!realNv && prev) {
+            m_nvYieldLogged.store(false, std::memory_order_relaxed);
+        }
+        if (prev != realNv) {
+            setPipelineContext(
+                m_lastFgActive.load(std::memory_order_acquire),
+                m_lastAllowAsync.load(std::memory_order_acquire),
+                m_isDirectSc.load(std::memory_order_acquire));
+        }
+    }
+
+    bool shouldSwallowHostReflexLocked(bool isRealNvidia) const {
+        if (!reflexEnabledCfg.load(std::memory_order_acquire)) return false;
+        if (mode.load(std::memory_order_acquire) == QC_MODE_OFF) return false;
+        if (isRealNvidia || realNvidiaReflexActive.load(std::memory_order_acquire)) return false;
+        if (!m_optiHosted.load(std::memory_order_acquire)) return false;
+        // Under OptiScaler fakenvapi:
+        //   - LowLatencyOutput == 7 (FPS Limiter): call origSleep() and subtract hostSleepMs (keeps FramerateLimit native)
+        //   - LowLatencyOutput == 6 (NVIDIA Reflex): never swallow real NVIDIA Reflex
+        //   - LowLatencyOutput == auto / 3 (AL2) / 2,8 (LatencyFleX) / 4 (XeLL): cleanly take over & swallow origSleep()!
+        const int llOut = m_optiLlOutput.load(std::memory_order_acquire);
+        if (llOut == kOptiLlFpsLimiter || llOut == kOptiLlNvidiaReflex) return false;
+        return true;
+    }
+
+    void executeReflexQueueCutSleep(double hostSleepMs, bool swallowed, bool fromMarkerFallback) {
+        if (!reflexEnabledCfg.load(std::memory_order_acquire)) return;
+        const int curMode = mode.load(std::memory_order_acquire);
+        if (curMode == QC_MODE_OFF) return;
+        if (realNvidiaReflexActive.load(std::memory_order_acquire) ||
+            (!reflexOverridingOpti.load(std::memory_order_acquire) && gameAl2Enabled.load(std::memory_order_acquire))) {
+            return;
+        }
+
+        // Deduplication:
+        // - Nested Streamline -> NVAPI calls are already suppressed via tls_sleepDepth.
+        // - On single-thread engines, deduplicate by m_presentFrameSeq so duplicate Sleep calls
+        //   before Present cannot double-sleep.
+        // - On 2-thread engines (Game Thread != Render Thread), Frame N+1 legitimately calls
+        //   ReflexSleep right after Simulation(N) finishes BEFORE Present(N) exits (same m_presentFrameSeq!),
+        //   so only suppress back-to-back duplicate calls within <0.25ms!
+        m_reflexTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        const bool sepThread = isReflexSeparateThread();
+        const double qpcMs = (double)m_qpcFreq.QuadPart / 1000.0;
+        LARGE_INTEGER tEnterSlp{};
+        QueryPerformanceCounter(&tEnterSlp);
+        if (sepThread) {
+            if (m_reflexPrevWakeQpc > 0 && tEnterSlp.QuadPart > m_reflexPrevWakeQpc) {
+                const double sincePrevWakeMs = (double)(tEnterSlp.QuadPart - m_reflexPrevWakeQpc) / qpcMs;
+                if (sincePrevWakeMs < 0.25) return;
+            }
+        } else {
+            const uint64_t curSeq = m_presentFrameSeq.load(std::memory_order_acquire);
+            const uint64_t prevSeq = m_lastReflexConsumedSeq.exchange(curSeq, std::memory_order_acq_rel);
+            if (prevSeq == curSeq && curSeq > 0ULL) {
+                return;
+            }
+        }
+
+        liveHostSleepMs.store((float)hostSleepMs, std::memory_order_relaxed);
+        const bool fgNow     = m_lastFgActive.load(std::memory_order_acquire);
+        const bool directNow = m_isDirectSc.load(std::memory_order_acquire);
+        const float vrrNow   = m_lastVrrWaitMs.load(std::memory_order_relaxed);
+
+        // Compute optional FPS cap period when swallowing OptiScaler's Sleep (honors OptiScaler FramerateLimit & SetSleepMode.minimumIntervalUs)
+        double capPeriodMs = 0.0;
+        if (swallowed) {
+            const float optiLim = m_optiFpsLimit.load(std::memory_order_relaxed);
+            if (optiLim >= 15.0f && optiLim <= 1000.0f) {
+                capPeriodMs = std::max(capPeriodMs, 1000.0 / (double)optiLim);
+            }
+            const uint32_t minUs = m_reflexMinIntervalUs.load(std::memory_order_relaxed);
+            if (minUs >= 1000u && minUs <= 100000u) {
+                capPeriodMs = std::max(capPeriodMs, (double)minUs / 1000.0);
+            }
+        }
+
+        if (fgNow && !directNow) {
+            const LARGE_INTEGER t0 = tEnterSlp;
+            int64_t targetQpc = t0.QuadPart;
+            bool capDominated = false;
+            bool didWaitForPresent = false;
+            uint64_t earlyBreakSeq = 0ULL;
+
+            const bool useFrameAnchored = sepThread && (vrrNow < 0.5f) &&
+                                          (m_presentExitEvt != nullptr) &&
+                                          !m_shuttingDown.load(std::memory_order_acquire);
+            if (useFrameAnchored) {
+                const double offsetMs = (double)m_reflexPhaseOffsetMs.load(std::memory_order_acquire);
+                const float  rawPer   = m_reflexPeriodEstMs.load(std::memory_order_relaxed);
+                const double periodEstMs = (rawPer >= 3.0f && rawPer <= 80.0f) ? (double)rawPer : 12.5;
+                uint64_t curSeq = m_presentFrameSeq.load(std::memory_order_acquire);
+                if (m_reflexAnchorSeq == 0ULL || curSeq > m_reflexAnchorSeq + 3ULL) {
+                    m_reflexAnchorSeq = curSeq;
+                }
+                uint64_t wantSeq = m_reflexAnchorSeq + 1ULL;
+                const double maxWaitMs = std::clamp(periodEstMs * 1.65, 12.0, 35.0);
+
+                // Extra-frame queue-depth trimmer: if Present(wantSeq) already completed BEFORE
+                // Game Thread arrived AND high-pxy persisted >=3 frames, wait 1 extra Present
+                // to drain the +1 buffered frame cleanly in a single step!
+                if (curSeq >= wantSeq && offsetMs >= 0.0 &&
+                    m_reflexHighPxyStreak.load(std::memory_order_acquire) >= 3u) {
+                    wantSeq = curSeq + 1ULL;
+                    m_reflexHighPxyStreak.store(0u, std::memory_order_release);
+                    m_reflexTrimAck.store(true, std::memory_order_release);
+                }
+
+                auto waitUntilSeq = [&](uint64_t reqSeq) -> bool {
+                    curSeq = m_presentFrameSeq.load(std::memory_order_acquire);
+                    while (curSeq < reqSeq && !m_shuttingDown.load(std::memory_order_acquire)) {
+                        LARGE_INTEGER tw{};
+                        QueryPerformanceCounter(&tw);
+                        const double waitedMs = (double)(tw.QuadPart - t0.QuadPart) / qpcMs;
+                        if (waitedMs >= maxWaitMs) return false;
+                        const DWORD remMs = std::max<DWORD>(1u, (DWORD)std::ceil(maxWaitMs - waitedMs));
+                        WaitForSingleObject(m_presentExitEvt, remMs);
+                        curSeq = m_presentFrameSeq.load(std::memory_order_acquire);
+                    }
+                    return (curSeq >= reqSeq);
+                };
+
+                if (offsetMs >= 0.0) {
+                    const bool ok = waitUntilSeq(wantSeq);
+                    LARGE_INTEGER tAfterW{};
+                    QueryPerformanceCounter(&tAfterW);
+                    didWaitForPresent = (tAfterW.QuadPart > t0.QuadPart + (int64_t)(0.15 * qpcMs));
+                    if (ok) {
+                        const int64_t tExit = m_lastPresentExitQpc.load(std::memory_order_acquire);
+                        const int64_t maxQpc = tAfterW.QuadPart + (int64_t)(30.0 * qpcMs);
+                        targetQpc = (tExit > 0)
+                            ? std::min(tExit + (int64_t)(offsetMs * qpcMs), maxQpc)
+                            : tAfterW.QuadPart;
+                        m_reflexAnchorSeq = (curSeq > wantSeq) ? curSeq : wantSeq;
+                        m_lastReflexBranch.store(didWaitForPresent ? 1 : 2, std::memory_order_relaxed);
+                    } else {
+                        targetQpc = tAfterW.QuadPart;
+                        m_reflexAnchorSeq = curSeq;
+                        m_lastReflexBranch.store(9, std::memory_order_relaxed);
+                    }
+                } else {
+                    // Negative offset (Game overlaps Render): ensure Present(wantSeq-1) completed
+                    // so Game Thread can NEVER run >1 frame ahead, then sleep to t_exit(wantSeq-1) + (T + offset),
+                    // waking IMMEDIATELY if Present(wantSeq) finishes early (e.g. Adaptive K=2 burst)!
+                    const uint64_t prevReqSeq = (wantSeq > 0ULL) ? (wantSeq - 1ULL) : 0ULL;
+                    const bool prevOk = (prevReqSeq == 0ULL) ? true : waitUntilSeq(prevReqSeq);
+                    LARGE_INTEGER tAfterW{};
+                    QueryPerformanceCounter(&tAfterW);
+                    didWaitForPresent = (tAfterW.QuadPart > t0.QuadPart + (int64_t)(0.15 * qpcMs));
+                    if (prevOk && curSeq < wantSeq) {
+                        const int64_t tExitPrev = m_lastPresentExitQpc.load(std::memory_order_acquire);
+                        const double earlyOffMs = std::max(0.0, periodEstMs + offsetMs);
+                        if (tExitPrev > 0 && earlyOffMs > 0.15) {
+                            const int64_t candQpc = tExitPrev + (int64_t)(earlyOffMs * qpcMs);
+                            const int64_t maxQpc  = tAfterW.QuadPart + (int64_t)(30.0 * qpcMs);
+                            targetQpc = (candQpc > tAfterW.QuadPart) ? std::min(candQpc, maxQpc) : tAfterW.QuadPart;
+                        } else {
+                            targetQpc = tAfterW.QuadPart;
+                        }
+                        earlyBreakSeq = wantSeq;
+                        m_reflexAnchorSeq = wantSeq;
+                        m_lastReflexBranch.store(-1, std::memory_order_relaxed);
+                    } else {
+                        targetQpc = tAfterW.QuadPart;
+                        m_reflexAnchorSeq = (curSeq >= wantSeq) ? curSeq : wantSeq;
+                        m_lastReflexBranch.store(-2, std::memory_order_relaxed);
+                    }
+                }
+            } else {
+                // Single-thread engine (or VRR cap active): execute closed-loop Pxy duration sleep
+                const double targetPxySleepMs = (vrrNow >= 0.5f) ? 0.0 : (double)m_pendingReflexPxySleepMs.load(std::memory_order_acquire);
+                const double remSleepMs = (hostSleepMs >= 0.5) ? std::max(0.0, targetPxySleepMs - hostSleepMs) : targetPxySleepMs;
+                targetQpc = t0.QuadPart + (int64_t)(remSleepMs * qpcMs);
+            }
+
+            if (capPeriodMs > 0.0 && m_reflexPrevWakeQpc > 0) {
+                const int64_t capTargetQpc = m_reflexPrevWakeQpc + (int64_t)(capPeriodMs * qpcMs);
+                const int64_t capMaxQpc    = t0.QuadPart + (int64_t)(100.0 * qpcMs);
+                if (capTargetQpc > targetQpc && capTargetQpc <= capMaxQpc) {
+                    targetQpc = capTargetQpc;
+                    capDominated = true;
+                    earlyBreakSeq = 0ULL;
+                }
+            }
+
+            LARGE_INTEGER tNowPre{};
+            QueryPerformanceCounter(&tNowPre);
+            const double remMsToTarget = (double)(targetQpc - tNowPre.QuadPart) / qpcMs;
+            double actualMs = 0.0;
+            if (remMsToTarget >= 0.20) {
+                if (earlyBreakSeq > 0ULL && m_presentExitEvt) {
+                    // Interruptible hybrid wait: wakes immediately if Present(earlyBreakSeq) finishes early!
+                    for (;;) {
+                        if (m_presentFrameSeq.load(std::memory_order_acquire) >= earlyBreakSeq ||
+                            m_shuttingDown.load(std::memory_order_acquire)) break;
+                        LARGE_INTEGER tCur{};
+                        QueryPerformanceCounter(&tCur);
+                        if (tCur.QuadPart >= targetQpc) break;
+                        const double rem = (double)(targetQpc - tCur.QuadPart) / qpcMs;
+                        if (rem > 2.0) {
+                            const DWORD wMs = std::max<DWORD>(1u, (DWORD)std::floor(rem - 1.5));
+                            WaitForSingleObject(m_presentExitEvt, wMs);
+                        } else {
+                            YieldProcessor();
+                        }
+                    }
+                } else {
+                    hybridSleepUntil(targetQpc, 0ULL);
+                }
+                LARGE_INTEGER t1{};
+                QueryPerformanceCounter(&t1);
+                actualMs = std::max(0.0, (double)(t1.QuadPart - t0.QuadPart) / qpcMs);
+                m_reflexPrevWakeQpc = (capDominated && std::fabs((double)(t1.QuadPart - targetQpc) / qpcMs) <= 1.5)
+                    ? targetQpc : t1.QuadPart;
+                pxyShiftCount.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                actualMs = std::max(0.0, (double)(tNowPre.QuadPart - t0.QuadPart) / qpcMs);
+                m_reflexPrevWakeQpc = tNowPre.QuadPart;
+                if (didWaitForPresent) pxyShiftCount.fetch_add(1, std::memory_order_relaxed);
+            }
+            liveSleepMs.store((float)actualMs, std::memory_order_relaxed);
+            const float prevEmaSlp = liveEmaSleepMs.load(std::memory_order_relaxed);
+            liveEmaSleepMs.store(prevEmaSlp * 0.80f + (float)actualMs * 0.20f, std::memory_order_relaxed);
+            if (actualMs > 0.0) {
+                float curAcc = m_accumReflexSleepMs.load(std::memory_order_relaxed);
+                m_accumReflexSleepMs.store(curAcc + (float)actualMs, std::memory_order_release);
+            }
+            reflexSleepCount.fetch_add(1, std::memory_order_relaxed);
+            if (fromMarkerFallback) reflexMarkerFallbackCount.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            // Direct-SC or FG=OFF: run GPU-fence controller directly at Reflex Sleep!
+            if (vrrNow < 0.5f && hostSleepMs < 0.5) {
+                onGameInputTick();
+                const float slp = liveSleepMs.load(std::memory_order_relaxed);
+                if (slp > 0.0f) {
+                    float curAcc = m_accumReflexSleepMs.load(std::memory_order_relaxed);
+                    m_accumReflexSleepMs.store(curAcc + slp, std::memory_order_release);
+                }
+            } else {
+                liveSleepMs.store(0.0f, std::memory_order_relaxed);
+            }
+            reflexSleepCount.fetch_add(1, std::memory_order_relaxed);
+            if (fromMarkerFallback) reflexMarkerFallbackCount.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    static bool sReflexSleepBegin(void* ctx, bool /*fromStreamline*/, bool isRealNvidia, bool* outRunQueueCut) {
+        auto* self = reinterpret_cast<NoExcuseQC*>(ctx);
+        if (outRunQueueCut) *outRunQueueCut = false;
+        if (!self) return false;
+        const uint64_t nowMs = GetTickCount64();
+        self->m_lastReflexTickMs.store(nowMs, std::memory_order_release);
+        self->m_lastReflexSleepCallMs.store(nowMs, std::memory_order_release);
+        self->m_reflexSilentFrames.store(0u, std::memory_order_relaxed);
+        self->m_reflexObserved.store(true, std::memory_order_release);
+
+        if (!self->reflexEnabledCfg.load(std::memory_order_acquire)) return false;
+        if (isRealNvidia) {
+            if (!self->m_realNvLowLatencyFlag.exchange(true, std::memory_order_acq_rel)) {
+                self->updateRealNvidiaReflexState();
+            }
+            return false;
+        }
+        if (self->mode.load(std::memory_order_acquire) == QC_MODE_OFF) {
+            self->m_reflexHooks.restoreSavedHostSleepMode();
+            self->reflexOverridingOpti.store(false, std::memory_order_release);
+            return false;
+        }
+        if (self->realNvidiaReflexActive.load(std::memory_order_acquire)) {
+            return false;
+        }
+
+        const bool swallow = self->shouldSwallowHostReflexLocked(isRealNvidia);
+        const bool prevOv = self->reflexOverridingOpti.exchange(swallow, std::memory_order_acq_rel);
+        const bool prevLive = self->reflexLive.exchange(true, std::memory_order_acq_rel);
+        if (swallow) {
+            // Taking over OptiScaler fakenvapi: clear stale OptiScaler non-native AL2 PrivateData lock!
+            if (!self->hookInstalled.load(std::memory_order_acquire) &&
+                self->m_al2PrivDataActive.load(std::memory_order_acquire)) {
+                self->m_al2PrivDataActive.store(false, std::memory_order_release);
+                self->syncAl2StateAndContext();
+            }
+        }
+        if (!prevLive || prevOv != swallow) {
+            self->setPipelineContext(
+                self->m_lastFgActive.load(std::memory_order_acquire),
+                self->m_lastAllowAsync.load(std::memory_order_acquire),
+                self->m_isDirectSc.load(std::memory_order_acquire));
+        }
+
+        // Only run QueueCut if NOT yielded to native AMD AL2 (non-OptiScaler)
+        const bool nativeAl2Block = !swallow && self->gameAl2Enabled.load(std::memory_order_acquire);
+        if (outRunQueueCut) *outRunQueueCut = !nativeAl2Block;
+        return swallow;
+    }
+
+    static void sReflexSleepEnd(void* ctx, bool /*fromStreamline*/, bool /*isRealNvidia*/,
+                                double hostSleepMs, bool swallowed, bool runQueueCut) {
+        auto* self = reinterpret_cast<NoExcuseQC*>(ctx);
+        if (!self || !runQueueCut) return;
+        self->executeReflexQueueCutSleep(hostSleepMs, swallowed, false);
+    }
+
+    static bool sReflexNvSetSleepMode(void* ctx, IUnknown* /*pDev*/, const uint8_t* /*rawParams*/, uint32_t /*paramBytes*/,
+                                      bool lowLatencyOn, uint32_t minIntervalUs, bool isRealNvidia) {
+        auto* self = reinterpret_cast<NoExcuseQC*>(ctx);
+        if (!self) return false;
+        self->m_reflexMinIntervalUs.store(minIntervalUs, std::memory_order_relaxed);
+        self->m_reflexObserved.store(true, std::memory_order_release);
+        if (isRealNvidia) {
+            if (self->m_realNvLowLatencyFlag.exchange(lowLatencyOn, std::memory_order_acq_rel) != lowLatencyOn) {
+                self->updateRealNvidiaReflexState();
+            }
+            return false;
+        }
+        if (lowLatencyOn && self->shouldSwallowHostReflexLocked(false)) {
+            self->reflexOverridingOpti.store(true, std::memory_order_release);
+            return true; // Force bLowLatencyMode=false into OptiScaler fakenvapi!
+        }
+        return false;
+    }
+
+    static bool sReflexSlSetOptions(void* ctx, const SlReflexOptionsView* opts) {
+        auto* self = reinterpret_cast<NoExcuseQC*>(ctx);
+        if (!self || !opts) return false;
+        self->m_reflexMinIntervalUs.store(opts->frameLimitUs, std::memory_order_relaxed);
+        self->m_reflexObserved.store(true, std::memory_order_release);
+        const bool llOn = (opts->mode != 0u);
+        if (self->m_reflexHooks.nvModuleIsRealNvidia.load(std::memory_order_acquire)) {
+            if (self->m_realNvLowLatencyFlag.exchange(llOn, std::memory_order_acq_rel) != llOn) {
+                self->updateRealNvidiaReflexState();
+            }
+            return false;
+        }
+        if (llOn && self->shouldSwallowHostReflexLocked(false)) {
+            self->reflexOverridingOpti.store(true, std::memory_order_release);
+            return true; // Force mode=Off into OptiScaler Streamline hook!
+        }
+        return false;
+    }
+
+    static void sReflexMarker(void* ctx, uint32_t markerType, uint64_t /*frameId*/, bool /*fromStreamline*/) {
+        auto* self = reinterpret_cast<NoExcuseQC*>(ctx);
+        if (!self || markerType != kReflexMarker_SimulationStart) return;
+        if (!self->reflexEnabledCfg.load(std::memory_order_acquire)) return;
+        if (self->mode.load(std::memory_order_acquire) == QC_MODE_OFF) return;
+        if (self->realNvidiaReflexActive.load(std::memory_order_acquire) ||
+            self->gameAl2Enabled.load(std::memory_order_acquire)) return;
+
+        const uint64_t nowMs = GetTickCount64();
+        // If explicit Sleep() is actively arriving, Sleep owns pre-input pacing (skip marker fallback)
+        const uint64_t lastSlp = self->m_lastReflexSleepCallMs.load(std::memory_order_acquire);
+        if (lastSlp > 0ULL && nowMs >= lastSlp && (nowMs - lastSlp) < 200ULL) {
+            return;
+        }
+
+        // PCL-only title (sends SIMULATION_START without Sleep): sleep cleanly right BEFORE SIMULATION_START!
+        self->m_lastReflexTickMs.store(nowMs, std::memory_order_release);
+        self->m_reflexSilentFrames.store(0u, std::memory_order_relaxed);
+        self->m_reflexObserved.store(true, std::memory_order_release);
+        if (!self->reflexLive.exchange(true, std::memory_order_acq_rel)) {
+            self->setPipelineContext(
+                self->m_lastFgActive.load(std::memory_order_acquire),
+                self->m_lastAllowAsync.load(std::memory_order_acquire),
+                self->m_isDirectSc.load(std::memory_order_acquire));
+        }
+        self->executeReflexQueueCutSleep(0.0, false, true);
     }
 
     void resetTimingState() {
@@ -1063,6 +1918,20 @@ private:
         m_pxyStableFrames = 0;
         m_pxyUnderflowStreak = 0;
         m_pxyLastMult = 0;
+        m_reflexPrevWakeQpc = 0;
+        m_reflexAnchorSeq = 0;
+        m_phaseOffsetMs = 0.0;
+        m_reflexEmaPxyMs = 0.0;
+        m_reflexEmaErrMs = 0.0;
+        m_reflexEmaErrInit = false;
+        m_reflexTraceFrame = 0;
+        m_reflexSpikeTraces = 0;
+        m_reflexPhaseOffsetMs.store(0.0f, std::memory_order_relaxed);
+        m_reflexPeriodEstMs.store(0.0f, std::memory_order_relaxed);
+        m_reflexHighPxyStreak.store(0u, std::memory_order_relaxed);
+        m_reflexTrimAck.store(false, std::memory_order_relaxed);
+        m_lastPresentExitQpc.store(0, std::memory_order_relaxed);
+        liveEmaSleepMs.store(0.0f, std::memory_order_relaxed);
         clearAdaptPxyState();
         const int curMode = mode.load(std::memory_order_relaxed);
         m_targetBacklogMs = (curMode == QC_MODE_AGGRESSIVE) ? 0.25

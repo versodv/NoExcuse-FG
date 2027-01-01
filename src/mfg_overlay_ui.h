@@ -1132,8 +1132,8 @@ public:
                 const int dispMode = al2Locked ? 0 : std::clamp(p.llMode, 0, 3);
                 static const char* kQcVal[4] = {"Off", "Auto", "Conservative", "Aggressive"};
                 const char* qcMeta = nullptr;
-                if (al2Locked) qcMeta = "AL2 Active";
-                else if (dispMode != 0 && p.llActive) qcMeta = (p.llPath == 3) ? "Fence" : "Active";
+                if (al2Locked) qcMeta = (p.llPath == 5) ? "Reflex Active" : "AL2 Active";
+                else if (dispMode != 0 && p.llActive) qcMeta = (p.llPath == 4) ? "Reflex" : ((p.llPath == 3) ? "Fence" : "Active");
                 else if (dispMode != 0) qcMeta = "Standby";
                 UiColor qcAcc = (dispMode == 2) ? ta.secondary : ta.primary;
                 drawSelectorRow(ROW_QUEUECUT, "QueueCut", kQcVal[dispMode], qcMeta, qcAcc, al2Locked, false, hitMap.qcSel);
@@ -1285,15 +1285,21 @@ public:
                 hint1Col = isVice ? viceCyan : acc;
             } else if (p.qcHover || p.selectedRow == ROW_QUEUECUT) {
                 if (p.al2Detected) {
-                    snprintf(hint1, sizeof(hint1), "QueueCut: Locked Off (AL2 Active \x03 Native Anti-Lag 2 manages latency)");
+                    if (p.llPath == 5) {
+                        snprintf(hint1, sizeof(hint1), "QueueCut: Locked Off (Reflex Active \x03 Native NVIDIA Reflex manages latency)");
+                    } else {
+                        snprintf(hint1, sizeof(hint1), "QueueCut: Locked Off (AL2 Active \x03 Native Anti-Lag 2 manages latency)");
+                    }
                     hint1Col = ta.tertiary;
                 } else if (p.llMode == 0) {
                     snprintf(hint1, sizeof(hint1), "QueueCut: Off \x03 Auto cuts render-queue lag when Anti-Lag 2 is absent");
                     hint1Col = isVice ? ta.secondary : ta.primary;
                 } else {
                     const char* modeLbl = (p.llMode == 2) ? "Conservative" : ((p.llMode == 3) ? "Aggressive" : "Auto");
-                    const char* stLbl   = p.llActive ? ((p.llPath == 3) ? "Active (Fence)" : "Active (Pxy)") : "Standby";
-                    snprintf(hint1, sizeof(hint1), "QueueCut (%s): %s \x03 AL2-free low latency (yields if AL2 activates)", modeLbl, stLbl);
+                    const char* stLbl   = p.llActive
+                        ? ((p.llPath == 4) ? "Active (Reflex)" : ((p.llPath == 3) ? "Active (Fence)" : "Active (Pxy)"))
+                        : "Standby";
+                    snprintf(hint1, sizeof(hint1), "QueueCut (%s): %s \x03 AL2-free low latency (yields if native AL2/Reflex activates)", modeLbl, stLbl);
                     hint1Col = ta.primary;
                 }
             } else if (srCount > 0 && ((p.srHoverRow >= 0 && p.srHoverRow < srCount) || (p.selectedRow >= ROW_SR_BASE && p.selectedRow < ROW_SR_BASE + srCount))) {

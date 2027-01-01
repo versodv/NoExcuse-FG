@@ -749,7 +749,7 @@ static HRESULT handleRealPresent(
                         qcPathNow != QC_PATH_NONE ||
                         g_mfg.qc.mode.load(std::memory_order_relaxed) != QC_MODE_OFF)
                     {
-                        g_mfg.log("[RDNA-MLFG] MFG LIVE %s: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB, qc=%s[path=%s act=%d yld=%d tk=%llu/%llu bl=%.1fms slp=%.1fms pxy=%.1fms tgt=%.1fms inF=%d g0L=%.1fms cw=%llu r2g=%.1fms g2r=%.1fms c0=%.1fms cR=%.1fms])\n",
+                        g_mfg.log("[RDNA-MLFG] MFG LIVE %s: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB, qc=%s[path=%s act=%d yld=%d tk=%llu/%llu rflx=%llu T=%.1fms off=%.1fms bl=%.1fms slp=%.1fms pxy=%.1fms tgt=%.1fms inF=%d g0L=%.1fms cw=%llu r2g=%.1fms g2r=%.1fms c0=%.1fms cR=%.1fms])\n",
                             liveTag, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
                             g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), subDtMs,
                             g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
@@ -759,9 +759,12 @@ static HRESULT handleRealPresent(
                             queueCutModeName(g_mfg.qc.mode.load(std::memory_order_relaxed)),
                             queueCutPathName(qcPathNow),
                             g_mfg.qc.liveActive.load(std::memory_order_relaxed) ? 1 : 0,
-                            g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed) ? 1 : 0,
+                            (g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed) || g_mfg.qc.yieldedToRealReflex.load(std::memory_order_relaxed)) ? 1 : 0,
                             (unsigned long long)g_mfg.qc.inputTickCount.load(std::memory_order_relaxed),
                             (unsigned long long)g_mfg.qc.v2InputTickCount.load(std::memory_order_relaxed),
+                            (unsigned long long)g_mfg.qc.reflexSleepCount.load(std::memory_order_relaxed),
+                            g_mfg.qc.getLiveReflexSimMs(),
+                            g_mfg.qc.getLiveReflexOffsetMs(),
                             g_mfg.qc.liveBacklogMs.load(std::memory_order_relaxed),
                             g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
                             g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed),
@@ -1121,7 +1124,7 @@ static HRESULT handleRealPresent(
                         qcPathNow != QC_PATH_NONE ||
                         g_mfg.qc.mode.load(std::memory_order_relaxed) != QC_MODE_OFF)
                     {
-                        g_mfg.log("[RDNA-MLFG] MFG LIVE %s: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB, qc=%s[path=%s act=%d yld=%d tk=%llu/%llu bl=%.1fms slp=%.1fms pxy=%.1fms tgt=%.1fms inF=%d g0L=%.1fms cw=%llu r2g=%.1fms g2r=%.1fms c0=%.1fms cR=%.1fms])\n",
+                        g_mfg.log("[RDNA-MLFG] MFG LIVE %s: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB, qc=%s[path=%s act=%d yld=%d tk=%llu/%llu rflx=%llu T=%.1fms off=%.1fms bl=%.1fms slp=%.1fms pxy=%.1fms tgt=%.1fms inF=%d g0L=%.1fms cw=%llu r2g=%.1fms g2r=%.1fms c0=%.1fms cR=%.1fms])\n",
                             liveTag, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
                             g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), db.subDtMs,
                             g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
@@ -1131,9 +1134,12 @@ static HRESULT handleRealPresent(
                             queueCutModeName(g_mfg.qc.mode.load(std::memory_order_relaxed)),
                             queueCutPathName(qcPathNow),
                             g_mfg.qc.liveActive.load(std::memory_order_relaxed) ? 1 : 0,
-                            g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed) ? 1 : 0,
+                            (g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed) || g_mfg.qc.yieldedToRealReflex.load(std::memory_order_relaxed)) ? 1 : 0,
                             (unsigned long long)g_mfg.qc.inputTickCount.load(std::memory_order_relaxed),
                             (unsigned long long)g_mfg.qc.v2InputTickCount.load(std::memory_order_relaxed),
+                            (unsigned long long)g_mfg.qc.reflexSleepCount.load(std::memory_order_relaxed),
+                            g_mfg.qc.getLiveReflexSimMs(),
+                            g_mfg.qc.getLiveReflexOffsetMs(),
                             g_mfg.qc.liveBacklogMs.load(std::memory_order_relaxed),
                             g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed),
                             g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed),

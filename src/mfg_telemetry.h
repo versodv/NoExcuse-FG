@@ -493,6 +493,7 @@ public:
     std::atomic<bool>     gfxProfileLoggedAtomic{false};
     std::atomic<uint32_t> lastPrepW{0};
     std::atomic<uint32_t> lastPrepH{0};
+    std::atomic<uint32_t> liveGpuVendorId{0};
     std::atomic<int>      lastPrepFovTenths{-1};
     std::atomic<bool>     benchExportInFlight{false};
     std::atomic<bool>     checkpointInFlight{false};
@@ -596,6 +597,7 @@ public:
             if (prof.gpuName.empty() && !gName.empty()) {
                 prof.gpuName = gName;
                 prof.gpuVendorId = vId;
+                liveGpuVendorId.store(vId, std::memory_order_release);
                 prof.gpuDeviceId = dId;
                 prof.gpuVramTotalMB = vramTot;
                 prof.umdDriverVer = umdVer;
@@ -1375,9 +1377,13 @@ public:
                 : (p->diag.llMode == 2) ? "CONSERVATIVE"
                 : (p->diag.llMode == 3) ? "AGGRESSIVE" : "AUTO";
             const char* llPathStr = (p->diag.llPath == 1) ? "NativeAL2"
-                : ((p->diag.llPath == 2) ? "Pxy" : ((p->diag.llPath == 3) ? "Fence" : "Off"));
-            const char* llStateStr = (p->diag.llPath == 1 || p->diag.llYieldedNative) ? "NATIVE-AL2"
-                : (p->diag.llActive ? "ACTIVE" : "STANDBY");
+                : ((p->diag.llPath == 2) ? "Pxy"
+                : ((p->diag.llPath == 3) ? "Fence"
+                : ((p->diag.llPath == 4) ? "Reflex"
+                : ((p->diag.llPath == 5) ? "NativeReflex" : "Off"))));
+            const char* llStateStr = (p->diag.llPath == 5) ? "NATIVE-REFLEX"
+                : ((p->diag.llPath == 1 || p->diag.llYieldedNative) ? "NATIVE-AL2"
+                : (p->diag.llActive ? "ACTIVE" : "STANDBY"));
             snprintf(buf, sizeof(buf), "  NoExcuse-QC     : QueueCut=%s | Path=%s | State=%s | RenderLat=%.1fms | Sleep=%.2fms | Margin=%.2fms | Ticks=%llu | Starves=%llu\n",
                 llModeStr, llPathStr, llStateStr,
                 p->diag.llRenderLatMs, p->diag.llSleepMs, p->diag.llSafetyMarginMs,
@@ -1962,6 +1968,8 @@ private:
             case 1: return "NativeAL2";
             case 2: return "Pxy";
             case 3: return "Fence";
+            case 4: return "Reflex";
+            case 5: return "NativeReflex";
             default: return "Off";
         }
     }

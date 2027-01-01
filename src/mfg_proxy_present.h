@@ -35,10 +35,14 @@ static HRESULT handleProxyPresent(
     QueryPerformanceCounter(&enterProxyQpc);
     const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
     const int64_t prevProxyExitQpc = g_mfg.lastProxyExitQpc;
-    const double gameEngineMs = (prevProxyExitQpc > 0)
+    const double reflexSleepSincePrevMs = g_mfg.qc.consumeLastReflexSleepMs();
+    const double rawGameEngineMs = (prevProxyExitQpc > 0)
         ? (double(enterProxyQpc.QuadPart - prevProxyExitQpc) / qpcMs) : 0.0;
+    const double gameEngineMs = std::max(0.0, rawGameEngineMs - reflexSleepSincePrevMs);
 
     const uint64_t nowTick = GetTickCount64();
+    syncOptiScalerLowLatencyAndCheckAl2Off();
+    g_mfg.qc.probeReflexHooks();
 
     // 1. Refresh active desktop/game monitor Hz every 1s so VRR Auto-Cap stays synced across monitor/mode changes!
     if (nowTick - g_mfg.lastMonitorPollTick >= 1000ULL) {
@@ -80,7 +84,7 @@ static HRESULT handleProxyPresent(
     const int curLiveSc  = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
     const bool optiHosted = g_mfg.optiPluginHosted.load(std::memory_order_acquire);
     if (optiHosted) g_mfg.overlay.m_menuOpen = false;
-    const bool al2Now = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
+    const bool al2Now = g_mfg.qc.isAnyExternalHardwareLlActive();
     bool uiChanged = optiHosted ? false : g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog, curArchGen, curLiveI8, curLiveSc, false, al2Now);
     static const bool s_testHotSwap = (GetEnvironmentVariableA("MLFG_TEST_HOTSWAP", nullptr, 0) > 0);
     if (s_testHotSwap) {
@@ -252,7 +256,10 @@ static HRESULT handleProxyPresent(
     if (g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed)) {
         const double gpuNowP = g_mfg.emaGpuUtil.load(std::memory_order_relaxed);
         if (gpuNowP > 0.10) {
-            const float emaPxyP = g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed);
+            const int   qcPathP = g_mfg.qc.activePath.load(std::memory_order_relaxed);
+            const float qcSlpP  = (qcPathP == QC_PATH_PXY || qcPathP == QC_PATH_REFLEX)
+                ? g_mfg.qc.liveEmaSleepMs.load(std::memory_order_relaxed) : 0.0f;
+            const float emaPxyP = g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed) + qcSlpP;
             const float r2gExP  = g_mfg.emaAdaptR2gExcessMs.load(std::memory_order_relaxed);
             double peakG = g_mfg.adaptPeakBusyGpu.load(std::memory_order_relaxed);
             if (gpuNowP >= peakG) {
@@ -681,6 +688,8 @@ static HRESULT handleProxyPresent(
     //    - FG=OFF (AL2=OFF)         -> GPU-fence inFlight<=1 controller
     //    Refresh lastProxyExitQpc AFTER post-Present sleep so next frame's gameEngineMs stays pure CPU work!
     if (SUCCEEDED(hr) && !(flags & DXGI_PRESENT_TEST)) {
+        const double adaptSubDtMs = (adaptModeOn && dfgGoalOutFps >= 30.0) ? (1000.0 / dfgGoalOutFps) : 0.0;
+        const float  peakGpuPct   = (float)(g_mfg.adaptPeakBusyGpu.load(std::memory_order_relaxed) * 100.0);
         g_mfg.qc.onPostProxyPresent(
             g_mfg.scGameQueue ? g_mfg.scGameQueue : g_mfg.presentQueue,
             fgOn || frameDispatched,
@@ -688,7 +697,9 @@ static HRESULT handleProxyPresent(
             gameEngineMs,
             dtMs,
             g_mfg.atomicVrrWaitMs.load(std::memory_order_relaxed),
-            adaptModeOn ? g_mfg.liveAdaptiveTotalK.load(std::memory_order_acquire) : 0);
+            adaptModeOn ? g_mfg.liveAdaptiveTotalK.load(std::memory_order_acquire) : 0,
+            adaptSubDtMs,
+            peakGpuPct);
         LARGE_INTEGER pExit{};
         QueryPerformanceCounter(&pExit);
         g_mfg.lastProxyExitQpc = pExit.QuadPart;
@@ -1674,7 +1685,9 @@ static void tickDirectModeBaseFrame(UINT syncInterval, bool fgOn, int64_t enterQ
     const int curLiveSc  = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
     const bool optiHosted = g_mfg.optiPluginHosted.load(std::memory_order_acquire);
     if (optiHosted) g_mfg.overlay.m_menuOpen = false;
-    const bool al2Now = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
+    syncOptiScalerLowLatencyAndCheckAl2Off();
+    g_mfg.qc.probeReflexHooks();
+    const bool al2Now = g_mfg.qc.isAnyExternalHardwareLlActive();
     bool uiChanged = optiHosted ? false : g_mfg.overlay.pollInput(
         g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog,
         curArchGen, curLiveI8, curLiveSc, g_mfg.isLarpHost, al2Now);

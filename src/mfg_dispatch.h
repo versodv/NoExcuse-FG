@@ -561,7 +561,10 @@ static uint32_t dispatchFrameGenMfg(
         double effBaseMs = baseMs;
         bool gpuThrottled = false;
         if (!isDirect) {
-            const double emaPxyMs   = (double)g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed);
+            const int    qcPathDisp = g_mfg.qc.activePath.load(std::memory_order_relaxed);
+            const double qcSlpDisp  = (qcPathDisp == QC_PATH_PXY || qcPathDisp == QC_PATH_REFLEX)
+                ? (double)g_mfg.qc.liveEmaSleepMs.load(std::memory_order_relaxed) : 0.0;
+            const double emaPxyMs   = (double)g_mfg.emaOrigProxyMs.load(std::memory_order_relaxed) + qcSlpDisp;
             const float  r2gExMs    = g_mfg.emaAdaptR2gExcessMs.load(std::memory_order_relaxed);
             const bool   haveGpu    = g_mfg.gpuProbeTrustworthy.load(std::memory_order_relaxed);
             const double gpuUtil    = g_mfg.emaGpuUtil.load(std::memory_order_relaxed);
@@ -891,8 +894,11 @@ static ID3D12Resource* getLastDlssgExtraFrame(int extraIdx) {
     return g_mfg.extraRing[slot][extraIdx];
 }
 
-static void setOptiPluginHosted(bool hosted) {
+static void setOptiPluginHosted(bool hosted, HMODULE hOptiMod = nullptr) {
     g_mfg.optiPluginHosted.store(hosted, std::memory_order_release);
+    if (hOptiMod) {
+        g_mfg.qc.setOptiModule(hOptiMod);
+    }
     if (hosted) {
         g_mfg.overlay.m_menuOpen = false;
         g_mfg.overlay.m_compactBadge = false;
@@ -921,6 +927,7 @@ struct OptiFgSnapshot {
     float outFps = 0.0f;
     float mlfgGpuMs = 0.0f;
     bool  al2Detected = false;
+    bool  realReflexDetected = false;
     bool  dlssgBridge = false;
     bool  llActive = false;
     bool  llYieldedNative = false;
@@ -948,10 +955,12 @@ static void getOptiUiSnapshot(OptiFgSnapshot& out) {
     out.baseFps       = g_mfg.liveBaseFps.load(std::memory_order_relaxed);
     out.outFps        = g_mfg.liveOutFps.load(std::memory_order_relaxed);
     out.mlfgGpuMs     = g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed);
-    out.al2Detected   = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
-    out.dlssgBridge   = g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed);
-    out.llActive      = g_mfg.qc.liveActive.load(std::memory_order_relaxed);
-    out.llYieldedNative = g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed);
+    out.al2Detected        = g_mfg.qc.gameAl2Enabled.load(std::memory_order_relaxed);
+    out.realReflexDetected = g_mfg.qc.realNvidiaReflexActive.load(std::memory_order_relaxed);
+    out.dlssgBridge        = g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed);
+    out.llActive           = g_mfg.qc.liveActive.load(std::memory_order_relaxed);
+    out.llYieldedNative    = g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed) ||
+                             g_mfg.qc.yieldedToRealReflex.load(std::memory_order_relaxed);
     out.llPath        = g_mfg.qc.activePath.load(std::memory_order_relaxed);
     out.llRenderLatMs = g_mfg.qc.liveRenderLatencyMs.load(std::memory_order_relaxed);
     out.llSleepMs     = g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed);
