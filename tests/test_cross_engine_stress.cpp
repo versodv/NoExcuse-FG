@@ -6537,8 +6537,13 @@ static int case_tonemap_mismatch_hudless_autodetach_2x() {
         Sleep(1);
     }
 
-    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    env.waitQueue(env.cq);
+    env.waitQueue(env.asyncCq);
+    HRESULT devRemPre = env.dev->GetDeviceRemovedReason();
     g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    env.waitQueue(env.cq);
+    env.waitQueue(env.asyncCq);
+    HRESULT devRem = FAILED(devRemPre) ? devRemPre : env.dev->GetDeviceRemovedReason();
     hudTex->Release(); d->Release(); mv->Release(); env.cleanup();
 
     std::string log = readLogFile();
@@ -8330,9 +8335,32 @@ static int case_msfs2024_depth_extra_res_switch_deferred_release() {
     ID3D12Resource* hud1 = env.mkTex(W1, H1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     ID3D12Resource* d2   = env.mkTex(W2, H2, DXGI_FORMAT_R32_FLOAT);
     ID3D12Resource* mv2  = env.mkTex(W2, H2, DXGI_FORMAT_R16G16_FLOAT);
-    ID3D12Resource* hud2 = env.mkTex(W2, H2, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* hud2 = env.mkTex(W1, H1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     ID3D12Resource* d3   = env.mkTex(W3, H3, DXGI_FORMAT_R32_FLOAT);
     ID3D12Resource* mv3  = env.mkTex(W3, H3, DXGI_FORMAT_R16G16_FLOAT);
+
+    // Initialize all GPU textures with finite, non-garbage data (avoids NaN/inf inputs under Async + DepthAware).
+    {
+        std::vector<float> depInit((size_t)W1 * H1, 0.5f);
+        std::vector<uint16_t> mvInit((size_t)W1 * H1 * 2u, 0u);
+        std::vector<uint8_t> rgbaInit((size_t)W1 * H1 * 4u, 140u);
+        for (size_t i = 0; i < (size_t)W1 * H1; ++i) rgbaInit[i * 4u + 3u] = 255u;
+        env.uploadBytes(d1,  W1, H1, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depInit.data());
+        env.uploadBytes(mv1, W1, H1, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvInit.data());
+        env.uploadRgba8(hud1, W1, H1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rgbaInit);
+        env.uploadBytes(d2,  W2, H2, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depInit.data());
+        env.uploadBytes(mv2, W2, H2, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvInit.data());
+        env.uploadRgba8(hud2, W1, H1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rgbaInit);
+        env.uploadBytes(d3,  W3, H3, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depInit.data());
+        env.uploadBytes(mv3, W3, H3, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvInit.data());
+        for (UINT b = 0; b < 3; ++b) {
+            ID3D12Resource* bb = nullptr;
+            if (SUCCEEDED(ffxSC->GetBuffer(b, IID_PPV_ARGS(&bb))) && bb) {
+                env.uploadRgba8(bb, W1, H1, D3D12_RESOURCE_STATE_PRESENT, rgbaInit);
+                bb->Release();
+            }
+        }
+    }
 
     bool allPresOk = true;
     uint64_t fid = 1;
@@ -8357,15 +8385,16 @@ static int case_msfs2024_depth_extra_res_switch_deferred_release() {
     }
 
     // Phase 2: Without calling SwapChain->ResizeBuffers (exact MSFS 2024 pattern!), create a second FG context
-    // at 1280x720 while ctx1's Direct + Async Compute work is still in-flight, switch to ctx2, and also bounce
-    // render resolution (1280x720 -> 1600x900 -> 1280x720) to verify deferred release + age-out reclamation!
+    // matching the 1920x1080 SwapChain (displaySize & maxRenderSize = W1xH1 so DRS renderSize <= maxRenderSize)
+    // while ctx1's Direct + Async Compute work is still in-flight, switch to ctx2, and bounce render resolution
+    // (1280x720 -> 1600x900 -> 1280x720) to verify deferred release + age-out reclamation without OOB GPU faults!
     ffxContext ctx2 = nullptr;
     {
         FfxCreateFG fg2 = {};
         fg2.header.type = 0x00020001ULL;
         fg2.flags = 0x29u;
-        fg2.displaySize = {W2, H2};
-        fg2.maxRenderSize = {W2, H2};
+        fg2.displaySize = {W1, H1};
+        fg2.maxRenderSize = {W1, H1};
         fg2.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
         struct { ffxCreateContextDescHeader h; ID3D12Device* dev; } bd = {{0x00000002ULL, nullptr}, env.dev};
         fg2.header.pNext = &bd.h;
@@ -8391,8 +8420,8 @@ static int case_msfs2024_depth_extra_res_switch_deferred_release() {
             cfg.frameGenerationCallback = (void*)commonFgCb;
             cfg.frameGenerationEnabled = true;
             cfg.allowAsyncWorkloads = true;
-            cfg.HUDLessColor = mkRes(hud2, W2, H2, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            cfg.generationRect = {0, 0, (int)W2, (int)H2};
+            cfg.HUDLessColor = mkRes(hud2, W1, H1, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            cfg.generationRect = {0, 0, (int)W1, (int)H1};
             cfg.frameID = fid;
             g_api.config(&g_fgCtx, &cfg.header);
             dispatchPrep(env, fid, rw, rh, curD, curMv, rw, rh, f == 0);
@@ -8402,12 +8431,25 @@ static int case_msfs2024_depth_extra_res_switch_deferred_release() {
         }
     }
 
-    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    if (g_fgCtx) {
+        FfxConfigureFG cfgOff = {};
+        cfgOff.header.type = 0x00020002ULL;
+        cfgOff.swapChain = ffxSC;
+        cfgOff.frameGenerationEnabled = false;
+        cfgOff.frameID = ++fid;
+        g_api.config(&g_fgCtx, &cfgOff.header);
+    }
+    env.waitQueue(env.cq);
+    env.waitQueue(env.asyncCq);
+    HRESULT devRemPre = env.dev->GetDeviceRemovedReason();
     if (ctx1) g_api.destroy(&ctx1, nullptr);
     if (ctx2) g_api.destroy(&ctx2, nullptr);
     g_fgCtx = nullptr;
     ffxSC->Release();
     g_api.destroy(&scCtx, nullptr);
+    env.waitQueue(env.cq);
+    env.waitQueue(env.asyncCq);
+    HRESULT devRem = FAILED(devRemPre) ? devRemPre : env.dev->GetDeviceRemovedReason();
     d1->Release(); mv1->Release(); hud1->Release();
     d2->Release(); mv2->Release(); hud2->Release();
     d3->Release(); mv3->Release();
@@ -8970,8 +9012,13 @@ static int case_hudless_state_machine_vignette_selfheal_and_opti_sync() {
         for (int f = 267; f <= 272 && !presentFailed; ++f) renderFrame(f, false);
     }
 
-    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    env.waitQueue(env.cq);
+    env.waitQueue(env.asyncCq);
+    HRESULT devRemPre = env.dev->GetDeviceRemovedReason();
     g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    env.waitQueue(env.cq);
+    env.waitQueue(env.asyncCq);
+    HRESULT devRem = FAILED(devRemPre) ? devRemPre : env.dev->GetDeviceRemovedReason();
     hudTex->Release(); d->Release(); mv->Release(); env.cleanup();
 
     std::string log = readLogFile();
