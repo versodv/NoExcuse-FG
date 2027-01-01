@@ -468,6 +468,9 @@ static uint32_t dispatchFrameGenMfg(
         g_mfg.directEmaVrrWaitMs.store(oldW * 0.80f + (float)vrrWaitMs * 0.20f, std::memory_order_relaxed);
     }
 
+    const bool dlssgCustomTNow = !isResetFrame &&
+                                 g_mfg.dlssgBridgeActive.load(std::memory_order_relaxed) &&
+                                 g_mfg.dlssgCustomTimeActive.load(std::memory_order_acquire);
     const bool needNeuralScale  = g_mfg.hasAnyNeuralScaleCtx.load(std::memory_order_acquire);
     const bool needPsoSwap      = g_mfg.hotSwapPsoOverrideActive.load(std::memory_order_acquire);
     const bool hotSwapRequested = g_mfg.hotSwapPending.load(std::memory_order_acquire);
@@ -482,7 +485,7 @@ static uint32_t dispatchFrameGenMfg(
     const bool needDepthGuard2x = (mult <= 2) && (isDepthAwareWanted() || isFgGuardWanted());
     const bool needDiag         = g_mfg.pacingDiagEnabled;
 
-    if ((!wantAdaptiveNow && mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needIntelXmx && !needHudGuard && !needNoHudless2x && !needAntiGhost2x && !needDepthGuard2x && !needDiag) ||
+    if ((!wantAdaptiveNow && !dlssgCustomTNow && mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needIntelXmx && !needHudGuard && !needNoHudless2x && !needAntiGhost2x && !needDepthGuard2x && !needDiag) ||
         (isResetFrame && !needPsoSwap && !needNeuralScale && !needIntelXmx) || !contextPtr || !cl || !out0 ||
         g_mfg.scShuttingDown.load(std::memory_order_seq_cst) ||
         g_mfg.scResizing.load(std::memory_order_seq_cst)) {
@@ -679,6 +682,15 @@ static uint32_t dispatchFrameGenMfg(
         adaptExtraCnt = std::max(0, adaptSynthCnt - 1);
         g_mfg.liveAdaptiveTotalK.store(adaptTotalK, std::memory_order_release);
         effMult = std::clamp((int)std::lround(effR), 2, 6);
+    } else if (dlssgCustomTNow) {
+        adaptActiveFrame = true;
+        adaptTotalK      = 1;
+        adaptSynthCnt    = 1;
+        adaptExtraCnt    = 0;
+        adaptLastIsReal  = false;
+        adaptTVals[0]    = std::clamp(g_mfg.dlssgCustomTimeVal.load(std::memory_order_acquire), 0.01f, 0.99f);
+        adaptRatioDisp   = 2.0f;
+        effMult          = 2;
     } else if (isResetFrame) {
         g_mfg.adaptPhase = 0.0;
         g_mfg.adaptLastT = 1.0;
@@ -850,6 +862,16 @@ static uint32_t dispatchFrameGenMfg(
     return rc;
 }
 
+static void clearLastDlssgExtraFrames() {
+    g_mfg.lastDlssgSlot.store(-1, std::memory_order_release);
+    g_mfg.lastDlssgExtraCnt.store(0, std::memory_order_release);
+}
+
+static void setDlssgCustomTime(bool active, float tVal) {
+    g_mfg.dlssgCustomTimeVal.store(std::clamp(tVal, 0.01f, 0.99f), std::memory_order_relaxed);
+    g_mfg.dlssgCustomTimeActive.store(active, std::memory_order_release);
+}
+
 static void setDlssgBridgeMode(bool active, int mult) {
     g_mfg.dlssgBridgeActive.store(active, std::memory_order_release);
     if (!active || mult <= 2) {
@@ -857,6 +879,7 @@ static void setDlssgBridgeMode(bool active, int mult) {
         g_mfg.lastDlssgExtraCnt.store(0, std::memory_order_release);
     }
     if (!active) {
+        g_mfg.dlssgCustomTimeActive.store(false, std::memory_order_release);
         g_mfg.liveBaseFps.store(0.0f, std::memory_order_relaxed);
         g_mfg.liveOutFps.store(0.0f, std::memory_order_relaxed);
     }

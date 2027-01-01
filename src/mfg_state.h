@@ -457,6 +457,8 @@ struct EngineState {
     std::atomic<bool> dlssgBridgeActive{false};
     std::atomic<int>  lastDlssgSlot{-1};
     std::atomic<int>  lastDlssgExtraCnt{0};
+    std::atomic<bool> dlssgCustomTimeActive{false};
+    std::atomic<float> dlssgCustomTimeVal{0.5f};
     std::atomic<bool> optiPluginHosted{false};
     bool              pacerHookActive = false;
     std::atomic<int>  requestPacerReset{0}; // 1 = reset if slow (>11.5ms halfDelta), 2 = force reset (hitch)

@@ -3048,6 +3048,7 @@ static void dlssgDestroyFfxCtxLocked() {
     dlssg_bridge::g_dlssg.ctxFlags = 0;
     dlssg_bridge::g_dlssg.copyMismatchLogged = false;
     dlssg_bridge::g_dlssg.hudlessMismatchLogged = false;
+    dlssg_bridge::g_dlssg.historyLost = true;
     dlssg_bridge::g_dlssg.emaEvalDtMs = 0.0;
     dlssg_bridge::releaseScratchLocked();
     mfg::setDlssgBridgeMode(false, 2);
@@ -3083,6 +3084,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_Init_Ext(
     std::lock_guard<std::mutex> lk(dlssg_bridge::g_dlssg.mtx);
     if (dlssg_bridge::g_dlssg.device && dlssg_bridge::g_dlssg.device != InDevice) {
         dlssgDestroyFfxCtxLocked();
+        dlssg_bridge::releaseRegionConvertLocked();
         dlssg_bridge::g_dlssg.device->Release();
         dlssg_bridge::g_dlssg.device = nullptr;
     }
@@ -3108,6 +3110,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_Init(
 dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown1(ID3D12Device* /*InDevice*/) {
     std::lock_guard<std::mutex> lk(dlssg_bridge::g_dlssg.mtx);
     dlssgDestroyFfxCtxLocked();
+    dlssg_bridge::releaseRegionConvertLocked();
     if (dlssg_bridge::g_dlssg.device) {
         dlssg_bridge::g_dlssg.device->Release();
         dlssg_bridge::g_dlssg.device = nullptr;
@@ -3213,6 +3216,8 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_CreateFeature(
     unsigned int bbFmt = 0;
     if (InParameters) dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferFormat", bbFmt, 0u);
     dlssg_bridge::g_dlssg.featureActive = true;
+    dlssg_bridge::g_dlssg.historyLost = true;
+    dlssg_bridge::g_dlssg.hdrLumQueried = false;
     dlssg_bridge::g_dlssg.copyMismatchLogged = false;
     dlssg_bridge::g_dlssg.hudlessMismatchLogged = false;
     dlssg_bridge::g_dlssg.lastFrameId = 0xFFFFFFFFu;
@@ -3273,6 +3278,31 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
         : D3D12_RESOURCE_STATE_COMMON;
 
+    auto copyRealOutputIfNeeded = [&]() {
+        if (outputReal && outputReal != backbuffer) {
+            const D3D12_RESOURCE_DESC realDesc = outputReal->GetDesc();
+            const D3D12_RESOURCE_STATES realState = (realDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                : D3D12_RESOURCE_STATE_COMMON;
+            dlssg_bridge::safeCopyTexture(
+                InCmdList,
+                outputReal, realState, realState,
+                backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+    };
+    auto finishFallbackPassthrough = [&]() {
+        bool fmtMismatch = false;
+        dlssg_bridge::safeCopyTexture(
+            InCmdList,
+            output,     outState, outState,
+            backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            &fmtMismatch);
+        copyRealOutputIfNeeded();
+        mfg::clearLastDlssgExtraFrames();
+        mfg::setDlssgCustomTime(false, 0.5f);
+        dlssg_bridge::g_dlssg.historyLost = true;
+    };
+
     // Extra frames (MultiFrameIndex 2..5): zero MLFG re-execution, fast safe GPU copy from pass190_multi extraRing!
     if (multiIndex >= 2u) {
         ID3D12Resource* extra = mfg::getLastDlssgExtraFrame((int)(multiIndex - 2u));
@@ -3298,16 +3328,16 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
                    (unsigned long long)srcD.Width, srcD.Height, (unsigned)srcD.Format,
                    (unsigned long long)outDesc.Width, outDesc.Height, (unsigned)outDesc.Format);
         }
-        if (outputReal && outputReal != backbuffer) {
-            const D3D12_RESOURCE_DESC realDesc = outputReal->GetDesc();
-            const D3D12_RESOURCE_STATES realState = (realDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                : D3D12_RESOURCE_STATE_COMMON;
-            dlssg_bridge::safeCopyTexture(
-                InCmdList,
-                outputReal, realState, realState,
-                backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
+        copyRealOutputIfNeeded();
+        return dlssg_bridge::NGX_SUCCESS;
+    }
+
+    // Streamline / OptiScaler disable interpolation or omit depth/MVs in menus, loading screens, and cutscenes:
+    // repeat the real backbuffer, invalidate extraRing history, and return NGX_SUCCESS so Streamline never stops!
+    unsigned int enableInterp = 1u;
+    dlssg_bridge::ngxGetUI(InParameters, "DLSSG.EnableInterp", enableInterp, 1u);
+    if (enableInterp == 0u || !depth || !mvecs) {
+        finishFallbackPassthrough();
         return dlssg_bridge::NGX_SUCCESS;
     }
 
@@ -3315,6 +3345,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     const uint32_t dispW = (uint32_t)bbDesc.Width;
     const uint32_t dispH = (uint32_t)bbDesc.Height;
     const DXGI_FORMAT dispFmt = bbDesc.Format;
+    const dlssg_bridge::InputRect displayRect{ 0, 0, dispW, dispH };
 
     unsigned int depthInv = 0u, hdrFlag = 0u, resetFlag = 0u, mvJitter = 0u, mvDilated = 0u;
     dlssg_bridge::ngxGetUI(InParameters, "DLSSG.DepthInverted", depthInv, 0u);
@@ -3323,87 +3354,191 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MvecJittered", mvJitter, 0u);
     dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MvecDilated", mvDilated, 0u);
 
-    float camNear = 0.1f, camFar = 1000.0f, camFov = 0.0f;
     float jitX = 0.0f, jitY = 0.0f, mvScaleX = 1.0f, mvScaleY = 1.0f;
-    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraNear", camNear, 0.1f);
-    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFar", camFar, 1000.0f);
-    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFOV", camFov, 0.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.JitterOffsetX", jitX, 0.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.JitterOffsetY", jitY, 0.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.MvecScaleX", mvScaleX, 1.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.MvecScaleY", mvScaleY, 1.0f);
 
-    // Normalize FOV (deg -> rad if > 10.0; fallback 90 deg) and depth planes into AMD FFX convention:
-    // FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED requires cameraNear/cameraFar SWAPPED (and FLT_MAX for infinite).
-    if (camFov <= 0.001f || !std::isfinite(camFov)) camFov = 90.0f;
-    if (camFov > 10.0f) camFov *= 0.017453292519943295f; // deg -> rad
+    // Resolve camera frustum (preferring DLSSG.CameraViewToClip over separate Near/Far/FOV for UE5/Streamline accuracy)
+    const dlssg_bridge::CameraFrustum frustum = dlssg_bridge::resolveFfxFrustum(InParameters, depthInv != 0u);
+    const bool effDepthInv = frustum.fromMatrix ? frustum.inverted : (depthInv != 0u);
+    const bool effInfDepth = frustum.infinite;
 
-    float ffxCamNear = 0.1f, ffxCamFar = 1000.0f;
-    bool  infDepth   = false;
-    dlssg_bridge::resolveFfxDepthPlanes(camNear, camFar, (depthInv != 0u), ffxCamNear, ffxCamFar, infDepth);
+    // Resolve exact subrects for Backbuffer, Depth, MVecs, and optional BidirectionalDistortionField
+    const char* bbPrefixes[2] = { "DLSSG.InputBackbuffer", "DLSSG.Backbuffer" };
+    const dlssg_bridge::InputRect backbufferRect = dlssg_bridge::getNgxSubrect(InParameters, bbPrefixes, 2, dispW, dispH);
 
-    // Validate HUDLess precision group compatibility (matches OptiScaler Nvngx_FFX / AMD FFX requirements)
+    const D3D12_RESOURCE_DESC depthDesc = depth->GetDesc();
+    const char* depthPrefixes[1] = { "DLSSG.Depth" };
+    const dlssg_bridge::InputRect depthRect = dlssg_bridge::getNgxSubrect(
+        InParameters, depthPrefixes, 1, (uint32_t)depthDesc.Width, (uint32_t)depthDesc.Height);
+    const dlssg_bridge::InputRect renderRect{ 0, 0, depthRect.width, depthRect.height };
+
+    const D3D12_RESOURCE_DESC mvDesc = mvecs->GetDesc();
+    const char* mvPrefixes[2] = { "DLSSG.MVecs", "DLSSG.Mvec" };
+    const dlssg_bridge::InputRect mvRect = dlssg_bridge::getNgxSubrect(
+        InParameters, mvPrefixes, 2, (uint32_t)mvDesc.Width, (uint32_t)mvDesc.Height);
+
+    ID3D12Resource* distField = dlssg_bridge::ngxGetRes(InParameters, "DLSSG.BidirectionalDistortionField");
+    dlssg_bridge::InputRect fieldRect{};
+    float distScale = 1.0f, distBias = 0.0f;
+    if (distField) {
+        const D3D12_RESOURCE_DESC fd = distField->GetDesc();
+        const char* fPrefixes[1] = { "DLSSG.BidirectionalDistortionField" };
+        fieldRect = dlssg_bridge::getNgxSubrect(InParameters, fPrefixes, 1, (uint32_t)fd.Width, (uint32_t)fd.Height);
+        unsigned int lowPrec = 0u;
+        dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BidirectionalDistortionFieldLowPrecision.IsLowPrecision", lowPrec, 0u);
+        if (lowPrec != 0u) {
+            dlssg_bridge::ngxGetF(InParameters, "DLSSG.BidirectionalDistortionFieldLowPrecision.Scale", distScale, 1.0f);
+            dlssg_bridge::ngxGetF(InParameters, "DLSSG.BidirectionalDistortionFieldLowPrecision.Bias",  distBias,  0.0f);
+        }
+    }
+
+    // Match OptiScaler Nvngx_FFX: only set DISPLAY_RESOLUTION_MOTION_VECTORS when MVs are undistorted,
+    // display-sized, and distinct from render size (prevents redundant context rebuilds across DRS transitions).
+    const bool dispResMVs = (!distField) && mvRect.sameSize(displayRect) && !mvRect.sameSize(renderRect);
+    const dlssg_bridge::InputRect targetMvRect = dispResMVs ? displayRect : renderRect;
+
+    const float velToUvX = (mvRect.width  > 0u) ? (mvScaleX / (float)mvRect.width)  : 0.0f;
+    const float velToUvY = (mvRect.height > 0u) ? (mvScaleY / (float)mvRect.height) : 0.0f;
+    float effMvScaleX = mvScaleX;
+    float effMvScaleY = mvScaleY;
+
+    bool convertedAnyInput = false;
+    ID3D12Resource* effDepth = depth;
+    ID3D12Resource* effMvecs = mvecs;
+    if (distField != nullptr || depthRect.x != 0 || depthRect.y != 0) {
+        dlssg_bridge::RegionConvertConstants rc{};
+        rc.sourceOffset[0] = depthRect.x; rc.sourceOffset[1] = depthRect.y;
+        rc.sourceSize[0]   = (int32_t)depthRect.width; rc.sourceSize[1] = (int32_t)depthRect.height;
+        rc.targetOffset[0] = 0; rc.targetOffset[1] = 0;
+        rc.targetSize[0]   = (int32_t)renderRect.width; rc.targetSize[1] = (int32_t)renderRect.height;
+        rc.scale[0] = rc.scale[1] = rc.scale[2] = rc.scale[3] = 1.0f;
+        if (distField) {
+            rc.fieldOffset[0] = fieldRect.x; rc.fieldOffset[1] = fieldRect.y;
+            rc.fieldSize[0]   = (int32_t)fieldRect.width; rc.fieldSize[1] = (int32_t)fieldRect.height;
+            rc.fieldScale[0]  = distScale * velToUvX; rc.fieldScale[1] = distScale * velToUvY;
+            rc.fieldBias[0]   = distBias  * velToUvX; rc.fieldBias[1]  = distBias  * velToUvY;
+            rc.mode           = 1u; // Distort
+        }
+        if (ID3D12Resource* convD = dlssg_bridge::dispatchRegionConvertLocked(
+                dlssg_bridge::g_dlssg.device, InCmdList, dlssg_bridge::g_dlssg.rcDepth,
+                renderRect.width, renderRect.height, DXGI_FORMAT_R32_FLOAT,
+                depth, D3D12_RESOURCE_STATE_COPY_DEST, true,
+                distField, D3D12_RESOURCE_STATE_COPY_DEST, rc)) {
+            effDepth = convD;
+            convertedAnyInput = true;
+        }
+    }
+
+    if (distField != nullptr || mvRect.x != 0 || mvRect.y != 0 || !mvRect.sameSize(targetMvRect)) {
+        dlssg_bridge::RegionConvertConstants rc{};
+        rc.sourceOffset[0] = mvRect.x; rc.sourceOffset[1] = mvRect.y;
+        rc.sourceSize[0]   = (int32_t)mvRect.width; rc.sourceSize[1] = (int32_t)mvRect.height;
+        rc.targetOffset[0] = 0; rc.targetOffset[1] = 0;
+        rc.targetSize[0]   = (int32_t)targetMvRect.width; rc.targetSize[1] = (int32_t)targetMvRect.height;
+        if (distField) {
+            rc.scale[0] = velToUvX; rc.scale[1] = velToUvY; rc.scale[2] = 1.0f; rc.scale[3] = 1.0f;
+            rc.fieldOffset[0] = fieldRect.x; rc.fieldOffset[1] = fieldRect.y;
+            rc.fieldSize[0]   = (int32_t)fieldRect.width; rc.fieldSize[1] = (int32_t)fieldRect.height;
+            rc.fieldScale[0]  = distScale * velToUvX; rc.fieldScale[1] = distScale * velToUvY;
+            rc.fieldBias[0]   = distBias  * velToUvX; rc.fieldBias[1]  = distBias  * velToUvY;
+            rc.mode           = 2u; // DistortVelocity (writes target-pixel units directly)
+        } else {
+            rc.scale[0] = rc.scale[1] = rc.scale[2] = rc.scale[3] = 1.0f;
+            rc.mode = 0u; // Copy
+        }
+        if (ID3D12Resource* convMv = dlssg_bridge::dispatchRegionConvertLocked(
+                dlssg_bridge::g_dlssg.device, InCmdList, dlssg_bridge::g_dlssg.rcMvecs,
+                targetMvRect.width, targetMvRect.height, DXGI_FORMAT_R16G16_FLOAT,
+                mvecs, D3D12_RESOURCE_STATE_COPY_DEST, false,
+                distField, D3D12_RESOURCE_STATE_COPY_DEST, rc)) {
+            effMvecs = convMv;
+            convertedAnyInput = true;
+            if (distField) {
+                effMvScaleX = 1.0f;
+                effMvScaleY = 1.0f;
+            } else {
+                effMvScaleX = velToUvX * (float)targetMvRect.width;
+                effMvScaleY = velToUvY * (float)targetMvRect.height;
+            }
+        }
+    }
+
+    // Validate & optionally RegionConvert HUDLess when precision group or subrect alignment differs from backbuffer
     const uint32_t bbFfxFmt = dlssg_bridge::dxgiToFfxFormat(dispFmt);
+    const int      bbGrp    = dlssg_bridge::ffxFormatPrecisionGroup(bbFfxFmt);
     uint32_t hudlessFfxFmt = 0u;
-    if (hudless) {
-        const uint32_t hFmt = dlssg_bridge::dxgiToFfxFormat(hudless->GetDesc().Format);
-        const int hGrp = dlssg_bridge::ffxFormatPrecisionGroup(hFmt);
-        if (hGrp != -1 && hGrp == dlssg_bridge::ffxFormatPrecisionGroup(bbFfxFmt)) {
+    ID3D12Resource* effHudless = hudless;
+    if (effHudless) {
+        const D3D12_RESOURCE_DESC hDesc = effHudless->GetDesc();
+        const char* hPrefixes[1] = { "DLSSG.HUDLess" };
+        const dlssg_bridge::InputRect hudlessRect = dlssg_bridge::getNgxSubrect(
+            InParameters, hPrefixes, 1, (uint32_t)hDesc.Width, (uint32_t)hDesc.Height);
+        const uint32_t hFmt = dlssg_bridge::dxgiToFfxFormat(hDesc.Format);
+        const int      hGrp = dlssg_bridge::ffxFormatPrecisionGroup(hFmt);
+        const bool wholeSize = ((uint32_t)hDesc.Width == dispW && (uint32_t)hDesc.Height == dispH);
+        const bool sameArea  = hudlessRect.sameSize(backbufferRect);
+        const bool aligned   = wholeSize && (!sameArea || (hudlessRect.x == backbufferRect.x && hudlessRect.y == backbufferRect.y));
+
+        if (aligned && bbGrp != -1 && hGrp == bbGrp) {
             hudlessFfxFmt = (hFmt != bbFfxFmt) ? hFmt : 0u;
         } else {
-            if (!dlssg_bridge::g_dlssg.hudlessMismatchLogged) {
-                dlssg_bridge::g_dlssg.hudlessMismatchLogged = true;
-                logMsg("[RDNA-MLFG] DLSSG-BRIDGE: Ignoring incompatible HUDLess format ffx=%u (backbuffer ffx=%u)\n",
-                       hFmt, bbFfxFmt);
+            const DXGI_FORMAT targetHudDxgi = dlssg_bridge::getHudlessTargetDxgiFormat(bbGrp);
+            bool convertedHud = false;
+            if ((aligned || sameArea) && targetHudDxgi != DXGI_FORMAT_UNKNOWN) {
+                dlssg_bridge::RegionConvertConstants rc{};
+                const dlssg_bridge::InputRect srcR = aligned ? displayRect : hudlessRect;
+                const dlssg_bridge::InputRect dstR = aligned ? displayRect : backbufferRect;
+                rc.sourceOffset[0] = srcR.x; rc.sourceOffset[1] = srcR.y;
+                rc.sourceSize[0]   = (int32_t)srcR.width; rc.sourceSize[1] = (int32_t)srcR.height;
+                rc.targetOffset[0] = dstR.x; rc.targetOffset[1] = dstR.y;
+                rc.targetSize[0]   = (int32_t)dstR.width; rc.targetSize[1] = (int32_t)dstR.height;
+                rc.scale[0] = rc.scale[1] = rc.scale[2] = rc.scale[3] = 1.0f;
+                rc.encodeSrgb = dlssg_bridge::isSrgbDxgiFormat(hDesc.Format) ? 1u : 0u;
+                rc.mode = 0u;
+                if (ID3D12Resource* convH = dlssg_bridge::dispatchRegionConvertLocked(
+                        dlssg_bridge::g_dlssg.device, InCmdList, dlssg_bridge::g_dlssg.rcHudless,
+                        dispW, dispH, targetHudDxgi,
+                        effHudless, D3D12_RESOURCE_STATE_COPY_DEST, false,
+                        nullptr, D3D12_RESOURCE_STATE_COPY_DEST, rc)) {
+                    effHudless = convH;
+                    const uint32_t convFfxFmt = dlssg_bridge::dxgiToFfxFormat(targetHudDxgi);
+                    hudlessFfxFmt = (convFfxFmt != bbFfxFmt) ? convFfxFmt : 0u;
+                    convertedHud = true;
+                    convertedAnyInput = true;
+                }
             }
-            hudless = nullptr;
+            if (!convertedHud) {
+                if (!dlssg_bridge::g_dlssg.hudlessMismatchLogged) {
+                    dlssg_bridge::g_dlssg.hudlessMismatchLogged = true;
+                    logMsg("[RDNA-MLFG] DLSSG-BRIDGE: Ignoring incompatible HUDLess %llux%u ffx=%u (backbuffer %ux%u ffx=%u)\n",
+                           (unsigned long long)hDesc.Width, hDesc.Height, hFmt, dispW, dispH, bbFfxFmt);
+                }
+                effHudless = nullptr;
+                hudlessFfxFmt = 0u;
+            }
         }
-    }
-
-    // Determine render resolution (for maxRenderSize & PrepareV2) and whether MVs are at display resolution.
-    // OptiScaler FlipMeterFG_Dx12 / Nvngx_FFX use exact keys "DLSSG.MVecsSubrectWidth"/"Height" (capital V, plural s),
-    // with fallback to mvecs->GetDesc(). Set FFX DISPLAY_RESOLUTION_MOTION_VECTORS (1<<2) iff mvW == dispW && mvH == dispH.
-    unsigned int rW = dispW, rH = dispH;
-    if (depth) {
-        const D3D12_RESOURCE_DESC dDesc = depth->GetDesc();
-        rW = (uint32_t)dDesc.Width;
-        rH = (uint32_t)dDesc.Height;
-        dlssg_bridge::ngxGetUI(InParameters, "DLSSG.DepthSubrectWidth", rW, (uint32_t)dDesc.Width);
-        dlssg_bridge::ngxGetUI(InParameters, "DLSSG.DepthSubrectHeight", rH, (uint32_t)dDesc.Height);
-        if (rW == 0u || rH == 0u) { rW = (uint32_t)dDesc.Width; rH = (uint32_t)dDesc.Height; }
-    }
-
-    bool dispResMVs = false;
-    if (mvecs) {
-        const D3D12_RESOURCE_DESC mvDesc = mvecs->GetDesc();
-        unsigned int mvW = (uint32_t)mvDesc.Width;
-        unsigned int mvH = (uint32_t)mvDesc.Height;
-        unsigned int subW = 0u, subH = 0u;
-        if (!dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MVecsSubrectWidth", subW, 0u)) {
-            dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MvecSubrectWidth", subW, 0u);
-        }
-        if (!dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MVecsSubrectHeight", subH, 0u)) {
-            dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MvecSubrectHeight", subH, 0u);
-        }
-        if (subW > 0u && subH > 0u) {
-            mvW = subW;
-            mvH = subH;
-        }
-        dispResMVs = (mvW == dispW && mvH == dispH);
-    } else {
-        dispResMVs = (mvDilated != 0u);
     }
 
     const uint32_t fgFlags = dlssg_bridge::buildFfxCreateFlags(
-        dispResMVs, mvJitter != 0u, depthInv != 0u, infDepth, hdrFlag != 0u);
+        dispResMVs, mvJitter != 0u, effDepthInv, effInfDepth, hdrFlag != 0u);
 
-    const uint32_t wantMaxRenderW = std::max(dispW, (uint32_t)rW);
-    const uint32_t wantMaxRenderH = std::max(dispH, (uint32_t)rH);
+    const bool sameDisplay = (dlssg_bridge::g_dlssg.ctxWidth == dispW && dlssg_bridge::g_dlssg.ctxHeight == dispH);
+    const uint32_t wantMaxRenderW = std::max({ dispW, renderRect.width,  sameDisplay ? dlssg_bridge::g_dlssg.ctxMaxRenderW : 0u });
+    const uint32_t wantMaxRenderH = std::max({ dispH, renderRect.height, sameDisplay ? dlssg_bridge::g_dlssg.ctxMaxRenderH : 0u });
+
+    // Preserve previous hudlessFfxFmt while it still fits the backbuffer's precision group
+    if (!effHudless && dlssg_bridge::g_dlssg.ctxHudlessFfxFmt != 0u &&
+        dlssg_bridge::g_dlssg.ctxHudlessFfxFmt != bbFfxFmt &&
+        dlssg_bridge::ffxFormatPrecisionGroup(dlssg_bridge::g_dlssg.ctxHudlessFfxFmt) == bbGrp) {
+        hudlessFfxFmt = dlssg_bridge::g_dlssg.ctxHudlessFfxFmt;
+    }
 
     // Lazily create/recreate pure-compute FFX FG context (no SwapChain!)
     if (!dlssg_bridge::g_dlssg.ffxCtx ||
-        dlssg_bridge::g_dlssg.ctxWidth  != dispW ||
-        dlssg_bridge::g_dlssg.ctxHeight != dispH ||
+        !sameDisplay ||
         dlssg_bridge::g_dlssg.ctxMaxRenderW < wantMaxRenderW ||
         dlssg_bridge::g_dlssg.ctxMaxRenderH < wantMaxRenderH ||
         dlssg_bridge::g_dlssg.ctxFormat != dispFmt ||
@@ -3437,6 +3572,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         if (crc != 0 || !dlssg_bridge::g_dlssg.ffxCtx) {
             logMsg("[RDNA-MLFG] DLSSG-BRIDGE: ffxCreateContext failed rc=%u (%ux%u fmt=%u)\n",
                    (unsigned)crc, dispW, dispH, (unsigned)dispFmt);
+            finishFallbackPassthrough();
             return dlssg_bridge::NGX_FAIL_UNABLE_TO_INIT;
         }
         dlssg_bridge::g_dlssg.ctxWidth         = dispW;
@@ -3453,29 +3589,39 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     const int targetMult = (int)std::clamp(multiCount + 1u, 2u, 6u);
     mfg::setDlssgBridgeMode(true, targetMult);
 
+    // Optional FlipMeter constant-rate fractional time point (FrameInterpolation.InterpolationTime)
+    float customInterpT = 0.0f;
+    if (multiCount == 1u &&
+        dlssg_bridge::ngxGetF(InParameters, "FrameInterpolation.InterpolationTime", customInterpT, 0.0f) &&
+        std::isfinite(customInterpT) && customInterpT > 0.01f && customInterpT < 0.99f &&
+        std::fabs(customInterpT - 0.5f) > 0.005f) {
+        mfg::setDlssgCustomTime(true, customInterpT);
+    } else {
+        mfg::setDlssgCustomTime(false, 0.5f);
+    }
+
     const uint64_t fId = ++dlssg_bridge::g_dlssg.frameIdSeq;
     LARGE_INTEGER nowQ{};
     QueryPerformanceCounter(&nowQ);
-    float dtMs = 16.67f;
+    double rawDtMs = 0.0;
+    float dtMs = 16.6667f;
     if (dlssg_bridge::g_dlssg.lastEvalQpc > 0 && dlssg_bridge::g_dlssg.qpcFreq.QuadPart > 0) {
-        double d = 1000.0 * double(nowQ.QuadPart - dlssg_bridge::g_dlssg.lastEvalQpc) / double(dlssg_bridge::g_dlssg.qpcFreq.QuadPart);
-        if (d > 1.0 && d < 250.0) {
-            dtMs = (float)d;
-            dlssg_bridge::g_dlssg.emaEvalDtMs = (dlssg_bridge::g_dlssg.emaEvalDtMs <= 0.1)
-                ? d
-                : (dlssg_bridge::g_dlssg.emaEvalDtMs * 0.85 + d * 0.15);
-            const float baseFps = (float)(1000.0 / dlssg_bridge::g_dlssg.emaEvalDtMs);
-            mfg::updateDlssgLiveFps(baseFps, baseFps * (float)targetMult);
+        rawDtMs = 1000.0 * double(nowQ.QuadPart - dlssg_bridge::g_dlssg.lastEvalQpc) / double(dlssg_bridge::g_dlssg.qpcFreq.QuadPart);
+        if (rawDtMs > 0.5 && rawDtMs <= 500.0) {
+            dtMs = (float)rawDtMs;
+            if (rawDtMs > 1.0 && rawDtMs < 250.0) {
+                dlssg_bridge::g_dlssg.emaEvalDtMs = (dlssg_bridge::g_dlssg.emaEvalDtMs <= 0.1)
+                    ? rawDtMs
+                    : (dlssg_bridge::g_dlssg.emaEvalDtMs * 0.85 + rawDtMs * 0.15);
+                const float baseFps = (float)(1000.0 / dlssg_bridge::g_dlssg.emaEvalDtMs);
+                mfg::updateDlssgLiveFps(baseFps, baseFps * (float)targetMult);
+            }
         }
     }
     dlssg_bridge::g_dlssg.lastEvalQpc = nowQ.QuadPart;
-
-    unsigned int rectX = 0u, rectY = 0u, rectW = dispW, rectH = dispH;
-    dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferSubrectBaseX", rectX, 0u);
-    dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferSubrectBaseY", rectY, 0u);
-    dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferSubrectWidth", rectW, dispW);
-    dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferSubrectHeight", rectH, dispH);
-    if (rectW == 0u || rectH == 0u) { rectX = 0u; rectY = 0u; rectW = dispW; rectH = dispH; }
+    if (dlssg_bridge::g_dlssg.historyLost || rawDtMs > 500.0) {
+        resetFlag = 1u;
+    }
 
     // 1. Configure FG (no SwapChain; NO_SWAPCHAIN_CONTEXT_NOTIFY = 1<<3; HUDLess in COPY_DEST state)
     dlssg_bridge::FfxConfigureFGDesc cfg{};
@@ -3483,46 +3629,72 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     cfg.frameGenerationEnabled = true;
     cfg.allowAsyncWorkloads = false;
     cfg.flags = (1u << 3); // FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY
-    if (hudless) cfg.HUDLessColor = dlssg_bridge::makeFfxRes(hudless, (1u << 5), false); // COPY_DEST
-    cfg.generationRect = { (int32_t)rectX, (int32_t)rectY, (int32_t)rectW, (int32_t)rectH };
+    if (effHudless) cfg.HUDLessColor = dlssg_bridge::makeFfxRes(effHudless, (1u << 5), false); // COPY_DEST
+    cfg.generationRect = { backbufferRect.x, backbufferRect.y, (int32_t)backbufferRect.width, (int32_t)backbufferRect.height };
     cfg.frameID = fId;
     ffxConfigure(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&cfg));
 
-    bool camBasisOk = false;
-    // 2. Dispatch Prepare V2 (depth & motion vectors in COPY_DEST state; FFX-swapped near/far for inverted depth!)
-    if (depth && mvecs) {
+    // 2. Dispatch Prepare: use PREPARE_V2 (0x0002000C) only when live camera vectors are verified;
+    //    otherwise dispatch PREPARE (0x00020004) without zeroed camera vectors so AMD MLFG never
+    //    misinterprets zero basis vectors or degrades camera reprojection!
+    float cPos[3] = {}, cUp[3] = {}, cRight[3] = {}, cFwd[3] = {};
+    float sPos[3] = {}, sUp[3] = {}, sRight[3] = {}, sFwd[3] = {};
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosX",   cPos[0],   0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosY",   cPos[1],   0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosZ",   cPos[2],   0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpX",    cUp[0],    0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpY",    cUp[1],    0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpZ",    cUp[2],    0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightX", cRight[0], 0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightY", cRight[1], 0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightZ", cRight[2], 0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdX",   cFwd[0],   0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdY",   cFwd[1],   0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdZ",   cFwd[2],   0.0f);
+    const bool camBasisOk = dlssg_bridge::sanitizeFfxCameraBasis(
+        cPos, cUp, cRight, cFwd,
+        sPos, sUp, sRight, sFwd,
+        &dlssg_bridge::g_dlssg.camTracker);
+
+    if (camBasisOk) {
         dlssg_bridge::FfxDispatchPrepV2Desc prep{};
         prep.header.type = 0x0002000CULL; // FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2
         prep.frameID = fId;
         prep.commandList = InCmdList;
-        prep.renderSize = { rW, rH };
+        prep.renderSize = { renderRect.width, renderRect.height };
         prep.jitterOffset = { jitX, jitY };
-        prep.motionVectorScale = { mvScaleX, mvScaleY };
+        prep.motionVectorScale = { effMvScaleX, effMvScaleY };
         prep.frameTimeDelta = dtMs;
         prep.reset = (resetFlag != 0u);
-        prep.cameraNear = ffxCamNear;
-        prep.cameraFar  = ffxCamFar;
-        prep.cameraFovAngleVertical = camFov;
+        prep.cameraNear = frustum.nearPlane;
+        prep.cameraFar  = frustum.farPlane;
+        prep.cameraFovAngleVertical = frustum.verticalFov;
         prep.viewSpaceToMetersFactor = 1.0f;
-        prep.depth         = dlssg_bridge::makeFfxRes(depth, (1u << 5), true);  // COPY_DEST
-        prep.motionVectors = dlssg_bridge::makeFfxRes(mvecs, (1u << 5), false); // COPY_DEST
-        float cPos[3] = {}, cUp[3] = {}, cRight[3] = {}, cFwd[3] = {};
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosX",   cPos[0],   0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosY",   cPos[1],   0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosZ",   cPos[2],   0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpX",    cUp[0],    0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpY",    cUp[1],    0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpZ",    cUp[2],    0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightX", cRight[0], 0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightY", cRight[1], 0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightZ", cRight[2], 0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdX",   cFwd[0],   0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdY",   cFwd[1],   0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdZ",   cFwd[2],   0.0f);
-        camBasisOk = dlssg_bridge::sanitizeFfxCameraBasis(
-            cPos, cUp, cRight, cFwd,
-            prep.cameraPosition, prep.cameraUp, prep.cameraRight, prep.cameraForward,
-            &dlssg_bridge::g_dlssg.camTracker);
+        prep.depth         = dlssg_bridge::makeFfxRes(effDepth, (1u << 5), true);  // COPY_DEST
+        prep.motionVectors = dlssg_bridge::makeFfxRes(effMvecs, (1u << 5), false); // COPY_DEST
+        for (int i = 0; i < 3; ++i) {
+            prep.cameraPosition[i] = sPos[i];
+            prep.cameraUp[i]       = sUp[i];
+            prep.cameraRight[i]    = sRight[i];
+            prep.cameraForward[i]  = sFwd[i];
+        }
+        ffxDispatch(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&prep));
+    } else {
+        dlssg_bridge::FfxDispatchPrepV1Desc prep{};
+        prep.header.type = 0x00020004ULL; // FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE
+        prep.frameID = fId;
+        prep.commandList = InCmdList;
+        prep.renderSize = { renderRect.width, renderRect.height };
+        prep.jitterOffset = { jitX, jitY };
+        prep.motionVectorScale = { effMvScaleX, effMvScaleY };
+        prep.frameTimeDelta = dtMs;
+        prep.reset = (resetFlag != 0u);
+        prep.cameraNear = frustum.nearPlane;
+        prep.cameraFar  = frustum.farPlane;
+        prep.cameraFovAngleVertical = frustum.verticalFov;
+        prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth         = dlssg_bridge::makeFfxRes(effDepth, (1u << 5), true);  // COPY_DEST
+        prep.motionVectors = dlssg_bridge::makeFfxRes(effMvecs, (1u << 5), false); // COPY_DEST
         ffxDispatch(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&prep));
     }
 
@@ -3530,7 +3702,10 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     ID3D12Resource* fgOutTarget = outHasUav
         ? output
         : dlssg_bridge::ensureG0ScratchLocked((uint32_t)outDesc.Width, (uint32_t)outDesc.Height, outDesc.Format);
-    if (!fgOutTarget) return dlssg_bridge::NGX_FAIL_PLATFORM_ERROR;
+    if (!fgOutTarget) {
+        finishFallbackPassthrough();
+        return dlssg_bridge::NGX_FAIL_PLATFORM_ERROR;
+    }
 
     dlssg_bridge::FfxDispatchFGDesc ddesc{};
     ddesc.header.type = 0x00020003ULL; // FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION
@@ -3539,11 +3714,16 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     ddesc.outputs[0]   = dlssg_bridge::makeFfxRes(fgOutTarget, outHasUav ? (1u << 1) : (1u << 0), false); // UNORDERED_ACCESS if UAV output, else COMMON scratch
     ddesc.numGeneratedFrames = 1u;
     ddesc.reset = (resetFlag != 0u);
-    ddesc.backbufferTransferFunction = (dispFmt == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 2u :
-                                       ((dispFmt == DXGI_FORMAT_R10G10B10A2_UNORM && hdrFlag) ? 1u : 0u);
-    ddesc.minMaxLuminance[0] = 0.0f;
-    ddesc.minMaxLuminance[1] = hdrFlag ? 1000.0f : 300.0f;
-    ddesc.generationRect = { (int32_t)rectX, (int32_t)rectY, (int32_t)rectW, (int32_t)rectH };
+    // Match OptiScaler Nvngx_FFX: !hdr -> SRGB (0), hdr && FP16 -> scRGB (2), hdr && other -> PQ (1)
+    if (hdrFlag == 0u) {
+        ddesc.backbufferTransferFunction = 0u;
+        ddesc.minMaxLuminance[0] = 0.0001f;
+        ddesc.minMaxLuminance[1] = 1000.0f;
+    } else {
+        ddesc.backbufferTransferFunction = (bbGrp == 1) ? 2u : 1u;
+        dlssg_bridge::queryHdrLuminanceRangeLocked(dlssg_bridge::g_dlssg.device, ddesc.minMaxLuminance[0], ddesc.minMaxLuminance[1]);
+    }
+    ddesc.generationRect = { backbufferRect.x, backbufferRect.y, (int32_t)backbufferRect.width, (int32_t)backbufferRect.height };
     ddesc.frameID = fId;
 
     ffxReturnCode_t drc = ffxDispatch(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&ddesc));
@@ -3552,19 +3732,25 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         if (s_dlssgFailLogCount < 8) {
             ++s_dlssgFailLogCount;
             logMsg("[RDNA-MLFG] DLSSG-BRIDGE: ffxDispatch failed rc=%u (disp=%ux%u fmt=%u->ffx=%u outFmt=%u uav=%d depth=%p mv=%p hudless=%p mult=%dx)\n",
-                   (unsigned)drc, dispW, dispH, (unsigned)dispFmt, dlssg_bridge::dxgiToFfxFormat(dispFmt),
-                   (unsigned)outDesc.Format, outHasUav ? 1 : 0, depth, mvecs, hudless, targetMult);
+                   (unsigned)drc, dispW, dispH, (unsigned)dispFmt, bbFfxFmt,
+                   (unsigned)outDesc.Format, outHasUav ? 1 : 0, effDepth, effMvecs, effHudless, targetMult);
         }
+        finishFallbackPassthrough();
         return dlssg_bridge::NGX_FAIL_PLATFORM_ERROR;
     }
+    dlssg_bridge::g_dlssg.historyLost = false;
     if (fId == 1ULL) {
-        logMsg("[RDNA-MLFG] DLSSG-BRIDGE: First EvaluateFeature OK (disp=%ux%u fmt=%u->ffx=%u outFmt=%u uav=%d depthFmt=%u mvFmt=%u hudless=%d mult=%dx near=%.4g far=%.4g inv=%u inf=%u cam=%d)\n",
-               dispW, dispH, (unsigned)dispFmt, dlssg_bridge::dxgiToFfxFormat(dispFmt),
+        logMsg("[RDNA-MLFG] DLSSG-BRIDGE: First EvaluateFeature OK (disp=%ux%u fmt=%u->ffx=%u outFmt=%u uav=%d depthFmt=%u mvFmt=%u hudless=%d mult=%dx near=%.4g far=%.4g fov=%.3f inv=%u inf=%u mat=%d cam=%d conv=%d dist=%d tf=%u)\n",
+               dispW, dispH, (unsigned)dispFmt, bbFfxFmt,
                (unsigned)outDesc.Format, outHasUav ? 1 : 0,
-               depth ? (unsigned)depth->GetDesc().Format : 0u,
-               mvecs ? (unsigned)mvecs->GetDesc().Format : 0u,
-               hudless ? 1 : 0, targetMult,
-               ffxCamNear, ffxCamFar, depthInv ? 1u : 0u, infDepth ? 1u : 0u, camBasisOk ? 1 : 0);
+               effDepth ? (unsigned)effDepth->GetDesc().Format : 0u,
+               effMvecs ? (unsigned)effMvecs->GetDesc().Format : 0u,
+               effHudless ? 1 : 0, targetMult,
+               frustum.nearPlane, frustum.farPlane, frustum.verticalFov,
+               effDepthInv ? 1u : 0u, effInfDepth ? 1u : 0u,
+               frustum.fromMatrix ? 1 : 0, camBasisOk ? 1 : 0,
+               convertedAnyInput ? 1 : 0, distField ? 1 : 0,
+               ddesc.backbufferTransferFunction);
     }
 
     if (!outHasUav) {
@@ -3584,16 +3770,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     }
 
     // Streamline & DLSSG-via-Nvngx supply DLSSG.OutputReal and expect the real backbuffer copied into it!
-    if (outputReal && outputReal != backbuffer) {
-        const D3D12_RESOURCE_DESC realDesc = outputReal->GetDesc();
-        const D3D12_RESOURCE_STATES realState = (realDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-            ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-            : D3D12_RESOURCE_STATE_COMMON;
-        dlssg_bridge::safeCopyTexture(
-            InCmdList,
-            outputReal, realState, realState,
-            backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
+    copyRealOutputIfNeeded();
 
     dlssg_bridge::g_dlssg.lastFrameId = frameIdUI;
     dlssg_bridge::g_dlssg.lastMult = (uint32_t)targetMult;
@@ -3626,6 +3803,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
             {
                 std::lock_guard<std::mutex> lk(dlssg_bridge::g_dlssg.mtx);
                 dlssgDestroyFfxCtxLocked();
+                dlssg_bridge::releaseRegionConvertLocked();
                 if (dlssg_bridge::g_dlssg.device) {
                     dlssg_bridge::g_dlssg.device->Release();
                     dlssg_bridge::g_dlssg.device = nullptr;

@@ -14,7 +14,7 @@
 #endif
 #include <windows.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -24,6 +24,7 @@
 #include <new>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace dlssg_bridge {
 
@@ -382,6 +383,23 @@ struct FfxDispatchFGDesc {
     FfxRect2D     generationRect;
     uint64_t      frameID;
 };
+struct FfxDispatchPrepV1Desc {
+    FfxDescHeader header;
+    uint64_t      frameID;
+    uint32_t      flags;
+    void*         commandList;
+    FfxDim2D      renderSize;
+    FfxFloat2D    jitterOffset;
+    FfxFloat2D    motionVectorScale;
+    float         frameTimeDelta;
+    bool          reset;
+    float         cameraNear;
+    float         cameraFar;
+    float         cameraFovAngleVertical;
+    float         viewSpaceToMetersFactor;
+    FfxRes        depth;
+    FfxRes        motionVectors;
+};
 struct FfxDispatchPrepV2Desc {
     FfxDescHeader header;
     uint64_t      frameID;
@@ -403,6 +421,10 @@ struct FfxDispatchPrepV2Desc {
     float         cameraRight[3];
     float         cameraForward[3];
 };
+static_assert(offsetof(FfxDispatchPrepV1Desc, depth) == offsetof(FfxDispatchPrepV2Desc, depth),
+              "FfxDispatchPrepV1Desc/V2Desc depth offset mismatch");
+static_assert(offsetof(FfxDispatchPrepV1Desc, motionVectors) == offsetof(FfxDispatchPrepV2Desc, motionVectors),
+              "FfxDispatchPrepV1Desc/V2Desc motionVectors offset mismatch");
 
 // Exact FFX API v2 FfxApiSurfaceFormat enum mapping (verified against third_party/ffx_sdk/ffx_api_types.h).
 // NOTE: Wrong enum indices here cause AMD FSR 4.0.2 to fail SRV/UAV creation (black screen on 10-bit/BGRA/HDR/Depth/MV)!
@@ -632,6 +654,327 @@ static inline bool safeCopyTexture(
     return true;
 }
 
+struct InputRect {
+    int32_t  x = 0;
+    int32_t  y = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+
+    bool sameSize(const InputRect& o) const { return width == o.width && height == o.height; }
+};
+
+static inline InputRect getNgxSubrect(
+    const NgxParam* p,
+    const char* const* prefixes, size_t prefixCount,
+    uint32_t texW, uint32_t texH)
+{
+    if (p && prefixes) {
+        for (size_t i = 0; i < prefixCount; ++i) {
+            if (!prefixes[i]) continue;
+            std::string base(prefixes[i]);
+            unsigned int x = 0u, y = 0u, w = 0u, h = 0u;
+            ngxGetUI(p, (base + "SubrectBaseX").c_str(), x, 0u);
+            ngxGetUI(p, (base + "SubrectBaseY").c_str(), y, 0u);
+            ngxGetUI(p, (base + "SubrectWidth").c_str(), w, 0u);
+            ngxGetUI(p, (base + "SubrectHeight").c_str(), h, 0u);
+            if (w > 0u && h > 0u &&
+                (uint64_t)x + (uint64_t)w <= (uint64_t)texW &&
+                (uint64_t)y + (uint64_t)h <= (uint64_t)texH)
+            {
+                return { (int32_t)x, (int32_t)y, w, h };
+            }
+        }
+    }
+    return { 0, 0, texW, texH };
+}
+
+struct CameraFrustum {
+    float nearPlane   = 0.1f;
+    float farPlane    = 1000.0f;
+    float verticalFov = 1.5707963f; // 90 deg in rad
+    bool  inverted    = false;
+    bool  infinite    = false;
+    bool  fromMatrix  = false;
+};
+
+static inline bool isFrustumValueSet(float v) {
+    return std::isfinite(v) && v > 0.0f && v < 1.0e30f;
+}
+
+// Extract near, far, vertical FOV, inverted-Z, and infinite-far from a 4x4 row-vector perspective matrix
+// (DLSSG.CameraViewToClip). Rejects empty, identity, or non-perspective matrices (e.g. RTX Remix).
+static inline bool extractFrustumFromViewToClip(const void* viewToClip, CameraFrustum& out) {
+    if (!viewToClip) return false;
+    float m[4][4];
+    memcpy(m, viewToClip, sizeof(m));
+
+    const double b = m[1][1];
+    const double c = m[2][2];
+    const double d = m[3][2];
+    const double e = m[2][3];
+    if (std::fabs(e) != 1.0 || m[3][3] != 0.0f ||
+        !std::isfinite(b) || b == 0.0 ||
+        !std::isfinite(c) || !std::isfinite(d) || d == 0.0) {
+        return false;
+    }
+
+    constexpr double kInf = 1e300;
+    const double atZero = (c != 0.0) ? (-d / (c * e)) : kInf;
+    const double atOne  = ((1.0 - c * e) != 0.0) ? (d / (1.0 - c * e)) : kInf;
+
+    const bool inv = std::fabs(atOne) < std::fabs(atZero);
+    const double nearP = inv ? atOne : atZero;
+    const double farP  = inv ? atZero : atOne;
+    if (!std::isfinite(nearP) || nearP <= 0.0 || nearP >= 1.0e30) return false;
+
+    const bool isInf = !std::isfinite(farP) || farP <= 0.0 || std::fabs(farP) > nearP * 1.0e6;
+    if (!isInf && farP <= nearP) return false;
+
+    const double vFov = 2.0 * std::atan(1.0 / std::fabs(b));
+    if (!std::isfinite(vFov) || vFov <= 1e-4 || vFov >= 3.14159) return false;
+
+    out.nearPlane   = static_cast<float>(nearP);
+    out.farPlane    = isInf ? (out.nearPlane + 1.0f) : static_cast<float>(farP);
+    out.verticalFov = static_cast<float>(vFov);
+    out.inverted    = inv;
+    out.infinite    = isInf;
+    out.fromMatrix  = true;
+    return true;
+}
+
+// Resolve camera frustum for AMD FFX Prepare/PrepareV2 from NGX parameters:
+// 1. Prefer DLSSG.CameraViewToClip when DLSSG.OrthoProjection == 0 (UE5/Streamline separate Near/Far/FOV can be stale or horizontal FOV).
+// 2. Fallback to DLSSG.CameraNear / CameraFar / CameraFOV with swap + degree->radian + infinite normalization.
+// 3. Always output finite near < far (infinite uses far = near + 1.0f + DEPTH_INFINITE flag, matching AMD FFX & OptiScaler Nvngx_FFX).
+static inline CameraFrustum resolveFfxFrustum(const NgxParam* p, bool depthInvHint) {
+    CameraFrustum fr{};
+    fr.inverted = depthInvHint;
+
+    unsigned int ortho = 0u;
+    void* viewToClip = nullptr;
+    if (p) {
+        ngxGetUI(p, "DLSSG.OrthoProjection", ortho, 0u);
+        if (p->vtbl && p->vtbl->GetPtr) {
+            p->vtbl->GetPtr(p, "DLSSG.CameraViewToClip", &viewToClip);
+        }
+    }
+    if (ortho == 0u && viewToClip != nullptr && extractFrustumFromViewToClip(viewToClip, fr)) {
+        return fr;
+    }
+
+    float rawNear = 0.0f, rawFar = 0.0f, rawFov = 0.0f;
+    if (p) {
+        ngxGetF(p, "DLSSG.CameraNear", rawNear, 0.0f);
+        ngxGetF(p, "DLSSG.CameraFar",  rawFar,  0.0f);
+        ngxGetF(p, "DLSSG.CameraFOV",  rawFov,  0.0f);
+    }
+
+    const bool nearSet = isFrustumValueSet(rawNear);
+    const bool farSet  = isFrustumValueSet(rawFar);
+    if (nearSet && farSet) {
+        if (rawNear > rawFar) std::swap(rawNear, rawFar);
+        fr.nearPlane = rawNear;
+        if ((double)rawFar > (double)rawNear * 1.0e6 || rawFar <= rawNear * 1.0001f) {
+            fr.infinite = true;
+            fr.farPlane = rawNear + 1.0f;
+        } else {
+            fr.infinite = false;
+            fr.farPlane = rawFar;
+        }
+    } else if (nearSet) {
+        fr.nearPlane = rawNear;
+        fr.infinite  = true;
+        fr.farPlane  = rawNear + 1.0f;
+    } else if (farSet && depthInvHint) {
+        fr.nearPlane = rawFar;
+        fr.infinite  = true;
+        fr.farPlane  = rawFar + 1.0f;
+    } else {
+        fr.nearPlane = 0.1f;
+        fr.farPlane  = 1000.0f;
+        fr.infinite  = false;
+    }
+
+    if (!isFrustumValueSet(rawFov)) rawFov = 90.0f;
+    if (rawFov > 10.0f) rawFov *= 0.017453292519943295f;
+    fr.verticalFov = std::clamp(rawFov, 0.05f, 3.05f);
+    fr.inverted    = depthInvHint;
+    fr.fromMatrix  = false;
+    return fr;
+}
+
+static inline DXGI_FORMAT getHudlessTargetDxgiFormat(int precisionGroup) {
+    switch (precisionGroup) {
+        case 0: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case 1: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case 2: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case 5: return DXGI_FORMAT_R11G11B10_FLOAT;
+        case 6: return DXGI_FORMAT_R10G10B10A2_UNORM;
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+static inline DXGI_FORMAT resolveSrvFormat(DXGI_FORMAT fmt, bool isDepth) {
+    if (isDepth) {
+        switch (fmt) {
+            case DXGI_FORMAT_D32_FLOAT:
+            case DXGI_FORMAT_R32_TYPELESS:
+            case DXGI_FORMAT_R32_FLOAT:                return DXGI_FORMAT_R32_FLOAT;
+            case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            case DXGI_FORMAT_R32G8X24_TYPELESS:
+            case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+            case DXGI_FORMAT_D24_UNORM_S8_UINT:
+            case DXGI_FORMAT_R24G8_TYPELESS:
+            case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:    return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+            case DXGI_FORMAT_D16_UNORM:
+            case DXGI_FORMAT_R16_TYPELESS:
+            case DXGI_FORMAT_R16_UNORM:                return DXGI_FORMAT_R16_UNORM;
+            case DXGI_FORMAT_R16_FLOAT:                return DXGI_FORMAT_R16_FLOAT;
+            default:                                   return DXGI_FORMAT_UNKNOWN;
+        }
+    }
+    switch (fmt) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R32G32_TYPELESS:       return DXGI_FORMAT_R32G32_FLOAT;
+        case DXGI_FORMAT_R16G16_TYPELESS:       return DXGI_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R32_TYPELESS:          return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R16_TYPELESS:          return DXGI_FORMAT_R16_FLOAT;
+        default:                                return fmt;
+    }
+}
+
+static inline bool isSrgbDxgiFormat(DXGI_FORMAT fmt) {
+    return fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+// RegionConvert cs_5_0 shader: handles non-zero subrect offsets, resolution/format conversion
+// (Depth/MVecs/HUDLess), sRGB re-encoding, and lens distortion (DLSSG.BidirectionalDistortionField).
+// Zero overhead when inputs are already full-frame, format-compatible, and undistorted.
+static const char kRegionConvertHlsl[] = R"HLSL(
+cbuffer Params : register(b0) {
+    int2   sourceOffset;
+    int2   sourceSize;
+    int2   targetOffset;
+    int2   targetSize;
+    float4 scale;
+    float4 bias;
+    int2   fieldOffset;
+    int2   fieldSize;
+    float2 fieldScale;
+    float2 fieldBias;
+    uint   encodeSrgb;
+    uint   mode;
+};
+Texture2D<float4>   SourceTexture      : register(t0);
+Texture2D<float4>   FieldTexture       : register(t1);
+RWTexture2D<float4> DestinationTexture : register(u0);
+
+float2 sampleDistortionField(float2 uv) {
+    float2 pos = clamp(uv * float2(fieldSize) - 0.5f, 0.0f, float2(max(fieldSize - 1, int2(0, 0))));
+    int2 p0 = int2(pos);
+    int2 p1 = min(p0 + 1, max(fieldSize - 1, int2(0, 0)));
+    float2 w = pos - float2(p0);
+    float2 a = FieldTexture.Load(int3(fieldOffset + p0, 0)).rg;
+    float2 b = FieldTexture.Load(int3(fieldOffset + int2(p1.x, p0.y), 0)).rg;
+    float2 c = FieldTexture.Load(int3(fieldOffset + int2(p0.x, p1.y), 0)).rg;
+    float2 d = FieldTexture.Load(int3(fieldOffset + p1, 0)).rg;
+    return lerp(lerp(a, b, w.x), lerp(c, d, w.x), w.y) * fieldScale + fieldBias;
+}
+
+float2 findDistortedUv(float2 undistorted, float2 distorted) {
+    [unroll]
+    for (int i = 0; i < 3; ++i) {
+        float2 fld = sampleDistortionField(distorted);
+        float2 err = distorted + fld - undistorted;
+        float2 texel = float2(distorted.x < 0.5f ? 1.0f : -1.0f, distorted.y < 0.5f ? 1.0f : -1.0f) / float2(max(fieldSize, int2(1, 1)));
+        float2 dx = (sampleDistortionField(distorted + float2(texel.x, 0.0f)) - fld) / texel.x + float2(1.0f, 0.0f);
+        float2 dy = (sampleDistortionField(distorted + float2(0.0f, texel.y)) - fld) / texel.y + float2(0.0f, 1.0f);
+        float det = dx.x * dy.y - dy.x * dx.y;
+        float2 chg = err;
+        if (det > 0.05f) {
+            chg = float2(dy.y * err.x - dy.x * err.y, dx.x * err.y - dx.y * err.x) / det;
+        }
+        distorted -= clamp(chg, -0.25f, 0.25f);
+    }
+    return distorted;
+}
+
+float3 linearToSrgb(float3 c) {
+    float3 x = saturate(c);
+    float3 lo = x * 12.92f;
+    float3 hi = 1.055f * pow(max(x, 1e-7f), 1.0f / 2.4f) - 0.055f;
+    return lerp(hi, lo, step(x, 0.0031308f));
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint dstW, dstH;
+    DestinationTexture.GetDimensions(dstW, dstH);
+    if (tid.x >= dstW || tid.y >= dstH) return;
+
+    int2 pos = int2(tid.xy) - targetOffset;
+    if (pos.x < 0 || pos.y < 0 || pos.x >= targetSize.x || pos.y >= targetSize.y) {
+        DestinationTexture[tid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    float2 uv = (float2(pos) + 0.5f) / float2(max(targetSize, int2(1, 1)));
+    float2 undistorted = uv;
+    if (mode != 0u) {
+        undistorted += sampleDistortionField(uv);
+    }
+
+    int2 srcCoord = clamp(int2(floor(undistorted * float2(sourceSize))), int2(0, 0), max(sourceSize - 1, int2(0, 0)));
+    float4 val = SourceTexture.Load(int3(sourceOffset + srcCoord, 0)) * scale + bias;
+
+    if (mode == 2u) {
+        float2 distorted = findDistortedUv(undistorted + val.xy, uv + val.xy);
+        val = float4((distorted - uv) * float2(targetSize), 0.0f, 0.0f);
+    }
+    if (encodeSrgb != 0u) {
+        val.rgb = linearToSrgb(val.rgb);
+    }
+    DestinationTexture[tid.xy] = val;
+}
+)HLSL";
+
+struct RegionConvertConstants {
+    int32_t  sourceOffset[2];
+    int32_t  sourceSize[2];
+    int32_t  targetOffset[2];
+    int32_t  targetSize[2];
+    float    scale[4];
+    float    bias[4];
+    int32_t  fieldOffset[2];
+    int32_t  fieldSize[2];
+    float    fieldScale[2];
+    float    fieldBias[2];
+    uint32_t encodeSrgb;
+    uint32_t mode; // 0=Copy, 1=Distort, 2=DistortVelocity
+};
+static_assert(sizeof(RegionConvertConstants) == 26u * 4u, "RegionConvertConstants size mismatch");
+
+struct RetiredD3D12Resource {
+    ID3D12Resource* res = nullptr;
+    uint64_t        retireFrame = 0;
+};
+
+struct RegionConvertTarget {
+    ID3D12Resource* tex = nullptr;
+    uint32_t        w   = 0;
+    uint32_t        h   = 0;
+    DXGI_FORMAT     fmt = DXGI_FORMAT_UNKNOWN;
+
+    void release() {
+        if (tex) { tex->Release(); tex = nullptr; }
+        w = 0; h = 0; fmt = DXGI_FORMAT_UNKNOWN;
+    }
+};
+
 // Track camera basis across frames to reject static dummy bases (such as OptiScaler FlipMeter's
 // Pos=(0,0,0), Up=(0,0,1), Right=(0,1,0), Fwd=(1,0,0) fallback when a game supplies no camera vectors).
 struct CameraBasisTracker {
@@ -673,14 +1016,65 @@ struct BridgeState {
     NVSDK_NGX_Handle handle{ 0x4E454647u }; // 'NEFG'
     bool            featureActive = false;
     bool            initialized = false;
+    bool            historyLost = true;
     bool            copyMismatchLogged = false;
     bool            hudlessMismatchLogged = false;
+    bool            hdrLumQueried = false;
+    float           hdrMinLum = 0.0001f;
+    float           hdrMaxLum = 1000.0f;
     uint32_t        lastFrameId = 0xFFFFFFFFu;
     uint32_t        lastMult = 2;
     CameraBasisTracker camTracker{};
+
+    // Lazy RegionConvert GPU resources (0 bytes / 0 ms unless subrect/format/distortion conversion is required)
+    ID3D12RootSignature*  rcRs = nullptr;
+    ID3D12PipelineState*  rcPso = nullptr;
+    ID3D12DescriptorHeap* rcHeap = nullptr;
+    UINT                  rcDescInc = 0;
+    uint32_t              rcSliceSeq = 0;
+    bool                  rcFailed = false;
+    RegionConvertTarget   rcDepth{};
+    RegionConvertTarget   rcMvecs{};
+    RegionConvertTarget   rcHudless{};
+    std::vector<RetiredD3D12Resource> rcRetired;
 };
 
 static BridgeState g_dlssg;
+
+static void drainRetiredRegionTargetsLocked(bool releaseAll) {
+    if (g_dlssg.rcRetired.empty()) return;
+    if (releaseAll) {
+        for (auto& r : g_dlssg.rcRetired) {
+            if (r.res) r.res->Release();
+        }
+        g_dlssg.rcRetired.clear();
+        return;
+    }
+    const uint64_t curF = g_dlssg.frameIdSeq;
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < g_dlssg.rcRetired.size(); ++i) {
+        auto& r = g_dlssg.rcRetired[i];
+        if (curF >= r.retireFrame + 8ULL) {
+            if (r.res) r.res->Release();
+        } else {
+            g_dlssg.rcRetired[writeIdx++] = r;
+        }
+    }
+    g_dlssg.rcRetired.resize(writeIdx);
+}
+
+static void releaseRegionConvertLocked() {
+    drainRetiredRegionTargetsLocked(true);
+    g_dlssg.rcDepth.release();
+    g_dlssg.rcMvecs.release();
+    g_dlssg.rcHudless.release();
+    if (g_dlssg.rcPso)  { g_dlssg.rcPso->Release();  g_dlssg.rcPso = nullptr; }
+    if (g_dlssg.rcRs)   { g_dlssg.rcRs->Release();   g_dlssg.rcRs = nullptr; }
+    if (g_dlssg.rcHeap) { g_dlssg.rcHeap->Release(); g_dlssg.rcHeap = nullptr; }
+    g_dlssg.rcDescInc = 0;
+    g_dlssg.rcSliceSeq = 0;
+    g_dlssg.rcFailed = false;
+}
 
 static void releaseScratchLocked() {
     if (g_dlssg.g0Scratch) {
@@ -690,6 +1084,243 @@ static void releaseScratchLocked() {
     g_dlssg.g0ScratchW = 0;
     g_dlssg.g0ScratchH = 0;
     g_dlssg.g0ScratchFmt = DXGI_FORMAT_UNKNOWN;
+}
+
+static inline void queryHdrLuminanceRangeLocked(ID3D12Device* dev, float& outMin, float& outMax) {
+    if (!g_dlssg.hdrLumQueried && dev) {
+        g_dlssg.hdrLumQueried = true;
+        g_dlssg.hdrMinLum = 0.0001f;
+        g_dlssg.hdrMaxLum = 1000.0f;
+        HMODULE hDxgi = LoadLibraryExA("dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!hDxgi) hDxgi = LoadLibraryA("dxgi.dll");
+        using PfnCreateFactory1 = HRESULT (WINAPI*)(REFIID, void**);
+        auto pCreateFac = hDxgi ? reinterpret_cast<PfnCreateFactory1>(reinterpret_cast<void*>(GetProcAddress(hDxgi, "CreateDXGIFactory1"))) : nullptr;
+        if (pCreateFac) {
+            const LUID devLuid = dev->GetAdapterLuid();
+            IDXGIFactory1* fac = nullptr;
+            if (SUCCEEDED(pCreateFac(IID_PPV_ARGS(&fac))) && fac) {
+                bool found = false;
+                IDXGIAdapter1* adp = nullptr;
+                for (UINT i = 0; !found && fac->EnumAdapters1(i, &adp) == S_OK; ++i) {
+                    DXGI_ADAPTER_DESC1 ad{};
+                    if (SUCCEEDED(adp->GetDesc1(&ad)) &&
+                        ad.AdapterLuid.LowPart == devLuid.LowPart &&
+                        ad.AdapterLuid.HighPart == devLuid.HighPart)
+                    {
+                        IDXGIOutput* outp = nullptr;
+                        for (UINT j = 0; !found && adp->EnumOutputs(j, &outp) == S_OK; ++j) {
+                            IDXGIOutput6* out6 = nullptr;
+                            if (SUCCEEDED(outp->QueryInterface(IID_PPV_ARGS(&out6))) && out6) {
+                                DXGI_OUTPUT_DESC1 od{};
+                                if (SUCCEEDED(out6->GetDesc1(&od)) &&
+                                    od.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 &&
+                                    od.MaxLuminance > 100.0f)
+                                {
+                                    g_dlssg.hdrMinLum = std::max(od.MinLuminance, 0.0001f);
+                                    g_dlssg.hdrMaxLum = od.MaxLuminance;
+                                    found = true;
+                                }
+                                out6->Release();
+                            }
+                            outp->Release();
+                        }
+                    }
+                    adp->Release();
+                }
+                fac->Release();
+            }
+        }
+    }
+    outMin = g_dlssg.hdrMinLum;
+    outMax = g_dlssg.hdrMaxLum;
+}
+
+static bool ensureRegionConvertPipelineLocked(ID3D12Device* dev) {
+    if (!dev || g_dlssg.rcFailed) return false;
+    if (g_dlssg.rcPso && g_dlssg.rcRs && g_dlssg.rcHeap) return true;
+
+    using PfnD3DCompile = HRESULT (WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+                                            LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+    using PfnSerRS = HRESULT (WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+
+    HMODULE hc = LoadLibraryExA("d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hc) hc = LoadLibraryA("d3dcompiler_47.dll");
+    auto pCompile = hc ? reinterpret_cast<PfnD3DCompile>(reinterpret_cast<void*>(GetProcAddress(hc, "D3DCompile"))) : nullptr;
+
+    HMODULE h12 = GetModuleHandleA("d3d12.dll");
+    if (!h12) h12 = LoadLibraryExA("d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto pSerRs = h12 ? reinterpret_cast<PfnSerRS>(reinterpret_cast<void*>(GetProcAddress(h12, "D3D12SerializeRootSignature"))) : nullptr;
+    if (!pCompile || !pSerRs) { g_dlssg.rcFailed = true; return false; }
+
+    ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
+    HRESULT hr = pCompile(kRegionConvertHlsl, sizeof(kRegionConvertHlsl) - 1, "dlssg_region_convert",
+                          nullptr, nullptr, "main", "cs_5_0", 0x4002u, 0, &cs, &err);
+    if (err) err->Release();
+    if (FAILED(hr) || !cs) { g_dlssg.rcFailed = true; return false; }
+
+    D3D12_DESCRIPTOR_RANGE srvRange{};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 2;
+    srvRange.BaseShaderRegister = 0; // t0..t1
+    D3D12_DESCRIPTOR_RANGE uavRange{};
+    uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    uavRange.NumDescriptors = 1;
+    uavRange.BaseShaderRegister = 0; // u0
+
+    D3D12_ROOT_PARAMETER rp[3]{};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rp[0].Constants = { 0, 0, 26u }; // b0
+    rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[1].DescriptorTable = { 1, &srvRange };
+    rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[2].DescriptorTable = { 1, &uavRange };
+    rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC rsd = { 3, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+    ID3DBlob* sig = nullptr; ID3DBlob* serr = nullptr;
+    hr = pSerRs(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &serr);
+    if (serr) serr->Release();
+    if (FAILED(hr) || !sig) { cs->Release(); g_dlssg.rcFailed = true; return false; }
+
+    hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_dlssg.rcRs));
+    sig->Release();
+    if (FAILED(hr) || !g_dlssg.rcRs) { cs->Release(); g_dlssg.rcFailed = true; return false; }
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = g_dlssg.rcRs;
+    pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+    hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_dlssg.rcPso));
+    cs->Release();
+    if (FAILED(hr) || !g_dlssg.rcPso) { releaseRegionConvertLocked(); g_dlssg.rcFailed = true; return false; }
+
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = 16u * 3u;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_dlssg.rcHeap));
+    if (FAILED(hr) || !g_dlssg.rcHeap) { releaseRegionConvertLocked(); g_dlssg.rcFailed = true; return false; }
+    g_dlssg.rcDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    return true;
+}
+
+static ID3D12Resource* ensureRegionConvertTargetLocked(
+    ID3D12Device* dev, RegionConvertTarget& slot, uint32_t w, uint32_t h, DXGI_FORMAT fmt)
+{
+    if (!dev || w == 0 || h == 0 || fmt == DXGI_FORMAT_UNKNOWN) return nullptr;
+    drainRetiredRegionTargetsLocked(false);
+    if (slot.tex && slot.w == w && slot.h == h && slot.fmt == fmt) return slot.tex;
+    if (slot.tex) {
+        // Defer Release() by 8 frames so in-flight GPU work during DRS resolution changes never hits UAF/TDR!
+        g_dlssg.rcRetired.push_back({ slot.tex, g_dlssg.frameIdSeq });
+        slot.tex = nullptr;
+        slot.w = 0; slot.h = 0; slot.fmt = DXGI_FORMAT_UNKNOWN;
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = w;
+    rd.Height = h;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = fmt;
+    rd.SampleDesc.Count = 1;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (FAILED(dev->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&slot.tex)))) {
+        slot.tex = nullptr;
+        return nullptr;
+    }
+    slot.w = w; slot.h = h; slot.fmt = fmt;
+    return slot.tex;
+}
+
+static ID3D12Resource* dispatchRegionConvertLocked(
+    ID3D12Device* dev,
+    ID3D12GraphicsCommandList* cl,
+    RegionConvertTarget& dstSlot,
+    uint32_t dstW, uint32_t dstH, DXGI_FORMAT dstFmt,
+    ID3D12Resource* src, D3D12_RESOURCE_STATES srcState, bool srcIsDepth,
+    ID3D12Resource* field, D3D12_RESOURCE_STATES fieldState,
+    const RegionConvertConstants& rc)
+{
+    if (!dev || !cl || !src || !ensureRegionConvertPipelineLocked(dev)) return nullptr;
+    const DXGI_FORMAT srcSrvFmt = resolveSrvFormat(src->GetDesc().Format, srcIsDepth);
+    if (srcSrvFmt == DXGI_FORMAT_UNKNOWN) return nullptr;
+    DXGI_FORMAT fldSrvFmt = srcSrvFmt;
+    if (field) {
+        fldSrvFmt = resolveSrvFormat(field->GetDesc().Format, false);
+        if (fldSrvFmt == DXGI_FORMAT_UNKNOWN) return nullptr;
+    }
+    ID3D12Resource* dst = ensureRegionConvertTargetLocked(dev, dstSlot, dstW, dstH, dstFmt);
+    if (!dst) return nullptr;
+
+    const uint32_t slice = (g_dlssg.rcSliceSeq++) & 15u;
+    const SIZE_T cpuBase = g_dlssg.rcHeap->GetCPUDescriptorHandleForHeapStart().ptr + (SIZE_T)(slice * 3u) * g_dlssg.rcDescInc;
+    const UINT64 gpuBase = g_dlssg.rcHeap->GetGPUDescriptorHandleForHeapStart().ptr + (UINT64)(slice * 3u) * g_dlssg.rcDescInc;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC s0{};
+    s0.Format = srcSrvFmt;
+    s0.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    s0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    s0.Texture2D.MipLevels = 1;
+    dev->CreateShaderResourceView(src, &s0, { cpuBase + 0u * g_dlssg.rcDescInc });
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC s1{};
+    s1.Format = fldSrvFmt;
+    s1.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    s1.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    s1.Texture2D.MipLevels = 1;
+    dev->CreateShaderResourceView(field ? field : src, &s1, { cpuBase + 1u * g_dlssg.rcDescInc });
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u0{};
+    u0.Format = dstFmt;
+    u0.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    dev->CreateUnorderedAccessView(dst, nullptr, &u0, { cpuBase + 2u * g_dlssg.rcDescInc });
+
+    constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const bool transSrc = ((srcState & kRead) == 0);
+    const bool transFld = (field != nullptr && field != src && ((fieldState & kRead) == 0));
+
+    D3D12_RESOURCE_BARRIER bIn[3]{};
+    UINT nIn = 0;
+    if (transSrc) {
+        bIn[nIn].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[nIn++].Transition = { src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, srcState, kRead };
+    }
+    if (transFld) {
+        bIn[nIn].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[nIn++].Transition = { field, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, fieldState, kRead };
+    }
+    bIn[nIn].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bIn[nIn++].Transition = { dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+    cl->ResourceBarrier(nIn, bIn);
+
+    ID3D12DescriptorHeap* heaps[1] = { g_dlssg.rcHeap };
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetComputeRootSignature(g_dlssg.rcRs);
+    cl->SetPipelineState(g_dlssg.rcPso);
+    cl->SetComputeRoot32BitConstants(0, 26u, &rc, 0);
+    cl->SetComputeRootDescriptorTable(1, { gpuBase });
+    cl->SetComputeRootDescriptorTable(2, { gpuBase + 2ULL * g_dlssg.rcDescInc });
+    cl->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1);
+
+    D3D12_RESOURCE_BARRIER bOut[3]{};
+    UINT nOut = 0;
+    bOut[nOut].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bOut[nOut++].Transition = { dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST };
+    if (transFld) {
+        bOut[nOut].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[nOut++].Transition = { field, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kRead, fieldState };
+    }
+    if (transSrc) {
+        bOut[nOut].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[nOut++].Transition = { src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kRead, srcState };
+    }
+    cl->ResourceBarrier(nOut, bOut);
+    return dst;
 }
 
 static inline DXGI_FORMAT stripSrgbForUav(DXGI_FORMAT fmt) {
