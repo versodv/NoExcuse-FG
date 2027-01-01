@@ -262,10 +262,13 @@ static const char kDiagInspHlsl[] =
     "RWByteAddressBuffer Out   : register(u0);\n"
     "float3 s2l(float3 c) { float3 x = max(c, 0.0f); return x * (x * (x * 0.305306011f + 0.682171111f) + 0.012522878f); }\n"
     "float hudA(float3 a, float3 b) {\n"
-    "  float3 d = abs(a - b); if (max(d.r, max(d.g, d.b)) <= 0.002f) return 0.0f;\n"
-    "  float3 la = (tf == 0u) ? s2l(a) : a; float3 lb = (tf == 0u) ? s2l(b) : b;\n"
+    "  float3 d = abs(a - b);\n"
+    "  float thr = (tf == 0u) ? 0.006f : ((tf == 2u) ? 0.005f : 0.002f);\n"
+    "  if (max(d.r, max(d.g, d.b)) <= thr) return 0.0f;\n"
+    "  float3 la = (tf == 0u) ? s2l(a) : max(a, 0.0f);\n"
+    "  float3 lb = (tf == 0u) ? s2l(b) : max(b, 0.0f);\n"
     "  float3 mx = max(la, lb); float3 mn = min(la, lb);\n"
-    "  float3 rt = float3(mx.r!=0?mn.r/mx.r:0, mx.g!=0?mn.g/mx.g:0, mx.b!=0?mn.b/mx.b:0);\n"
+    "  float3 rt = float3(mx.r>1e-6f?mn.r/mx.r:1.0f, mx.g>1e-6f?mn.g/mx.g:1.0f, mx.b>1e-6f?mn.b/mx.b:1.0f);\n"
     "  float3 rel = saturate((1.0f - rt) * 10.0f);\n"
     "  return max(rel.r, max(rel.g, rel.b));\n"
     "}\n"
@@ -367,15 +370,16 @@ static DWORD WINAPI pass190PrewarmProc(LPVOID param) {
         }
         return InterlockedCompareExchange(&cp->prewarmCancel, 0, 0) == 0;
     };
-    // Defer 150ms so short-lived probe / stress contexts exit with zero wasted work.
-    if (!sleepCancelable(150)) return 0;
+    // Defer 30ms so short-lived probe contexts exit with zero wasted work, while precompiling the
+    // diagnostic/HUDLess inspector CS blob BEFORE seq==6 arrives on the render thread (0.0ms render-thread compile!).
+    if (!sleepCancelable(30)) return 0;
 
     // Precompile diagnostic/HUDLess inspector HLSL blob once on CPU (0 GPU/device lock!).
     if (ID3DBlob* b = ensureDiagInspCsBlob()) {
         b->Release();
     }
-    // Wait another 250ms so initial gameplay frames / active multiplier + diagInspPso compile with zero UMD lock contention.
-    if (!sleepCancelable(250)) return 0;
+    // Wait another 370ms so initial gameplay frames / active multiplier + diagInspPso compile with zero UMD lock contention.
+    if (!sleepCancelable(370)) return 0;
 
     EngineState::Pass190Set* ps = cp->set4k.hasDesc ? &cp->set4k : (cp->set8k.hasDesc ? &cp->set8k : nullptr);
     if (!ps) return 0;
@@ -508,6 +512,9 @@ static bool runDiagPass190Inspector(
             const uint32_t badValCnt    = ((u[32] >> 16u) & 0xFFu);
             const float    meanAbsDiff  = std::isfinite(f[33]) ? f[33] : 0.0f;
             const int hudAtt = (int)u[6];
+            if (wantGuard || g_mfg.pacingDiagEnabled) {
+                onB0HudAttObserved(hudAtt);
+            }
             if (wantGuard && hudAtt != 0) {
                 const bool isReset = ((int)u[4] != 0);
                 const float maxFlow = f[19];
@@ -518,12 +525,12 @@ static bool runDiagPass190Inspector(
                 // Only treat moderate hi/mid grid diff as broken when HUDLess itself is dim/empty (rgb1Lit < 6);
                 // a live, illuminated, frame-updating 3D HUDLess under a full-screen 2D menu/pause/map/vignette
                 // (e.g. Cyberpunk 2077 FSR 3.1 -> MLFG 4.0.2 with rgb1Lit=25/25, staleSame=3/25) must NEVER false-trip!
-                // However, if active gameplay motion (hasRealGameplayMotion && staleSame < 18) STILL yields hiCnt >= 20/25
-                // and midCnt >= 22/25 with meanAbsDiff >= 0.045, HUDLess is from an incompatible tonemap/post-process stage
-                // (e.g. OptiScaler Extended HUDFix in PoE 2: hiCnt=25/25, meanDiff=0.098), which causes pass190 earlyBypass
-                // to copy hudUi on 100% of pixels (duplicate frames / zero interpolation) -> detach it!
+                // However, if active gameplay motion (hasRealGameplayMotion && staleSame < 16) STILL yields near-total
+                // full-screen mismatch (hiCnt >= 23/25, midCnt >= 24/25, meanAbsDiff >= 0.075), HUDLess is from an
+                // incompatible tonemap/post-process stage (e.g. OptiScaler Extended HUDFix in PoE 2: hiCnt=25/25,
+                // meanDiff=0.098), causing pass190 earlyBypass on ~100% of pixels -> detach it!
                 const bool mismatchBroken    = (rgb1Lit < 6u && uiLit >= 6u && (hiCnt >= 14u || midCnt >= 18u || (midCnt >= 14u && meanAbsDiff > 0.06f)));
-                const bool tonemapMismatch   = (hasRealGameplayMotion && uiLit >= 8u && staleSameCnt < 18u && hiCnt >= 20u && midCnt >= 22u && meanAbsDiff >= 0.045f);
+                const bool tonemapMismatch   = (hasRealGameplayMotion && rgb1Lit >= 6u && uiLit >= 8u && staleSameCnt < 16u && hiCnt >= 23u && midCnt >= 24u && meanAbsDiff >= 0.075f);
                 const bool staleFrozenBroken = (std::isfinite(maxFlow) && maxFlow > 0.008f && uiLit >= 8u && staleSameCnt >= 23u);
                 const bool brokenHudless     = corruptVal || exactZeroBroken || mismatchBroken || tonemapMismatch || staleFrozenBroken;
                 // Static/low-flow persistent exact-zero HUDLess (e.g. Cyberpunk 2077 native FSR4 where black HUDLess
@@ -756,12 +763,20 @@ static bool tryFusedMultiDispatch(
         return false;
     }
     const bool hasT7 = (capT[6] != 0);
+    const bool cpuHudless = g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire);
+    if (!hasT7 && cpuHudless) {
+        if (!g_mfg.hasT7MissingLogged && g_mfg.log) {
+            g_mfg.hasT7MissingLogged = true;
+            g_mfg.log("[RDNA-MLFG] MFG: HUDLess=YES active but t7 SRV missing from recent copies (head=%u cap=%u) -> fallback to multi-dispatch to preserve HUDLess!\n",
+                g_mfg.recentCopyHead, EngineState::RECENT_COPY_CAP);
+        }
+        return false;
+    }
     if (!hasT7) capT[6] = capT[1]; // safe valid dummy SRV when HUDLess=NO
 
     const bool postHudComposited = hasPostHudComposite();
     // Decide HUDLess=YES vs HUDLess=NO BEFORE lazy resource & PSO creation!
-    const bool noHudlessNow = (!hasT7 || !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire)) &&
-                              !postHudComposited;
+    const bool noHudlessNow = !cpuHudless && !postHudComposited;
 
     if (!ensureMultiResources(cp, noHudlessNow)) return false;
     if (noHudlessNow && !cp->ghostMaskBuf) return false;

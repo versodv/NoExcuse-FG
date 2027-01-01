@@ -1801,6 +1801,7 @@ static ffxReturnCode_t callOrigCreateContextUpgrade(ffxContext* context, ffxApiH
 struct CachedFgConfigure {
     ffxContext ctx = nullptr;
     alignas(16) uint8_t cfg[144] = {};
+    uint64_t resizeEpoch = 0;
     bool allowAsync = false;
     bool valid = false;
 };
@@ -1808,15 +1809,19 @@ static std::mutex g_fgCfgCacheMtx;
 static std::mutex g_origConfigureMtx;
 static CachedFgConfigure g_fgCfgCache;
 
-static void maybeActivelyDetachBrokenHudless(ffxContext* context, uint64_t curFrameId = 0) {
-    if (g_cfgDisableHudless != 0 || !context || !*context || !g_origConfigure) return;
-    if (!mfg::needsHudlessDetachReconfigure()) return;
+static void maybeActivelySyncHudlessState(ffxContext* context, bool isResetFrame = false, uint64_t curFrameId = 0) {
+    if (!context || !*context || !g_origConfigure) return;
+    mfg::maybeTickHudlessSelfHeal(isResetFrame);
+    const bool wantDetach   = mfg::needsHudlessDetachReconfigure();
+    const bool wantReattach = !wantDetach && mfg::needsHudlessReattachReconfigure();
+    if (!wantDetach && !wantReattach) return;
 
     alignas(16) uint8_t cfgCopy[144] = {};
     bool asyncW = false;
     {
         std::lock_guard<std::mutex> lk(g_fgCfgCacheMtx);
         if (!g_fgCfgCache.valid || g_fgCfgCache.ctx != *context) return;
+        if (wantReattach && g_fgCfgCache.resizeEpoch != mfg::getSwapChainResizeEpoch()) return;
         memcpy(cfgCopy, g_fgCfgCache.cfg, sizeof(cfgCopy));
         asyncW = g_fgCfgCache.allowAsync;
     }
@@ -1824,20 +1829,31 @@ static void maybeActivelyDetachBrokenHudless(ffxContext* context, uint64_t curFr
     if (g_cfgForceSync) { cfgCopy[57] = 0; asyncW = false; }
     else                { cfgCopy[57] = asyncW ? 1 : 0; }
     if (g_cfgDebugPacingLines) *(uint32_t*)(cfgCopy + 112) |= 0x10u;
-    memset(cfgCopy + 64, 0, 48); // Detach broken exact-zero HUDLessColor -> AMD uses presentColor!
+    if (wantDetach) {
+        memset(cfgCopy + 64, 0, 48); // Detach HUDLessColor -> AMD uses presentColor!
+    } else if (*(void* const*)(cfgCopy + 64) == nullptr) {
+        return;
+    }
     if (curFrameId != 0ULL) *(uint64_t*)(cfgCopy + 136) = curFrameId;
 
     ffxReturnCode_t rc = 1;
     {
         std::lock_guard<std::mutex> cfgLk(g_origConfigureMtx);
-        if (!mfg::needsHudlessDetachReconfigure()) return;
+        if (wantDetach && !mfg::needsHudlessDetachReconfigure()) return;
+        if (wantReattach && !mfg::needsHudlessReattachReconfigure()) return;
         rc = g_origConfigure(context, (const ffxApiHeader*)cfgCopy);
     }
     if (rc == 0) {
-        mfg::onTeleFgConfigure(asyncW, false, true);
-        logMsg("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Actively detached broken HUDLess via ffxConfigure (rc=0) -> AMD now interpolating on presentColor!\n");
+        mfg::onTeleFgConfigure(asyncW, wantReattach, true);
+        if (wantDetach) {
+            logMsg("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Actively detached HUDLess via ffxConfigure (rc=0) -> AMD now interpolating on presentColor!\n");
+        } else {
+            logMsg("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Actively re-attached HUDLess via ffxConfigure (rc=0, mode=%d)!\n",
+                   mfg::getDisableHudlessCfg());
+        }
     } else {
-        logMsg("[RDNA-MLFG] AUTO-HUDLESS-GUARD WARN: Active ffxConfigure HUDLess detach returned rc=%u\n", rc);
+        logMsg("[RDNA-MLFG] AUTO-HUDLESS-GUARD WARN: Active ffxConfigure HUDLess %s returned rc=%u\n",
+               wantDetach ? "detach" : "re-attach", rc);
     }
 }
 
@@ -2345,17 +2361,19 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
                             ((mfg::getFgCreateFlags() & 0x1u) != 0u));
         bool effAsync    = (asyncW && !modAsyncOff) || modAsyncOn;
         bool modFlags    = (g_cfgDebugPacingLines && ((origFlags & 0x10u) == 0));
+        const int curDhMode = mfg::getDisableHudlessCfg();
         bool modHudless  = (hudRes != nullptr) &&
-                           (g_cfgDisableHudless == 1 || (g_cfgDisableHudless == 0 && mfg::shouldAutoDisableHudless()));
+                           (curDhMode == 1 || (curDhMode == 0 && mfg::shouldAutoDisableHudless()));
         {
             std::lock_guard<std::mutex> clk(g_fgCfgCacheMtx);
             if (context && *context && fgEn && hudRes != nullptr) {
                 g_fgCfgCache.ctx = *context;
                 memcpy(g_fgCfgCache.cfg, raw, sizeof(g_fgCfgCache.cfg));
                 ((ffxApiHeader*)g_fgCfgCache.cfg)->pNext = nullptr;
+                g_fgCfgCache.resizeEpoch = mfg::getSwapChainResizeEpoch();
                 g_fgCfgCache.allowAsync = effAsync;
                 g_fgCfgCache.valid = true;
-            } else if (context && *context && g_fgCfgCache.ctx == *context && !fgEn) {
+            } else if (context && *context && g_fgCfgCache.ctx == *context && (!fgEn || hudRes == nullptr)) {
                 g_fgCfgCache.valid = false;
             }
         }
@@ -2507,7 +2525,8 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
     // Lock-free hot path once InitializerBuffer FP16 tail is uploaded (zero mutex at 2x!)
     if (g_origDispatch && g_pendingTailUploads.load(std::memory_order_acquire) == 0) {
         if (desc && desc->type == 0x00020003ULL) {
-            maybeActivelyDetachBrokenHudless(context);
+            const uint8_t* dr = (const uint8_t*)desc;
+            maybeActivelySyncHudlessState(context, dr[268] != 0, *(const uint64_t*)(dr + 304));
             if (g_cfgTargetBaseFps > 0) pacingWaitTargetFps();
             if (g_cfgEnablePacingStats) recordFgPacingSample();
             return mfg::dispatchFrameGenMfg(context, desc, (uint32_t(*)(void*, const void*))g_origDispatch);
@@ -2592,7 +2611,8 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
     }
 
     if (desc && desc->type == 0x00020003ULL) {
-        maybeActivelyDetachBrokenHudless(context);
+        const uint8_t* dr = (const uint8_t*)desc;
+        maybeActivelySyncHudlessState(context, dr[268] != 0, *(const uint64_t*)(dr + 304));
         if (g_cfgTargetBaseFps > 0) pacingWaitTargetFps();
         if (g_cfgEnablePacingStats) recordFgPacingSample();
         return mfg::dispatchFrameGenMfg(context, desc, (uint32_t(*)(void*, const void*))g_origDispatch);
@@ -2666,13 +2686,16 @@ static void optiFgDrawTab(void*) {
         api->TextDisabled(stBuf);
     }
 
-    // Live HUDLess diagnostic badge & OptiScaler Extended HudFix hint (Issue #11)
+    // Live HUDLess diagnostic badge & OptiScaler FGInput/HUDFix guidance (Issue #11 / #20)
     if (snap.hudlessStatus == 2 || snap.hudlessStatus == 5) {
         const char* warnTxt = (snap.hudlessStatus == 2)
-            ? "HUDLess: NO (Fallback) — Enable OptiScaler HudFix / Extended HudFix for cleanest edges & HUD"
-            : "HUDLess: NO (Not Provided) — Enable OptiScaler HudFix / Extended HudFix for cleanest edges & HUD";
+            ? "HUDLess: NO (Fallback) - Use OptiScaler FGInput=dlssg or enable HUDFix / Extended HudFix"
+            : "HUDLess: NO (Not Provided) - Use OptiScaler FGInput=dlssg or enable HUDFix / Extended HudFix";
         if (OPTI_API_HAS(api, TextColored)) api->TextColored(0.98f, 0.74f, 0.24f, 1.0f, warnTxt);
         else if (OPTI_API_HAS(api, TextDisabled)) api->TextDisabled(warnTxt);
+        if (OPTI_API_HAS(api, ItemTooltip)) {
+            api->ItemTooltip("For cleanest 3x-6x character edges and HUD: set OptiScaler FGInput=dlssg if the game supports DLSSG/Streamline, otherwise enable OptiScaler HUDFix=true (or Extended HudFix).");
+        }
     } else if (snap.hudlessStatus == 1) {
         if (OPTI_API_HAS(api, TextColored)) api->TextColored(0.36f, 0.90f, 0.56f, 1.0f, "HUDLess: YES (Clean Native Pipeline)");
         else if (OPTI_API_HAS(api, TextDisabled)) api->TextDisabled("HUDLess: YES (Clean Native Pipeline)");
@@ -3480,6 +3503,12 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     const uint32_t bbFfxFmt = dlssg_bridge::dxgiToFfxFormat(dispFmt);
     const int      bbGrp    = dlssg_bridge::ffxFormatPrecisionGroup(bbFfxFmt);
     uint32_t hudlessFfxFmt = 0u;
+    uint32_t hudlessOverrideFfxFmt = 0u;
+    unsigned int rawHudlessStateUI = (unsigned int)D3D12_RESOURCE_STATE_COPY_DEST;
+    if (!dlssg_bridge::ngxGetUI(InParameters, "DLSSG.HUDLessState", rawHudlessStateUI, (unsigned int)D3D12_RESOURCE_STATE_COPY_DEST)) {
+        dlssg_bridge::ngxGetUI(InParameters, "DLSSG.HUDLess.State", rawHudlessStateUI, (unsigned int)D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    D3D12_RESOURCE_STATES effHudlessD3dState = (D3D12_RESOURCE_STATES)rawHudlessStateUI;
     ID3D12Resource* effHudless = hudless;
     if (effHudless) {
         const D3D12_RESOURCE_DESC hDesc = effHudless->GetDesc();
@@ -3506,15 +3535,17 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
                 rc.targetOffset[0] = dstR.x; rc.targetOffset[1] = dstR.y;
                 rc.targetSize[0]   = (int32_t)dstR.width; rc.targetSize[1] = (int32_t)dstR.height;
                 rc.scale[0] = rc.scale[1] = rc.scale[2] = rc.scale[3] = 1.0f;
-                rc.encodeSrgb = dlssg_bridge::isSrgbDxgiFormat(hDesc.Format) ? 1u : 0u;
+                rc.encodeSrgb = dlssg_bridge::shouldEncodeSrgbForHudlessConvert(hDesc.Format, bbGrp, hdrFlag != 0u) ? 1u : 0u;
                 rc.mode = 0u;
                 if (ID3D12Resource* convH = dlssg_bridge::dispatchRegionConvertLocked(
                         dlssg_bridge::g_dlssg.device, InCmdList, dlssg_bridge::g_dlssg.rcHudless,
                         dispW, dispH, targetHudDxgi,
-                        effHudless, D3D12_RESOURCE_STATE_COPY_DEST, false,
+                        effHudless, effHudlessD3dState, false,
                         nullptr, D3D12_RESOURCE_STATE_COPY_DEST, rc)) {
                     effHudless = convH;
+                    effHudlessD3dState = D3D12_RESOURCE_STATE_COPY_DEST;
                     const uint32_t convFfxFmt = dlssg_bridge::dxgiToFfxFormat(targetHudDxgi);
+                    hudlessOverrideFfxFmt = convFfxFmt;
                     hudlessFfxFmt = (convFfxFmt != bbFfxFmt) ? convFfxFmt : 0u;
                     convertedHud = true;
                     convertedAnyInput = true;
@@ -3528,6 +3559,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
                 }
                 effHudless = nullptr;
                 hudlessFfxFmt = 0u;
+                hudlessOverrideFfxFmt = 0u;
             }
         }
     }
@@ -3639,7 +3671,13 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     cfg.frameGenerationEnabled = true;
     cfg.allowAsyncWorkloads = false;
     cfg.flags = (1u << 3); // FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY
-    if (effHudless) cfg.HUDLessColor = dlssg_bridge::makeFfxRes(effHudless, (1u << 5), false); // COPY_DEST
+    if (effHudless) {
+        cfg.HUDLessColor = dlssg_bridge::makeFfxRes(
+            effHudless,
+            dlssg_bridge::d3d12StateToFfxState(effHudlessD3dState),
+            false,
+            hudlessOverrideFfxFmt);
+    }
     cfg.generationRect = { backbufferRect.x, backbufferRect.y, (int32_t)backbufferRect.width, (int32_t)backbufferRect.height };
     cfg.frameID = fId;
     ffxConfigure(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&cfg));

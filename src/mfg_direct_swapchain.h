@@ -1332,6 +1332,7 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
     HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT bufCount, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) override {
         const UINT keepProxyCnt = (bufCount > 0) ? bufCount : proxyCount;
         g_mfg.scResizing.store(true, std::memory_order_seq_cst);
+        g_mfg.swapChainResizeEpoch.fetch_add(1, std::memory_order_acq_rel);
         pauseAndDrainAsyncPacer(true);
         drainDirectGameQueueGpu();
         {
@@ -1399,6 +1400,7 @@ struct DirectProxySwapChain final : public IDXGISwapChain4 {
     HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT bufCount, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags, const UINT* nm, IUnknown* const* pq) override {
         const UINT keepProxyCnt = (bufCount > 0) ? bufCount : proxyCount;
         g_mfg.scResizing.store(true, std::memory_order_seq_cst);
+        g_mfg.swapChainResizeEpoch.fetch_add(1, std::memory_order_acq_rel);
         pauseAndDrainAsyncPacer(true);
         drainDirectGameQueueGpu();
         {

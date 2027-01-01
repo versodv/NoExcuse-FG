@@ -5864,6 +5864,28 @@ bool is3dFgSplatEndpointPost(
     return (length((hv3d - vRef) * imgDim) > max(4.0f, 0.35f * vRefPx));
 }
 
+// 5-tap neighborhood 3D FG endpoint guard: catches t=0.5 splat vs t=0.25/0.33/0.67/0.75 silhouette shift
+// and anti-aliased 1-3px character borders without disturbing 2D HUD/crosshair over uniform 3D motion.
+bool is3dFgSplatEndpointNearPost(
+    float2 uChk, float2 vRef, float vRefPx, float resScale,
+    float2 splat0Dim, float2 splat1Dim, float2 imgDim, float2 invImgDim)
+{
+    if (is3dFgSplatEndpointPost(uChk, vRef, vRefPx, splat0Dim, splat1Dim, imgDim)) return true;
+    float dPx = 2.5f * resScale;
+    float2 offs[4] = {
+        float2( dPx * invImgDim.x, 0.0f),
+        float2(-dPx * invImgDim.x, 0.0f),
+        float2(0.0f,  dPx * invImgDim.y),
+        float2(0.0f, -dPx * invImgDim.y)
+    };
+    [unroll]
+    for (int k = 0; k < 4; ++k) {
+        float2 nu = clamp(uChk + offs[k], generationRectMinUV, generationRectMaxUV);
+        if (is3dFgSplatEndpointPost(nu, vRef, vRefPx, splat0Dim, splat1Dim, imgDim)) return true;
+    }
+    return false;
+}
+
 bool hasSplatVelCliffPost(
     float2 uv, float2 v3d, float v3dPx, float resScale,
     float2 splat0Dim, float2 splat1Dim, float2 imgDim, float2 invImgDim)
@@ -6037,11 +6059,11 @@ void rejectGhostPost(
         }
     }
 
-    // 3D foreground guard (depth + G-buffer MV): never mistake 1st-person hands/weapons OR camera-locked
-    // 3rd-person/isometric characters (e.g. Path of Exile 2, log2(zBg)-log2(zFg) ~ 0.06..0.15) for 2D HUD ghosts!
+    // 3D foreground guard (depth + 5-tap G-buffer MV): never mistake 1st-person hands/weapons OR camera-locked /
+    // moving 3rd-person/isometric characters (incl. t!=0.5 silhouette shift) for 2D HUD ghosts!
     if (u0IsHud != u1IsHud) {
         float2 uChk = u0IsHud ? u0 : u1;
-        bool isFg3dEp = is3dFgSplatEndpointPost(uChk, vVec, vPx, splat0Dim, splat1Dim, imgDim);
+        bool isFg3dEp = is3dFgSplatEndpointNearPost(uChk, vVec, vPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim);
         if (!isFg3dEp && hasDepth) {
             float zHud = u0IsHud ? sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).y
                                  : sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).y;
@@ -6120,24 +6142,9 @@ void rejectGhostPost(
     } else if (u1IsHud && !u0IsHud) {
         float g1 = max(max(occFlow1, semiG1), smoothstep(0.052f, 0.018f, dStay1) * smoothstep(gWarpLo, gWarpHi, dWarp));
         k1 *= (1.0f - g1);
-    } else {
-        if (occFlow0 > 0.001f || occFlow1 > 0.001f) {
-            bool uvIsFg3d = hasSplatVelCliffWidePost(uv, vVec, vPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim);
-            if (!uvIsFg3d && hasDepth) {
-                float zHereO = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
-                                   sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
-                float zBgO   = max(sampleLogZ2Post(r_depth0, u0, depthDim, invGenSpan).x,
-                                   sampleLogZ2Post(r_depth1, u1, depthDim, invGenSpan).x);
-                uvIsFg3d = (zBgO > zHereO + 0.06f);
-            }
-            if (uvIsFg3d) {
-                occFlow0 = 0.0f;
-                occFlow1 = 0.0f;
-            }
-        }
-        k0 *= (1.0f - occFlow0);
-        k1 *= (1.0f - occFlow1);
     }
+    // Note: when neither endpoint is a verified 2D HUD ghost (u0IsHud == u1IsHud), NEVER let coarse occFlow0/1
+    // overwrite pass190_multi's per-channel 3D occlusion-resolved output with raw splat samples!
 }
 
 float3 applyUiFixPost(
@@ -6431,10 +6438,18 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     [branch]
     if (WaveActiveAnyTrue(pinCand || semiPinC)) {
         if (pinCand || semiPinC) {
-            float3 b0 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-            float3 b1 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-            float dFwd = percepDiff3(c0, b0);
-            float dBwd = percepDiff3(c1, b1);
+            float2 uvFwdPin = clamp(uv + v3d, generationRectMinUV, generationRectMaxUV);
+            float2 uvBwdPin = clamp(uv - v3d, generationRectMinUV, generationRectMaxUV);
+            float3 b0 = r_input_rgb1.SampleLevel(g_sampler_linear, uvFwdPin, 0.0f).rgb;
+            float3 b1 = r_input_rgb0.SampleLevel(g_sampler_linear, uvBwdPin, 0.0f).rgb;
+            float dFwdRaw = percepDiff3(c0, b0);
+            float dBwdRaw = percepDiff3(c1, b1);
+            // Exclude 3D character disocclusion hits (uv +- v3d landing on a 3D foreground object with MV != v3d)
+            // from being mistaken for static 2D HUD motion defiance!
+            bool fgFwdPin = (dFwdRaw > 0.040f) && is3dFgSplatEndpointPost(uvFwdPin, v3d, v3dPx, splat0Dim, splat1Dim, imgDim);
+            bool fgBwdPin = (dBwdRaw > 0.040f) && is3dFgSplatEndpointPost(uvBwdPin, v3d, v3dPx, splat0Dim, splat1Dim, imgDim);
+            float dFwd = fgFwdPin ? 0.0f : dFwdRaw;
+            float dBwd = fgBwdPin ? 0.0f : dBwdRaw;
             if (pinCand) {
                 float minMove = min(dFwd, dBwd);
                 float maxMove = max(dFwd, dBwd);
@@ -6616,18 +6631,28 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
         if (v3dPx > 2.5f && minLenSq > maxSlowPx * maxSlowPx) {
             float2 hOff = float2(32.0f * resScale * invImgDim.x, 0.0f);
             float2 vOff = float2(0.0f, 12.0f * resScale * invImgDim.y);
+            // Only adopt neighbor slow flow from probes over the SAME 3D background velocity (true 2D UI does not
+            // write to G-buffer MVs, whereas a 3rd-person character 32-64px away DOES -> prevents silhouette halo!).
+            float2 pH0 = clamp(uv + hOff, generationRectMinUV, generationRectMaxUV);
+            float2 pH1 = clamp(uv - hOff, generationRectMinUV, generationRectMaxUV);
+            float2 pV0 = clamp(uv + vOff, generationRectMinUV, generationRectMaxUV);
+            float2 pV1 = clamp(uv - vOff, generationRectMinUV, generationRectMaxUV);
             float2 vc; float lsq;
-            vc = fastVel(uv + hOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
-            vc = fastVel(uv - hOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
-            vc = fastVel(uv + vOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
-            vc = fastVel(uv - vOff, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; }
+            if (!is3dFgSplatEndpointPost(pH0, v3d, v3dPx, splat0Dim, splat1Dim, imgDim)) { vc = fastVel(pH0, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; } }
+            if (!is3dFgSplatEndpointPost(pH1, v3d, v3dPx, splat0Dim, splat1Dim, imgDim)) { vc = fastVel(pH1, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; } }
+            if (!is3dFgSplatEndpointPost(pV0, v3d, v3dPx, splat0Dim, splat1Dim, imgDim)) { vc = fastVel(pV0, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; } }
+            if (!is3dFgSplatEndpointPost(pV1, v3d, v3dPx, splat0Dim, splat1Dim, imgDim)) { vc = fastVel(pV1, flowScale, flowMinU, flowMaxU); lsq = dot(vc * imgDim, vc * imgDim); if (lsq < minLenSq) { minLenSq = lsq; vSlow = vc; } }
         }
         hasSlowFlow = coherent3d && (v3dPx > 2.5f) && (minLenSq <= maxSlowPx * maxSlowPx);
         bool maybeWipe = coherent3d && (v3dPx > 2.5f) && (vCPx < max(4.0f * resScale, 0.25f * v3dPx)) && (length((vC - v3d) * imgDim) > max(6.5f * resScale, 0.35f * v3dPx));
         [branch]
         if (WaveActiveAnyTrue(hasSlowFlow || maybeWipe)) {
-            float d0_3d = percepDiff3(c0, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
-            float d1_3d = percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
+            float2 uvFwdUi = clamp(uv + v3d, generationRectMinUV, generationRectMaxUV);
+            float2 uvBwdUi = clamp(uv - v3d, generationRectMinUV, generationRectMaxUV);
+            float d0_3dRaw = percepDiff3(c0, r_input_rgb1.SampleLevel(g_sampler_linear, uvFwdUi, 0.0f).rgb);
+            float d1_3dRaw = percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, uvBwdUi, 0.0f).rgb);
+            float d0_3d = (d0_3dRaw > 0.085f && is3dFgSplatEndpointPost(uvFwdUi, v3d, v3dPx, splat0Dim, splat1Dim, imgDim)) ? 0.0f : d0_3dRaw;
+            float d1_3d = (d1_3dRaw > 0.085f && is3dFgSplatEndpointPost(uvBwdUi, v3d, v3dPx, splat0Dim, splat1Dim, imgDim)) ? 0.0f : d1_3dRaw;
             max3dMismatch = max(d0_3d, d1_3d);
             min3dMismatch = min(d0_3d, d1_3d);
             bool uiCliff = ((hasSlowFlow || maybeWipe) && max3dMismatch > 0.095f) &&
@@ -6701,8 +6726,12 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
     float  satSup  = max(pAvgSup.r, max(pAvgSup.g, pAvgSup.b)) - min(pAvgSup.r, min(pAvgSup.g, pAvgSup.b));
     bool   isSupPre = coherent3d && (v3dPx > 4.5f) && (vCPx < min(14.0f * resScale, 0.42f * v3dPx));
     if (isSupPre && max3dMismatch <= 1e-4f && dStatic < 0.065f) {
-        float d0s = percepDiff3(c0, r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
-        float d1s = percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - v3d, generationRectMinUV, generationRectMaxUV), 0.0f).rgb);
+        float2 uvFwdSup = clamp(uv + v3d, generationRectMinUV, generationRectMaxUV);
+        float2 uvBwdSup = clamp(uv - v3d, generationRectMinUV, generationRectMaxUV);
+        float d0sRaw = percepDiff3(c0, r_input_rgb1.SampleLevel(g_sampler_linear, uvFwdSup, 0.0f).rgb);
+        float d1sRaw = percepDiff3(c1, r_input_rgb0.SampleLevel(g_sampler_linear, uvBwdSup, 0.0f).rgb);
+        float d0s = (d0sRaw > 0.085f && is3dFgSplatEndpointPost(uvFwdSup, v3d, v3dPx, splat0Dim, splat1Dim, imgDim)) ? 0.0f : d0sRaw;
+        float d1s = (d1sRaw > 0.085f && is3dFgSplatEndpointPost(uvBwdSup, v3d, v3dPx, splat0Dim, splat1Dim, imgDim)) ? 0.0f : d1sRaw;
         max3dMismatch = max(d0s, d1s);
     }
     // Protect dark RT shadows while still allowing static dark translucent UI panels (e.g. minimap) to suppress 3D splat bleed!
@@ -6750,14 +6779,19 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
         // A) Translucent backdrop 3D splat suppression ([KOC FRED] over moving 3D objects, including swaying borders/text)
         [branch]
         if (needSupWave && isSupPx) {
-            float3 flRgb0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vFlowSup, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-            float3 flRgb1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vFlowSup, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-            if (percepDiff3(flRgb0, flRgb1) < 0.065f) {
-                float3 flMid = lerp(flRgb0, flRgb1, t);
-                if (percepDiff3(outC, flMid) > 0.045f) {
-                    float uiSup = smoothstep(0.42f * v3dPx, 0.20f * v3dPx, vCPx) * smoothstep(4.0f, 8.0f, v3dPx);
-                    outC = lerp(outC, flMid, uiSup);
-                    modified = true;
+            float2 uvF0Sup = clamp(uv - t * vFlowSup, generationRectMinUV, generationRectMaxUV);
+            float2 uvF1Sup = clamp(uv + (1.0f - t) * vFlowSup, generationRectMinUV, generationRectMaxUV);
+            if (!is3dFgSplatEndpointPost(uvF0Sup, v3d, v3dPx, splat0Dim, splat1Dim, imgDim) &&
+                !is3dFgSplatEndpointPost(uvF1Sup, v3d, v3dPx, splat0Dim, splat1Dim, imgDim)) {
+                float3 flRgb0 = r_input_rgb0.SampleLevel(g_sampler_linear, uvF0Sup, 0.0f).rgb;
+                float3 flRgb1 = r_input_rgb1.SampleLevel(g_sampler_linear, uvF1Sup, 0.0f).rgb;
+                if (percepDiff3(flRgb0, flRgb1) < 0.065f) {
+                    float3 flMid = lerp(flRgb0, flRgb1, t);
+                    if (percepDiff3(outC, flMid) > 0.045f) {
+                        float uiSup = smoothstep(0.42f * v3dPx, 0.20f * v3dPx, vCPx) * smoothstep(4.0f, 8.0f, v3dPx);
+                        outC = lerp(outC, flMid, uiSup);
+                        modified = true;
+                    }
                 }
             }
         }
@@ -6806,8 +6840,14 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                         bool   darkShadowOut  = (lOutG + 0.040f < lBgG) && (satOG < 0.26f);
                         bool   emissiveVfxOut = (lOutG > lBgG + 0.045f) && (satOG > 0.24f);
                         bool   fg3dOut = false;
+                        float2 uvSrc0 = clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV);
+                        float2 uvSrc1 = clamp(uv + (1.0f - t) * vC, generationRectMinUV, generationRectMaxUV);
                         if (!darkShadowOut && !emissiveVfxOut) {
-                            fg3dOut = hasSplatVelCliffWidePost(uv, v3d, v3dPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim);
+                            fg3dOut = hasSplatVelCliffWidePost(uv, v3d, v3dPx, resScale, flowScale.x, splat0Dim, splat1Dim, imgDim, invImgDim)
+                                   || is3dFgSplatEndpointNearPost(uvS0, v3d, v3dPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim)
+                                   || is3dFgSplatEndpointNearPost(uvS1, v3d, v3dPx, resScale, splat0Dim, splat1Dim, imgDim, invImgDim)
+                                   || is3dFgSplatEndpointPost(uvSrc0, v3d, v3dPx, splat0Dim, splat1Dim, imgDim)
+                                   || is3dFgSplatEndpointPost(uvSrc1, v3d, v3dPx, splat0Dim, splat1Dim, imgDim);
                             if (!fg3dOut && hasDepth) {
                                 float zHereG = min(sampleLogZ2Post(r_depth0, uv, depthDim, invGenSpan).x,
                                                    sampleLogZ2Post(r_depth1, uv, depthDim, invGenSpan).x);
@@ -6817,8 +6857,8 @@ void mlfi_pass190_nohud_post(uint3 tid : SV_DispatchThreadID) {
                             }
                         }
                         if (!darkShadowOut && !emissiveVfxOut && !fg3dOut) {
-                            float3 src0 = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                            float3 src1 = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                            float3 src0 = r_input_rgb0.SampleLevel(g_sampler_linear, uvSrc0, 0.0f).rgb;
+                            float3 src1 = r_input_rgb1.SampleLevel(g_sampler_linear, uvSrc1, 0.0f).rgb;
                             bool srcMoving = (vCPx >= 2.0f) && (percepDiff3(src0, src1) < 0.065f);
                             if (!srcMoving) {
                                 float clAlpha = smoothstep(dOutBgThr, dOutBgThr + 0.055f, dOutBg);

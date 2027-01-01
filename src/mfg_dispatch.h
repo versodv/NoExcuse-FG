@@ -350,13 +350,8 @@ static uint32_t dispatchFrameGenMfg(
     const bool fgJustResumed = (prevDispTick == 0 || (nowDispTick - prevDispTick) > 500ULL);
     const uint8_t* raw = (const uint8_t*)desc;
     const bool isResetFrame = (raw[268] != 0);
-    // Self-heal only when game actively calls ffxConfigure (within 500ms) so AMD can cleanly re-attach a live HUDLess RT
-    {
-        const uint64_t lastCfg = g_mfg.lastFgConfigureTick.load(std::memory_order_acquire);
-        if (lastCfg != 0ULL && nowDispTick >= lastCfg && (nowDispTick - lastCfg) <= 500ULL) {
-            maybeTickHudlessSelfHeal(isResetFrame);
-        }
-    }
+    // Tick HUDLess self-heal on every dispatch (wrapper.cpp actively re-attaches via g_fgCfgCache even on sparse ffxConfigure titles).
+    maybeTickHudlessSelfHeal(isResetFrame);
     g_mfg.dispatchedFrameSeq.fetch_add(1, std::memory_order_acq_rel);
     ActiveGuard activeDispatchGuard(g_mfg.activeMfgDispatches);
 
@@ -733,6 +728,11 @@ static uint32_t dispatchFrameGenMfg(
         const bool isFsr31 = cp->fsr31.active;
         if (isFsr31) {
             cp->fsr31.fiCaptured = false;
+            if (g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
+                g_mfg.hudlessGuardStatus.load(std::memory_order_relaxed) == 3) {
+                g_mfg.hudlessGuardChecked = true;
+                g_mfg.hudlessGuardStatus.store(1, std::memory_order_release);
+            }
         }
         const bool wantScale = !isFsr31 && cp->scale.active;
         const bool wantPsoOv = !isFsr31 && cp->hotSwap.enabled && (cp->hotSwap.activeShaderSet != cp->hotSwap.initShaderSet);
@@ -1088,15 +1088,30 @@ static void applyOptiUiSettings(const OverlaySettings& newCfg, bool tearFree,
     if (disableHudlessOpt >= 0 && disableHudlessOpt <= 2) {
         const int prevDh = g_mfg.disableHudlessCfg.exchange(disableHudlessOpt, std::memory_order_acq_rel);
         if (prevDh != disableHudlessOpt) {
+            const bool hasRaw  = g_mfg.rawHudlessAttached.load(std::memory_order_acquire);
+            const bool curAtt  = g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire);
+            const bool hasPost = hasPostHudComposite() && g_mfg.hudFixEnabled;
+            const bool isFsr31Arch = (g_mfg.backendArchGen.load(std::memory_order_relaxed) == 7);
             if (disableHudlessOpt == 1) {
-                g_mfg.autoDisableHudless.store(true, std::memory_order_release);
-                g_mfg.hudlessGuardStatus.store(2, std::memory_order_release);
+                g_mfg.autoDisableHudless.store(false, std::memory_order_release);
+                g_mfg.hudlessGuardChecked = true;
+                g_mfg.hudlessGuardStatus.store(hasRaw ? 2 : (hasPost ? 4 : 0), std::memory_order_release);
             } else if (disableHudlessOpt == 2) {
                 g_mfg.autoDisableHudless.store(false, std::memory_order_release);
-                g_mfg.hudlessGuardStatus.store(1, std::memory_order_release);
+                g_mfg.hudlessGuardChecked = true;
+                g_mfg.hudlessGuardStatus.store((curAtt || hasRaw) ? 1 : (hasPost ? 4 : 0), std::memory_order_release);
             } else {
                 g_mfg.autoDisableHudless.store(false, std::memory_order_release);
-                g_mfg.hudlessGuardStatus.store(0, std::memory_order_release);
+                g_mfg.hudlessGuardChecked = false;
+                g_mfg.hudlessGuardBlackStreak = 0;
+                g_mfg.hudlessGuardOkStreak = 0;
+                g_mfg.hudlessGuardProbeLogCount = 0;
+                g_mfg.hudlessGuardTrips = 0;
+                g_mfg.hudlessGuardConfirmedGameplayTrip = false;
+                g_mfg.hudlessB0ZeroStreak = 0;
+                g_mfg.diagInspSeq = 0;
+                g_mfg.diagInspLastDispatchSeq = 0;
+                g_mfg.hudlessGuardStatus.store((curAtt || hasRaw) ? (isFsr31Arch ? 1 : 3) : (hasPost ? 4 : 0), std::memory_order_release);
             }
         }
     }
