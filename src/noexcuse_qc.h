@@ -165,6 +165,8 @@ public:
     std::atomic<uint64_t> reflexSleepCount{0};
     std::atomic<uint64_t> reflexMarkerFallbackCount{0};
     std::atomic<float>    liveHostSleepMs{0.0f};
+    std::atomic<bool>     preInputCapActive{false};
+    std::atomic<float>    livePreInputCapWaitMs{0.0f};
 
     NoExcuseQC() {
         QueryPerformanceFrequency(&m_qpcFreq);
@@ -222,6 +224,31 @@ public:
         if (optiRealNvReflex != m_optiRealNvReflex.exchange(optiRealNvReflex, std::memory_order_acq_rel)) {
             updateRealNvidiaReflexState();
         }
+    }
+
+    void setNativeLimiterCapMs(double periodMs, int mult = 0) {
+        const float clamped = (periodMs >= 1.0 && periodMs <= 125.0) ? (float)periodMs : 0.0f;
+        m_nativeCapPeriodMs.store(clamped, std::memory_order_release);
+        if (mult >= 1) {
+            m_lastMult.store(mult, std::memory_order_relaxed);
+        }
+        if (clamped <= 0.0f) {
+            preInputCapActive.store(false, std::memory_order_relaxed);
+            livePreInputCapWaitMs.store(0.0f, std::memory_order_relaxed);
+        }
+    }
+
+    bool isPreInputNativeCapActive() const {
+        return reflexEnabledCfg.load(std::memory_order_acquire) &&
+               reflexLive.load(std::memory_order_acquire) &&
+               mode.load(std::memory_order_acquire) != QC_MODE_OFF &&
+               !realNvidiaReflexActive.load(std::memory_order_acquire) &&
+               (reflexOverridingOpti.load(std::memory_order_acquire) ||
+                !gameAl2Enabled.load(std::memory_order_acquire));
+    }
+
+    float getLivePreInputCapWaitMs() const {
+        return livePreInputCapWaitMs.load(std::memory_order_relaxed);
     }
 
     bool isReflexTakingOverOpti() const {
@@ -1241,7 +1268,7 @@ public:
                 QueryPerformanceCounter(&t1);
                 const double actualMs = (double)(t1.QuadPart - t0.QuadPart) / qpcMs;
                 m_prevReflexSlept = (actualMs >= 1.00);
-            liveSleepMs.store((float)actualMs, std::memory_order_relaxed);
+                liveSleepMs.store((float)actualMs, std::memory_order_relaxed);
                 const float prevEma = liveEmaSleepMs.load(std::memory_order_relaxed);
                 liveEmaSleepMs.store(prevEma * 0.80f + (float)actualMs * 0.20f, std::memory_order_relaxed);
                 pxyShiftCount.fetch_add(1, std::memory_order_relaxed);
@@ -1482,6 +1509,7 @@ private:
     std::atomic<bool>     m_optiHosted{false};
     std::atomic<int>      m_optiLlOutput{kOptiLlAuto};
     std::atomic<float>    m_optiFpsLimit{0.0f};
+    std::atomic<float>    m_nativeCapPeriodMs{0.0f};
     std::atomic<bool>     m_isNvidiaGpu{false};
     std::atomic<bool>     m_realNvLowLatencyFlag{false};
     std::atomic<bool>     m_optiRealNvReflex{false};
@@ -1590,17 +1618,39 @@ private:
         }
     }
 
+    double computeOptiCapPeriodMs(bool fgNow, int mult) const {
+        const float optiLim = m_optiFpsLimit.load(std::memory_order_relaxed);
+        if (optiLim < 15.0f || optiLim > 1000.0f) return 0.0;
+        // OptiScaler [Framerate] FramerateLimit specifies the target OUTPUT FPS.
+        // In fixed 2x-6x MFG, divide by the true live multiplier (OptiScaler assumes 2x on ffx_fg,
+        // which causes 3x/4x targets like 30->90 to mis-cap at 60 FPS under its built-in limiter).
+        // In Fractional Adaptive (mult==100) or FG=OFF, cap base FPS at optiLim directly.
+        if (fgNow && mult >= 2 && mult <= 6) {
+            return std::clamp((1000.0 * (double)mult) / (double)optiLim, 1.0, 125.0);
+        }
+        return std::clamp(1000.0 / (double)optiLim, 1.0, 125.0);
+    }
+
     bool shouldSwallowHostReflexLocked(bool isRealNvidia) const {
         if (!reflexEnabledCfg.load(std::memory_order_acquire)) return false;
         if (mode.load(std::memory_order_acquire) == QC_MODE_OFF) return false;
         if (isRealNvidia || realNvidiaReflexActive.load(std::memory_order_acquire)) return false;
         if (!m_optiHosted.load(std::memory_order_acquire)) return false;
         // Under OptiScaler fakenvapi:
-        //   - LowLatencyOutput == 7 (FPS Limiter): call origSleep() and subtract hostSleepMs (keeps FramerateLimit native)
         //   - LowLatencyOutput == 6 (NVIDIA Reflex): never swallow real NVIDIA Reflex
+        //   - LowLatencyOutput == 7 (FPS Limiter):
+        //       * For fixed 3x-6x with FramerateLimit set, OptiScaler's ffx_fg limiter assumes 2x and
+        //         mis-caps (e.g. 30->90 caps at 60), so cleanly take over and pace at 1000*mult/optiLim!
+        //       * For 2x / Adaptive / FG=OFF, call origSleep() and subtract hostSleepMs (native behavior).
         //   - LowLatencyOutput == auto / 3 (AL2) / 2,8 (LatencyFleX) / 4 (XeLL): cleanly take over & swallow origSleep()!
         const int llOut = m_optiLlOutput.load(std::memory_order_acquire);
-        if (llOut == kOptiLlFpsLimiter || llOut == kOptiLlNvidiaReflex) return false;
+        if (llOut == kOptiLlNvidiaReflex) return false;
+        if (llOut == kOptiLlFpsLimiter) {
+            const bool fgNow   = m_lastFgActive.load(std::memory_order_acquire);
+            const int  multNow = m_lastMult.load(std::memory_order_relaxed);
+            const float limNow = m_optiFpsLimit.load(std::memory_order_relaxed);
+            return fgNow && multNow >= 3 && multNow <= 6 && limNow >= 15.0f && limNow <= 1000.0f;
+        }
         return true;
     }
 
@@ -1642,19 +1692,29 @@ private:
         const bool fgNow     = m_lastFgActive.load(std::memory_order_acquire);
         const bool directNow = m_isDirectSc.load(std::memory_order_acquire);
         const float vrrNow   = m_lastVrrWaitMs.load(std::memory_order_relaxed);
+        const int  multNow   = m_lastMult.load(std::memory_order_relaxed);
 
-        // Compute optional FPS cap period when swallowing OptiScaler's Sleep (honors OptiScaler FramerateLimit & SetSleepMode.minimumIntervalUs)
+        // Compute pre-input FPS cap period:
+        //   1) NoExcuse-FG native limiter (AutoVrrCap / TargetBaseFps) shifted out of Present -> zero extra input lag!
+        //   2) When swallowing OptiScaler's Sleep, honor OptiScaler FramerateLimit divided by true live MFG mult
+        //      (ignoring OptiScaler's 2x-assumed minimumIntervalUs whenever FramerateLimit is explicitly configured).
         double capPeriodMs = 0.0;
+        const float nativeCapMs = m_nativeCapPeriodMs.load(std::memory_order_acquire);
+        if (nativeCapMs >= 1.0f && nativeCapMs <= 125.0f) {
+            capPeriodMs = std::max(capPeriodMs, (double)nativeCapMs);
+        }
         if (swallowed) {
-            const float optiLim = m_optiFpsLimit.load(std::memory_order_relaxed);
-            if (optiLim >= 15.0f && optiLim <= 1000.0f) {
-                capPeriodMs = std::max(capPeriodMs, 1000.0 / (double)optiLim);
-            }
-            const uint32_t minUs = m_reflexMinIntervalUs.load(std::memory_order_relaxed);
-            if (minUs >= 1000u && minUs <= 100000u) {
-                capPeriodMs = std::max(capPeriodMs, (double)minUs / 1000.0);
+            const double optiCapMs = computeOptiCapPeriodMs(fgNow, multNow);
+            if (optiCapMs > 0.0) {
+                capPeriodMs = std::max(capPeriodMs, optiCapMs);
+            } else {
+                const uint32_t minUs = m_reflexMinIntervalUs.load(std::memory_order_relaxed);
+                if (minUs >= 1000u && minUs <= 125000u) {
+                    capPeriodMs = std::max(capPeriodMs, (double)minUs / 1000.0);
+                }
             }
         }
+        preInputCapActive.store(capPeriodMs >= 1.0, std::memory_order_relaxed);
 
         if (fgNow && !directNow) {
             const LARGE_INTEGER t0 = tEnterSlp;
@@ -1729,7 +1789,7 @@ private:
 
             if (capPeriodMs > 0.0 && m_reflexPrevWakeQpc > 0) {
                 const int64_t capTargetQpc = m_reflexPrevWakeQpc + (int64_t)(capPeriodMs * qpcMs);
-                const int64_t capMaxQpc    = t0.QuadPart + (int64_t)(100.0 * qpcMs);
+                const int64_t capMaxQpc    = t0.QuadPart + (int64_t)(125.0 * qpcMs);
                 if (capTargetQpc > targetQpc && capTargetQpc <= capMaxQpc) {
                     targetQpc = capTargetQpc;
                     capDominated = true;
@@ -1788,6 +1848,7 @@ private:
                 if (didFenceClamp) pxyShiftCount.fetch_add(1, std::memory_order_relaxed);
             }
             m_prevReflexSlept = (actualMs >= 1.00);
+            livePreInputCapWaitMs.store(capDominated ? (float)actualMs : 0.0f, std::memory_order_relaxed);
             liveSleepMs.store((float)actualMs, std::memory_order_relaxed);
             const float prevEmaSlp = liveEmaSleepMs.load(std::memory_order_relaxed);
             liveEmaSleepMs.store(prevEmaSlp * 0.80f + (float)actualMs * 0.20f, std::memory_order_relaxed);
@@ -2383,13 +2444,24 @@ private:
             }
         }
 
-        // 4. Honor game's Anti-Lag 2 maxFPS cap if explicitly requested (maxFPS > 0)
+        // 4. Honor game's Anti-Lag 2 maxFPS cap and pre-input native/OptiScaler FPS cap
         bool capDominated = false;
+        double capPeriodMs = 0.0;
         const uint32_t capFps = gameAl2MaxFps.load(std::memory_order_relaxed);
-        if (capFps >= 15u && capFps <= 1000u && m_prevWakeQpc > 0) {
-            const double capPeriodMs = 1000.0 / (double)capFps;
+        if (capFps >= 15u && capFps <= 1000u) {
+            capPeriodMs = std::max(capPeriodMs, 1000.0 / (double)capFps);
+        }
+        const float nativeCapF = m_nativeCapPeriodMs.load(std::memory_order_acquire);
+        if (nativeCapF >= 1.0f && nativeCapF <= 125.0f) {
+            capPeriodMs = std::max(capPeriodMs, (double)nativeCapF);
+        }
+        if (reflexOverridingOpti.load(std::memory_order_acquire)) {
+            const double optiCapMs = computeOptiCapPeriodMs(fgActiveNow, m_lastMult.load(std::memory_order_relaxed));
+            if (optiCapMs > 0.0) capPeriodMs = std::max(capPeriodMs, optiCapMs);
+        }
+        if (capPeriodMs >= 1.0 && m_prevWakeQpc > 0) {
             const int64_t capTargetQpc = m_prevWakeQpc + (int64_t)(capPeriodMs * qpcMs);
-            const int64_t capMaxQpc = tEnter.QuadPart + (int64_t)(100.0 * qpcMs);
+            const int64_t capMaxQpc = tEnter.QuadPart + (int64_t)(125.0 * qpcMs);
             if (capTargetQpc > targetQpc && capTargetQpc <= capMaxQpc) {
                 targetQpc = capTargetQpc;
                 capDominated = true;
