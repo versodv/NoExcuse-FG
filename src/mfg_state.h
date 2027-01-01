@@ -13,6 +13,7 @@ static constexpr int  RING_SLOTS                 = 8;
 static constexpr int  MAX_EXTRA_FRAMES           = 5;  // 3x:1, 4x:2, 5x:3, 6x:4, Adaptive 5x-6x all-interp:5 extra sub-frames per base frame
 static constexpr int  CMD_RING_SLOTS             = 48; // 6x = 6 presents/frame x 8 base frames (zero allocator stall!)
 static constexpr UINT MIN_REAL_SWAPCHAIN_BUFFERS = 12; // 6x = 6 presents/frame x 2 full base frames = 12 buffers (<= DXGI_MAX_SWAP_CHAIN_BUFFERS 16; avoids 4x extra backbuffer VRAM on 8GB GPUs)
+static constexpr UINT RTSS_SAFE_REAL_SWAPCHAIN_BUFFERS = 8; // Safe ceiling when RTSSHooks64.dll is loaded (avoids >8-buffer D3D11On12 OSD crashes while keeping full 2x-6x headroom)
 
 struct FfxSwapChainHeader { uint64_t type; FfxSwapChainHeader* pNext; };
 
@@ -789,6 +790,8 @@ struct EngineState {
     bool                 larpPostHudActive = false;
     bool                 directAddedWaitableFlag = false;
     int                  directBufBumpCfg = 0; // 0=auto (safe whitelist), 1=force 12 buffers, -1=disable bump
+    int                  realBufCountCfg = 0;  // 0=auto (12 normal, 8 when RTSSHooks64.dll loaded), 1=keep original, 2..16=explicit target
+    std::atomic<bool>    rtssBufCapLogged{false};
     void**               directFactoryVt = nullptr;
     std::atomic<bool>    directFactoryHookInstalled{false};
     ID3D12CommandQueue*  directGameQueue = nullptr;    // Host's 3D queue (when SwapChain uses our dedicated HIGH-priority presentQueue)
@@ -895,6 +898,27 @@ struct EngineState {
 };
 
 static EngineState g_mfg;
+
+static inline bool isRtssOverlayLoaded() {
+    return GetModuleHandleA("RTSSHooks64.dll") != nullptr;
+}
+
+static inline UINT getTargetRealSwapChainBuffers(UINT requestedBufs, bool* outRtssCapped = nullptr) {
+    if (outRtssCapped) *outRtssCapped = false;
+    const int cfg = g_mfg.realBufCountCfg;
+    if (cfg == 1) {
+        return requestedBufs;
+    }
+    UINT target = MIN_REAL_SWAPCHAIN_BUFFERS;
+    if (cfg >= 2) {
+        target = (UINT)std::clamp(cfg, 2, 16);
+    } else if (isRtssOverlayLoaded()) {
+        target = RTSS_SAFE_REAL_SWAPCHAIN_BUFFERS;
+        if (outRtssCapped) *outRtssCapped = true;
+    }
+    if (requestedBufs > 0 && requestedBufs > target) return requestedBufs;
+    return target;
+}
 
 static inline bool hasPostHudComposite() {
     return g_mfg.hasPresentCb.load(std::memory_order_acquire) ||

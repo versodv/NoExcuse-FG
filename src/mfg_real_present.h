@@ -52,7 +52,11 @@ static HRESULT handleRealPresent(
         return hrP;
     };
 
-    if (tls_inRealPresent || (flags & DXGI_PRESENT_TEST) ||
+    if (tls_inRealPresent) {
+        // Re-entrant Present on the same thread (e.g. external overlay / interposer): pass raw without mutating telemetry.
+        return callOrigRaw(syncInterval, flags);
+    }
+    if ((flags & DXGI_PRESENT_TEST) ||
         g_mfg.scShuttingDown.load(std::memory_order_seq_cst) ||
         g_mfg.scResizing.load(std::memory_order_seq_cst)) {
         return callOrig(syncInterval, flags);
@@ -1501,7 +1505,8 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers(
         return g_mfg.origResizeBuffers(sc, bufCount, w, h, fmt, flags);
     }
     const bool allowBufBump = !g_mfg.directSwapChainMode.load(std::memory_order_acquire) || isSafeDirectBufBumpHost();
-    UINT adjBufCount = (allowBufBump && bufCount > 0 && bufCount < MIN_REAL_SWAPCHAIN_BUFFERS) ? MIN_REAL_SWAPCHAIN_BUFFERS : bufCount;
+    const UINT targetBufs = getTargetRealSwapChainBuffers(bufCount);
+    UINT adjBufCount = (allowBufBump && bufCount > 0 && bufCount < targetBufs) ? targetBufs : bufCount;
     if (g_mfg.directSwapChainMode.load(std::memory_order_acquire) && g_mfg.directAddedWaitableFlag) {
         flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     }
@@ -1576,10 +1581,11 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
         passMasks  = extMasks;
         passQueues = extQueues;
     } else if ((!g_mfg.directSwapChainMode.load(std::memory_order_acquire) || isSafeDirectBufBumpHost()) &&
-               bufCount > 0 && bufCount < MIN_REAL_SWAPCHAIN_BUFFERS) {
-        adjBufCount = MIN_REAL_SWAPCHAIN_BUFFERS;
+               bufCount > 0 && bufCount < getTargetRealSwapChainBuffers(bufCount)) {
+        const UINT targetBufs1 = getTargetRealSwapChainBuffers(bufCount);
+        adjBufCount = targetBufs1;
         if (nodeMask && presentQueues) {
-            for (UINT i = 0; i < MIN_REAL_SWAPCHAIN_BUFFERS; i++) {
+            for (UINT i = 0; i < targetBufs1; i++) {
                 extMasks[i]  = nodeMask[i < bufCount ? i : 0];
                 extQueues[i] = (g_mfg.directSwapChainMode.load(std::memory_order_acquire) && g_mfg.directGameQueue && g_mfg.presentQueue)
                     ? (IUnknown*)g_mfg.presentQueue : presentQueues[i < bufCount ? i : 0];
@@ -1637,9 +1643,10 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
 }
 
 static HRESULT STDMETHODCALLTYPE hook_RealSetMaxLatency(IDXGISwapChain2* sc, UINT maxLatency) {
-    if ((IDXGISwapChain*)sc == (IDXGISwapChain*)g_mfg.realSC) {
+    if ((IDXGISwapChain*)sc == (IDXGISwapChain*)g_mfg.realSC && g_mfg.realBufCountCfg != 1) {
         UINT actualCnt = g_mfg.actualRealBufCount.load(std::memory_order_acquire);
-        UINT targetLat = (actualCnt > 0 && actualCnt < MIN_REAL_SWAPCHAIN_BUFFERS) ? actualCnt : MIN_REAL_SWAPCHAIN_BUFFERS;
+        UINT targetCap = getTargetRealSwapChainBuffers(0);
+        UINT targetLat = (actualCnt > 0 && actualCnt < targetCap) ? actualCnt : targetCap;
         if (maxLatency < targetLat) maxLatency = targetLat;
     }
     return g_mfg.origSetMaxLatency(sc, maxLatency);
@@ -1654,8 +1661,8 @@ static void hookProxySwapChain(IDXGISwapChain4* proxySC) {
     if (vt && vt != g_mfg.hookedProxyVt && vt != g_mfg.hookedRealVt) {
         DWORD oldP = 0;
         if (VirtualProtect(vt, 24 * sizeof(void*), PAGE_READWRITE, &oldP)) {
-            g_mfg.origProxyPresent  = (decltype(g_mfg.origProxyPresent))vt[8];
-            g_mfg.origProxyPresent1 = (decltype(g_mfg.origProxyPresent1))vt[22];
+            if (vt[8]  != (void*)hook_ProxyPresent)  g_mfg.origProxyPresent  = (decltype(g_mfg.origProxyPresent))vt[8];
+            if (vt[22] != (void*)hook_ProxyPresent1) g_mfg.origProxyPresent1 = (decltype(g_mfg.origProxyPresent1))vt[22];
             InterlockedExchangePointer(&vt[8],  (void*)hook_ProxyPresent);
             InterlockedExchangePointer(&vt[22], (void*)hook_ProxyPresent1);
             VirtualProtect(vt, 24 * sizeof(void*), oldP, &oldP);
@@ -1729,9 +1736,10 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
         resetTearingRetryState();
         g_mfg.tele.onSwapChainInfo(sd1.Width, sd1.Height, sd1.Format, sd1.BufferCount, sd1.Flags,
             g_mfg.cachedMonitorHz.load(std::memory_order_relaxed), isFs != FALSE);
-        if (sd1.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
-            UINT targetLat = (sd1.BufferCount > 0 && sd1.BufferCount < MIN_REAL_SWAPCHAIN_BUFFERS)
-                ? sd1.BufferCount : MIN_REAL_SWAPCHAIN_BUFFERS;
+        if ((sd1.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) && g_mfg.realBufCountCfg != 1) {
+            UINT targetCap = getTargetRealSwapChainBuffers(0);
+            UINT targetLat = (sd1.BufferCount > 0 && sd1.BufferCount < targetCap)
+                ? sd1.BufferCount : targetCap;
             realSC->GetMaximumFrameLatency(&prevLat);
             hrLat = realSC->SetMaximumFrameLatency(targetLat);
             realSC->GetMaximumFrameLatency(&newLat);
@@ -1749,11 +1757,11 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
     if (vt && vt != g_mfg.hookedRealVt) {
         DWORD oldP = 0;
         if (VirtualProtect(vt, 42 * sizeof(void*), PAGE_READWRITE, &oldP)) {
-            g_mfg.origPresent        = (decltype(g_mfg.origPresent))vt[8];
-            g_mfg.origResizeBuffers  = (decltype(g_mfg.origResizeBuffers))vt[13];
-            g_mfg.origPresent1       = (decltype(g_mfg.origPresent1))vt[22];
-            g_mfg.origSetMaxLatency  = (decltype(g_mfg.origSetMaxLatency))vt[31];
-            g_mfg.origResizeBuffers1 = (decltype(g_mfg.origResizeBuffers1))vt[39];
+            if (vt[8]  != (void*)hook_RealPresent)        g_mfg.origPresent        = (decltype(g_mfg.origPresent))vt[8];
+            if (vt[13] != (void*)hook_RealResizeBuffers)  g_mfg.origResizeBuffers  = (decltype(g_mfg.origResizeBuffers))vt[13];
+            if (vt[22] != (void*)hook_RealPresent1)       g_mfg.origPresent1       = (decltype(g_mfg.origPresent1))vt[22];
+            if (vt[31] != (void*)hook_RealSetMaxLatency)  g_mfg.origSetMaxLatency  = (decltype(g_mfg.origSetMaxLatency))vt[31];
+            if (vt[39] != (void*)hook_RealResizeBuffers1) g_mfg.origResizeBuffers1 = (decltype(g_mfg.origResizeBuffers1))vt[39];
             InterlockedExchangePointer(&vt[8],  (void*)hook_RealPresent);
             InterlockedExchangePointer(&vt[13], (void*)hook_RealResizeBuffers);
             InterlockedExchangePointer(&vt[22], (void*)hook_RealPresent1);

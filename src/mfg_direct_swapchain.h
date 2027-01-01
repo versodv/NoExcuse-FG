@@ -1451,20 +1451,27 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(
          pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
     const bool isTinyDummy = pDesc && ((pDesc->Width > 0 && pDesc->Width < 64u) || (pDesc->Height > 0 && pDesc->Height < 64u));
     const bool shouldAttachDirect = !inFfxScCreate && isD3d12Flip && hWnd != nullptr && !isTinyDummy && isSafeDirectBufBumpHost();
-    const bool shouldBumpBufs = isD3d12Flip && pDesc->BufferCount < MIN_REAL_SWAPCHAIN_BUFFERS &&
+    bool rtssCapped = false;
+    const UINT targetBufs = getTargetRealSwapChainBuffers(pDesc ? pDesc->BufferCount : 0u, &rtssCapped);
+    const bool shouldBumpBufs = isD3d12Flip && pDesc->BufferCount < targetBufs &&
         (inFfxScCreate || shouldAttachDirect);
 
     // CRITICAL FOR 3x..6x MFG:
     // For AMD FFX SwapChain (inFfxScCreate) or whitelisted direct hosts (e.g. larp.exe, which creates BufferCount=2 without waitable latency),
-    // inflate BufferCount to MIN_REAL_SWAPCHAIN_BUFFERS (12, fallback 8 -> orig) AND enable FRAME_LATENCY_WAITABLE_OBJECT
-    // on direct hosts so SetMaximumFrameLatency(12) lifts DXGI's default 3-frame flip-queue stall ceiling!
+    // inflate BufferCount to targetBufs (12 default, 8 when RTSSHooks64.dll is loaded, or RealSwapChainBuffers INI override)
+    // AND enable FRAME_LATENCY_WAITABLE_OBJECT on direct hosts so SetMaximumFrameLatency lifts DXGI's 3-frame flip-queue stall ceiling!
     DXGI_SWAP_CHAIN_DESC1 modDesc{};
     const DXGI_SWAP_CHAIN_DESC1* passDesc = pDesc;
     UINT origBufs = pDesc ? pDesc->BufferCount : 0;
     bool triedWaitable = false;
+    if (rtssCapped && (inFfxScCreate || shouldAttachDirect) &&
+        !g_mfg.rtssBufCapLogged.exchange(true, std::memory_order_acq_rel) && g_mfg.log) {
+        g_mfg.log("[RDNA-MLFG] MFG: RTSS detected (RTSSHooks64.dll) -> capping SwapChain BufferCount inflation to %u (override via RealSwapChainBuffers)\n",
+            targetBufs);
+    }
     if (shouldBumpBufs) {
         modDesc = *pDesc;
-        modDesc.BufferCount = MIN_REAL_SWAPCHAIN_BUFFERS;
+        modDesc.BufferCount = targetBufs;
         if (shouldAttachDirect && (modDesc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) {
             modDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
             triedWaitable = true;

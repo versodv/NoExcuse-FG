@@ -398,7 +398,9 @@ static bool isSkippedAntiCheatOrOverlay(const wchar_t* path, size_t len) {
     std::wstring base = toLowerW(path + start, len - start);
     static const wchar_t* kSkip[] = {
         L"easyanticheat", L"beservice", L"beclient", L"vgk", L"vgc",
-        L"gameguard", L"nprotect", L"xigncode", L"eosovh", L"overlay"
+        L"gameguard", L"nprotect", L"xigncode", L"eosovh", L"overlay",
+        L"rtsshooks", L"sl.interposer", L"sl.common", L"sl.dlss",
+        L"sl.reflex", L"sl.pcl", L"sl.nis"
     };
     for (const wchar_t* s : kSkip) {
         if (base.find(s) != std::wstring::npos) return true;

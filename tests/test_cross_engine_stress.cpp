@@ -9034,6 +9034,117 @@ static int case_hudless_state_machine_vignette_selfheal_and_opti_sync() {
     return ok ? 0 : 63;
 }
 
+// Helper sub-case for Case 64 Part A (fresh DLL load with RealSwapChainBuffers=1 -> passthrough 3->3)
+static int case_rtss_swapchain_keep_orig_sub() {
+    const uint32_t W = 1280, H = 720;
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=2\nFrameGenMultiplier=2\nAutoVrrCap=2\nRealSwapChainBuffers=1\n");
+    GpuEnv env;
+    if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) {
+        env.cleanup(); return 98;
+    }
+    ID3D12Resource* d  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    bool presFail = false;
+    for (int f = 1; f <= 8; ++f) {
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, (uint64_t)f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presFail = true; break; }
+        Sleep(2);
+    }
+    env.waitQueue(env.cq);
+    HRESULT devRemA = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+    std::string logA = readLogFile();
+    const bool kept3 = (logA.find("bufCount=3->3") != std::string::npos) &&
+                       (logA.find("RealScBufs=1") != std::string::npos);
+    return (!presFail && SUCCEEDED(devRemA) && kept3) ? 0 : 64;
+}
+
+// CASE 64: Issue #25 (GTX 1070 / RTSS D3D11On12 OSD Compatibility)
+//   - Part A (fresh subprocess): RealSwapChainBuffers=1 (passthrough) preserves original BufferCount (3->3).
+//   - Part B: RealSwapChainBuffers=8 inflates 3->8 (matching Auto+RTSS cap), runs live 4x MFG frames, and opens a
+//             real D3D11On12 device (dynamically loaded from d3d11.dll) mid-session to verify zero crash & devRem=0.
+static int case_rtss_swapchain_bufcap_d3d11on12_and_reentry() {
+    const uint32_t W = 1280, H = 720;
+
+    char selfPath[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, selfPath, MAX_PATH);
+    const bool partAOk = (runSubprocess(selfPath, "rtss_swapchain_keep_orig_sub") == 0);
+
+    // Part B: RealSwapChainBuffers=8 + live 4x MFG + mid-session D3D11On12CreateDevice (simulating RTSS OSD open)
+    bool partBOk = false;
+    bool d3d11On12Ok = false;
+    HRESULT devRemB = S_OK;
+    {
+        writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=4\nFrameGenMultiplier=4\nAutoVrrCap=2\nRealSwapChainBuffers=8\n");
+        GpuEnv env;
+        if (!env.init(W, H) || !g_api.load()) return 99;
+        ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+        if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) {
+            env.cleanup(); return 98;
+        }
+        ID3D12Resource* d  = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+        ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+        bool presFail = false;
+
+        using PfnD3D11On12Create = HRESULT (WINAPI*)(
+            IUnknown*, UINT, const D3D_FEATURE_LEVEL*, UINT, IUnknown* const*, UINT, UINT,
+            IUnknown**, IUnknown**, D3D_FEATURE_LEVEL*);
+        HMODULE hD3d11 = LoadLibraryExA("d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto pD3D11On12 = hD3d11 ? (PfnD3D11On12Create)GetProcAddress(hD3d11, "D3D11On12CreateDevice") : nullptr;
+        IUnknown* d11Dev = nullptr;
+        IUnknown* d11Ctx = nullptr;
+
+        for (int f = 1; f <= 20; ++f) {
+            FfxConfigureFG cfg = {};
+            cfg.header.type = 0x00020002ULL;
+            cfg.swapChain = ffxSC;
+            cfg.frameGenerationCallback = (void*)commonFgCb;
+            cfg.frameGenerationEnabled = true;
+            cfg.allowAsyncWorkloads = false;
+            cfg.generationRect = {0, 0, (int)W, (int)H};
+            cfg.frameID = (uint64_t)f;
+            g_api.config(&g_fgCtx, &cfg.header);
+            dispatchPrep(env, (uint64_t)f, W, H, d, mv, W, H, f == 1);
+            if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presFail = true; break; }
+            // Simulate RTSS opening its D3D11On12 OSD mid-session on frame 10!
+            if (f == 10 && pD3D11On12 && !d11Dev) {
+                IUnknown* qs[1] = { env.cq };
+                D3D_FEATURE_LEVEL flOut = D3D_FEATURE_LEVEL_11_0;
+                HRESULT hr11 = pD3D11On12(env.dev, 0u, nullptr, 0u, qs, 1u, 0u, &d11Dev, &d11Ctx, &flOut);
+                d3d11On12Ok = SUCCEEDED(hr11) && (d11Dev != nullptr);
+            }
+            Sleep(2);
+        }
+        env.waitQueue(env.cq);
+        devRemB = env.dev->GetDeviceRemovedReason();
+        if (d11Ctx) d11Ctx->Release();
+        if (d11Dev) d11Dev->Release();
+        g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+        d->Release(); mv->Release(); env.cleanup();
+        std::string logB = readLogFile();
+        const bool capped8 = (logB.find("bufCount=3->8") != std::string::npos) &&
+                             (logB.find("RealScBufs=8") != std::string::npos);
+        partBOk = !presFail && SUCCEEDED(devRemB) && capped8 && (!pD3D11On12 || d3d11On12Ok);
+    }
+
+    const bool ok = partAOk && partBOk;
+    printf("[CASE64 rtss_swapchain_bufcap_d3d11on12_and_reentry] partA(keep3)=%d partB(cap8+11on12)=%d d3d11on12=%d devRemB=0x%08lX -> %s\n",
+           partAOk ? 1 : 0, partBOk ? 1 : 0, d3d11On12Ok ? 1 : 0, (unsigned long)devRemB, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 64;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 3 && strcmp(argv[1], "--case") == 0) {
@@ -9101,6 +9212,8 @@ int main(int argc, char** argv) {
         if (strcmp(c, "noexcuse_qc_preinput_native_limiter_and_opti_mult") == 0) return case_noexcuse_qc_preinput_native_limiter_and_opti_mult();
         if (strcmp(c, "issue20_nohud_post_3x4x_silhouette_and_hud_parity") == 0) return case_issue20_nohud_post_3x4x_silhouette_and_hud_parity();
         if (strcmp(c, "hudless_state_machine_vignette_selfheal_and_opti_sync") == 0) return case_hudless_state_machine_vignette_selfheal_and_opti_sync();
+        if (strcmp(c, "rtss_swapchain_bufcap_d3d11on12_and_reentry") == 0) return case_rtss_swapchain_bufcap_d3d11on12_and_reentry();
+        if (strcmp(c, "rtss_swapchain_keep_orig_sub") == 0) return case_rtss_swapchain_keep_orig_sub();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -9170,9 +9283,10 @@ int main(int argc, char** argv) {
         "msfs2024_depth_extra_res_switch_deferred_release",
         "noexcuse_qc_preinput_native_limiter_and_opti_mult",
         "issue20_nohud_post_3x4x_silhouette_and_hud_parity",
-        "hudless_state_machine_vignette_selfheal_and_opti_sync"
+        "hudless_state_machine_vignette_selfheal_and_opti_sync",
+        "rtss_swapchain_bufcap_d3d11on12_and_reentry"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (63 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (64 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

@@ -52,6 +52,15 @@ static void initEngine(
         } else {
             g_mfg.directBufBumpCfg = GetPrivateProfileIntA("Settings", "DirectSwapChainBuffers", 0, iniPath.c_str());
         }
+        char rbuf[16] = {};
+        int rawRealBufCfg = 0;
+        if (GetEnvironmentVariableA("MLFG_REAL_SC_BUFFERS", rbuf, sizeof(rbuf)) > 0) {
+            rawRealBufCfg = atoi(rbuf);
+        } else {
+            rawRealBufCfg = GetPrivateProfileIntA("Settings", "RealSwapChainBuffers", 0, iniPath.c_str());
+        }
+        g_mfg.realBufCountCfg = std::clamp(rawRealBufCfg, 0, 16);
+        g_mfg.rtssBufCapLogged.store(false, std::memory_order_release);
         // Auto-migrate legacy pre-1.5.7.1 rdna3_mlfg.ini files when users drag-and-drop the new DLL without install_game.bat!
         if (!iniPath.empty() && GetFileAttributesA(iniPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
             const int iniVer = GetPrivateProfileIntA("Settings", "ConfigVersion", 0, iniPath.c_str());
@@ -205,10 +214,11 @@ static void initEngine(
         const int depthEff     = g_mfg.depthAwareLive.load(std::memory_order_relaxed) ? 1 : 0;
         const int fgGuardEff   = g_mfg.fgGuardLive.load(std::memory_order_relaxed) ? 1 : 0;
         const int antiGhostEff = g_mfg.antiGhostLive.load(std::memory_order_relaxed) ? 1 : 0;
-        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d DirectBufBump=%d IsLarp=%d LarpPostHud=%d DepthAware=%d FgGuard=%d AntiGhost=%d QueueCutReflex=%d\n",
+        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d DirectBufBump=%d RealScBufs=%d Rtss=%d IsLarp=%d LarpPostHud=%d DepthAware=%d FgGuard=%d AntiGhost=%d QueueCutReflex=%d\n",
             g_mfg.highPrioPresentQueue ? 1 : 0,
             g_mfg.tearFreeMailbox.load(std::memory_order_relaxed) ? 1 : 0,
-            g_mfg.directBufBumpCfg, g_mfg.isLarpHost ? 1 : 0, g_mfg.larpPostHudActive ? 1 : 0, depthEff, fgGuardEff, antiGhostEff,
+            g_mfg.directBufBumpCfg, g_mfg.realBufCountCfg, isRtssOverlayLoaded() ? 1 : 0,
+            g_mfg.isLarpHost ? 1 : 0, g_mfg.larpPostHudActive ? 1 : 0, depthEff, fgGuardEff, antiGhostEff,
             g_mfg.qc.reflexEnabledCfg.load(std::memory_order_relaxed) ? 1 : 0);
     }
     g_mfg.overlay.setInputBlockEnabled(blockInputInMenu && !g_mfg.optiPluginHosted.load(std::memory_order_acquire));
