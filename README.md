@@ -86,6 +86,9 @@ See **[Linux / Proton Notes](#linux--proton-notes)** below for manual modular in
 > [!TIP]
 > **In-Game Setting Tip (e.g., *Cyberpunk 2077*):** Whenever a game lists **both** *FSR 3.1 Frame Generation* and *FSR 4 Frame Generation*, **always select FSR 3.1 Frame Generation**. NoExcuse-FG automatically upgrades it to full **FSR 4.0.2 MLFG + `Auto / 2×–6×` MFG** while keeping the game's clean `HUDLess` pipeline (zero HUD ghosting and faster GPU frame time).
 
+> [!WARNING]
+> **Disable Conflicting Post-Processing in Every Game:** Always turn **Vignette**, **Film Grain**, **Motion Blur**, and **Chromatic Aberration** **OFF** across **all games** (and keep driver-level **AFMF** disabled). Static screen-space masks, random per-frame grain, and pre-blurred edges conflict with motion vectors and optical flow, causing edge flickering, swimming noise, color fringing, or extra ghosting on generated frames (especially at `3×-6×`).
+
 ---
 
 ## Key Features
