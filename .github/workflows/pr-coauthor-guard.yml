@@ -1,0 +1,123 @@
+name: PR Co-Authored-By Guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check-coauthor:
+    name: Check AI Co-Authored-By Trailers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check commits and PR body for AI co-authors
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const TRAILER_RE = /^\s*(co-authored-by|signed-off-by|helped-by|assisted-by)\s*:/i;
+            const AI_EMAIL_RE =
+              /(@anthropic\.com|@openai\.com|copilot@github\.com|cursoragent@cursor\.com|@cursor\.com|@cursor\.sh|@windsurf\.com|@codeium\.com|@aider\.chat|@devin\.ai|@cognition\.ai|@qodo\.ai|@sweep\.dev|@factory\.ai|@ampcode\.com|@augmentcode\.com|@tabnine\.com|gemini-code-assist|noreply@anthropic\.com|claude@|codex@)/i;
+            const AI_NAME_RE =
+              /\b(claude|anthropic|github\s+copilot|copilot|cursor\s*agent|cursor|windsurf|codeium|chatgpt|openai|codex|gemini|jules|aider|devin|tabnine|qodo|amazon\s+q|cline|roo\s*code|factory\s+droid)\b/i;
+            const AI_LOGIN_RE =
+              /^(claude|copilot|copilot-swe-agent(\[bot\])?|cursoragent|devin-ai-integration(\[bot\])?|gemini-code-assist(\[bot\])?|google-labs-jules(\[bot\])?|codex)$/i;
+            const ALLOWED_BOT_RE = /\bdependabot(\[bot\])?\b/i;
+
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            if (!pr) return;
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner,
+              repo,
+              pull_number: pr.number,
+              per_page: 100
+            });
+
+            const violations = [];
+
+            for (const c of commits) {
+              const sha = c.sha.slice(0, 7);
+              const authorLogin = c.author?.login || "";
+              const committerLogin = c.committer?.login || "";
+              const authorEmail = c.commit?.author?.email || "";
+              const committerEmail = c.commit?.committer?.email || "";
+              const authorName = c.commit?.author?.name || "";
+
+              if (ALLOWED_BOT_RE.test(authorLogin) || ALLOWED_BOT_RE.test(authorName)) {
+                continue;
+              }
+
+              if (AI_EMAIL_RE.test(authorEmail) || AI_LOGIN_RE.test(authorLogin)) {
+                violations.push({
+                  source: `commit ${sha} (author)`,
+                  detail: `${authorName} <${authorEmail}>`
+                });
+              }
+
+              if (AI_EMAIL_RE.test(committerEmail) || AI_LOGIN_RE.test(committerLogin)) {
+                violations.push({
+                  source: `commit ${sha} (committer)`,
+                  detail: `${c.commit?.committer?.name || ""} <${committerEmail}>`
+                });
+              }
+
+              const lines = (c.commit?.message || "").split(/\r?\n/);
+              for (const line of lines) {
+                if (!TRAILER_RE.test(line)) continue;
+                if (ALLOWED_BOT_RE.test(line)) continue;
+                if (AI_EMAIL_RE.test(line) || AI_NAME_RE.test(line)) {
+                  violations.push({
+                    source: `commit ${sha}`,
+                    detail: line.trim()
+                  });
+                }
+              }
+            }
+
+            const bodyLines = (pr.body || "").split(/\r?\n/);
+            for (const line of bodyLines) {
+              if (!TRAILER_RE.test(line)) continue;
+              if (ALLOWED_BOT_RE.test(line)) continue;
+              if (AI_EMAIL_RE.test(line) || AI_NAME_RE.test(line)) {
+                violations.push({
+                  source: "PR description",
+                  detail: line.trim()
+                });
+              }
+            }
+
+            if (violations.length === 0) {
+              await core.summary
+                .addHeading("AI Co-Authored-By Guard: Passed", 3)
+                .addRaw(`Checked ${commits.length} commit(s) and PR description. No AI \`Co-Authored-By\` trailers found.`)
+                .write();
+              return;
+            }
+
+            const safe = (s) => s.replace(/`/g, "'").slice(0, 140);
+            const rows = violations.map(v => `- **${v.source}**: \`${safe(v.detail)}\``).join("\n");
+
+            await core.summary
+              .addHeading("AI Co-Authored-By Guard: Blocked", 3)
+              .addRaw([
+                "This repository does not allow AI assistant `Co-Authored-By` trailers (e.g. Claude / `@anthropic.com`, Copilot, Cursor, Codex, Gemini) in commit messages or PR descriptions, because GitHub permanently indexes them as repository contributors.",
+                "",
+                "#### Offending entries",
+                rows,
+                "",
+                "#### How to fix before merge",
+                "1. Strip the `Co-Authored-By` line(s) from your commit(s):",
+                "   - Single commit: `git commit --amend` (remove the trailer line)",
+                "   - Multiple commits: `git rebase -i origin/" + (pr.base?.ref || "main") + "` (use `reword` on each flagged commit)",
+                "2. Push the cleaned branch: `git push --force-with-lease`",
+                "3. If the trailer was also in the PR description, edit the PR description to remove it."
+              ].join("\n"))
+              .write();
+
+            core.setFailed(
+              `Found ${violations.length} disallowed AI Co-Authored-By trailer(s)/author(s). Please remove them from commit history and force-push before merging.`
+            );
