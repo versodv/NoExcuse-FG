@@ -1433,7 +1433,8 @@ static bool isRdna3PciDevice(uint32_t vendorId, uint32_t deviceId) {
     if (deviceId >= 0x7440u && deviceId <= 0x749Fu) return true;
     // RDNA 3 / 3.5 APUs (Phoenix, Hawk Point, Strix Point, Strix Halo, Krackan)
     if (deviceId == 0x15BFu || deviceId == 0x15C8u || deviceId == 0x150Eu ||
-        deviceId == 0x1586u || deviceId == 0x1681u || deviceId == 0x1114u) return true;
+        deviceId == 0x1586u || deviceId == 0x1681u || deviceId == 0x1114u ||
+        deviceId == 0x1900u) return true;
     return false;
 }
 
