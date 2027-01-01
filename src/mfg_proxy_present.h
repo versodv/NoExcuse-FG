@@ -440,15 +440,19 @@ static HRESULT handleProxyPresent(
         }
     }
 
-    // 6. Phase-Locked VRR / DFG / Base-FPS Limiter (keeps output locked with ~0.1-0.2 ms jitter on Game Thread!)
-    //    In Fractional Adaptive mode, ONLY cap base FPS at 1.0x targetOutFps (never artificially crush base FPS down
-    //    to targetOutFps / mult, so base stays uncapped and NoExcuse-QC stays 100% active!).
+    // 6. Phase-Locked VRR / DFG / Base-FPS Limiter:
+    //    - When Pre-Input Reflex/PCL QueueCut is live, delegate capPeriodMs directly into NvAPI_D3D_Sleep /
+    //      slReflexSleep / SIMULATION_START so native VRR/TargetBaseFps limiting adds ZERO Present-side input lag!
+    //    - Otherwise (non-Reflex titles, Native AL2, or QueueCut=Off), fall back seamlessly to Present-side pacing.
+    //    - In Fractional Adaptive mode, ONLY cap base FPS at 1.0x targetOutFps (never artificially crush base FPS down
+    //      to targetOutFps / mult, so base stays uncapped and NoExcuse-QC stays 100% active!).
     const int  baseCapFps  = g_mfg.targetBaseFps.load(std::memory_order_relaxed);
     const bool haveVrrCap  = fgOn && targetOutFps >= 30.0 && (cfg.selectedMode == MODE_DFG || curMult >= 2);
     const bool haveBaseCap = (baseCapFps >= 15);
     const bool capActive   = (haveVrrCap || haveBaseCap) && g_mfg.qpcFreq.QuadPart > 0;
     double capPeriodMs = 0.0;
     double vrrWaitMs = 0.0;
+    bool preInputCapOwns = false;
     if (capActive) {
         double minBaseDtMs = 0.0;
         if (haveVrrCap) {
@@ -460,36 +464,47 @@ static HRESULT handleProxyPresent(
             minBaseDtMs = std::max(minBaseDtMs, 1000.0 / (double)baseCapFps);
         }
         capPeriodMs = minBaseDtMs;
-        const int64_t minTicks    = (int64_t)(minBaseDtMs * qpcMs);
-        const double maxVrrWaitMs = std::clamp(minBaseDtMs * 1.25, 40.0, 125.0);
-        LARGE_INTEGER curQ{};
-        QueryPerformanceCounter(&curQ);
-        if (g_mfg.vrrNextProxyQpc > 0) {
-            int64_t targetQ = g_mfg.vrrNextProxyQpc + minTicks;
-            if (curQ.QuadPart < targetQ) {
-                double wMs = double(targetQ - curQ.QuadPart) / qpcMs;
-                if (wMs > 0.05 && wMs < maxVrrWaitMs) {
-                    LARGE_INTEGER vw0 = curQ;
-                    hybridWaitUntil(targetQ, wMs);
-                    QueryPerformanceCounter(&curQ);
-                    vrrWaitMs = double(curQ.QuadPart - vw0.QuadPart) / qpcMs;
-                } else {
+        g_mfg.qc.setNativeLimiterCapMs(minBaseDtMs, adaptModeOn ? 100 : curMult);
+        preInputCapOwns = g_mfg.qc.isPreInputNativeCapActive();
+        if (!preInputCapOwns) {
+            const int64_t minTicks    = (int64_t)(minBaseDtMs * qpcMs);
+            const double maxVrrWaitMs = std::clamp(minBaseDtMs * 1.25, 40.0, 125.0);
+            LARGE_INTEGER curQ{};
+            QueryPerformanceCounter(&curQ);
+            if (g_mfg.vrrNextProxyQpc > 0) {
+                int64_t targetQ = g_mfg.vrrNextProxyQpc + minTicks;
+                if (curQ.QuadPart < targetQ) {
+                    double wMs = double(targetQ - curQ.QuadPart) / qpcMs;
+                    if (wMs > 0.05 && wMs < maxVrrWaitMs) {
+                        LARGE_INTEGER vw0 = curQ;
+                        hybridWaitUntil(targetQ, wMs);
+                        QueryPerformanceCounter(&curQ);
+                        vrrWaitMs = double(curQ.QuadPart - vw0.QuadPart) / qpcMs;
+                    } else {
+                        targetQ = curQ.QuadPart;
+                    }
+                }
+                const int64_t maxCatchupTicks = std::min<int64_t>(minTicks / 16, (int64_t)(1.0 * qpcMs));
+                if (targetQ < curQ.QuadPart - maxCatchupTicks) {
                     targetQ = curQ.QuadPart;
                 }
+                g_mfg.vrrNextProxyQpc = targetQ;
+            } else {
+                g_mfg.vrrNextProxyQpc = curQ.QuadPart;
             }
-            const int64_t maxCatchupTicks = std::min<int64_t>(minTicks / 16, (int64_t)(1.0 * qpcMs));
-            if (targetQ < curQ.QuadPart - maxCatchupTicks) {
-                targetQ = curQ.QuadPart;
-            }
-            g_mfg.vrrNextProxyQpc = targetQ;
         } else {
-            g_mfg.vrrNextProxyQpc = curQ.QuadPart;
+            g_mfg.vrrNextProxyQpc = 0;
         }
     } else {
+        g_mfg.qc.setNativeLimiterCapMs(0.0, adaptModeOn ? 100 : curMult);
         g_mfg.vrrNextProxyQpc = 0;
     }
-    g_mfg.emaVrrWaitMs = g_mfg.emaVrrWaitMs * 0.80 + vrrWaitMs * 0.20;
-    g_mfg.atomicVrrWaitMs.store((float)std::max(g_mfg.emaVrrWaitMs, vrrWaitMs), std::memory_order_relaxed);
+    const double effVrrWaitForDfg = preInputCapOwns ? (double)g_mfg.qc.getLivePreInputCapWaitMs() : vrrWaitMs;
+    g_mfg.emaVrrWaitMs = g_mfg.emaVrrWaitMs * 0.80 + effVrrWaitForDfg * 0.20;
+    // Keep atomicVrrWaitMs == 0 when pre-input Reflex owns the cap so NoExcuse-QC stays armed!
+    g_mfg.atomicVrrWaitMs.store(
+        preInputCapOwns ? 0.0f : (float)std::max(g_mfg.emaVrrWaitMs, vrrWaitMs),
+        std::memory_order_relaxed);
 
     // 3. Measure TRUE game base frame time on Game Thread (zero feedback loop from Present Thread sleeps!)
     LARGE_INTEGER now{};
@@ -637,7 +652,7 @@ static HRESULT handleProxyPresent(
     const double vrrPeriodMs = capActive ? capPeriodMs : 0.0;
     const double stallLogThreshMs   = std::max(65.0,  vrrPeriodMs * 1.45);
     const double stallResetThreshMs = std::max(120.0, vrrPeriodMs * 1.80);
-    const bool isVrrDominated = capActive && (vrrWaitMs > 0.0) && (gameEngineMs < 4.0) && (dtMs <= std::max(stallResetThreshMs, vrrPeriodMs * 1.35));
+    const bool isVrrDominated = capActive && (vrrWaitMs > 0.0 || preInputCapOwns) && (gameEngineMs < 4.0) && (dtMs <= std::max(stallResetThreshMs, vrrPeriodMs * 1.35));
     if (fgOn && !isVrrDominated && (dtMs > stallLogThreshMs || origProxyMs > 40.0) && (nowTick - g_mfg.lastAutoResetTick > 2500ULL)) {
         g_mfg.lastAutoResetTick = nowTick;
         const float gpuNow = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);

@@ -8427,6 +8427,135 @@ static int case_msfs2024_depth_extra_res_switch_deferred_release() {
     return ok ? 0 : 60;
 }
 
+// ============================================================================
+// CASE 61: Issue #20 Pre-Input Native Limiter (AutoVrrCap / TargetBaseFps) +
+//          OptiScaler FramerateLimit 3x/4x Multiplier Division & Mode-7 Takeover
+// ============================================================================
+static int case_noexcuse_qc_preinput_native_limiter_and_opti_mult() {
+    g_c58NvSleepCalls.store(0);
+    g_c58SlSleepCalls.store(0);
+    g_c58PclMarkerCalls.store(0);
+    g_c58LastNvLowLat.store(-1);
+    g_c58LastSlMode.store(-1);
+    g_c58MockHostSleepMs.store(0);
+    g_c58SlCallsNv.store(false);
+
+    LARGE_INTEGER qpcFreq{};
+    QueryPerformanceFrequency(&qpcFreq);
+    const double qpcMs = (qpcFreq.QuadPart > 0) ? ((double)qpcFreq.QuadPart / 1000.0) : 10000.0;
+    IUnknown* fakeDev = reinterpret_cast<IUnknown*>(0x5678);
+
+    // Part A: Native limiter (20ms base period = 50 base FPS -> 150 out @ 3x) executes pre-input in Reflex Sleep
+    bool nativeCapOwns = false, nativePeriodOk = false, nativeWaitReported = false;
+    bool offFallbackOk = false, timeoutFallbackOk = false;
+    {
+        mfg::NoExcuseQC qc;
+        qc.init(nullptr, mfg::QC_MODE_AUTO);
+        qc.setOptiHostContext(true, mfg::NoExcuseQC::kOptiLlAuto, 0.0f, false);
+        qc.setPipelineContext(true, false, false);
+        qc.installDirectReflexHooksForTest(
+            reinterpret_cast<void*>(&c58_mockNvD3DSleep),
+            reinterpret_cast<void*>(&c58_mockNvSetSleepMode),
+            reinterpret_cast<void*>(&c58_mockNvSetLatencyMarker),
+            nullptr, nullptr, nullptr, false, "mock-opti-c61a");
+
+        qc.setNativeLimiterCapMs(20.0, 3);
+        double sumIntervalMs = 0.0;
+        int intervals = 0;
+        LARGE_INTEGER prevWake{};
+        for (int f = 0; f < 5; ++f) {
+            qc.onPostProxyPresent(nullptr, true, 1.0, 2.0, 20.0, 0.0f, 0);
+            c58_mockNvD3DSleep(fakeDev);
+            LARGE_INTEGER w{};
+            QueryPerformanceCounter(&w);
+            if (f >= 1) {
+                sumIntervalMs += (double)(w.QuadPart - prevWake.QuadPart) / qpcMs;
+                intervals++;
+            }
+            prevWake = w;
+        }
+        const double avgMs = (intervals > 0) ? (sumIntervalMs / (double)intervals) : 0.0;
+        nativeCapOwns      = qc.isPreInputNativeCapActive() && qc.preInputCapActive.load();
+        nativePeriodOk     = (avgMs >= 18.0 && avgMs <= 24.0);
+        nativeWaitReported = (qc.getLivePreInputCapWaitMs() >= 15.0f);
+
+        // QueueCut=Off cleanly returns cap ownership to Present-side fallback
+        qc.setMode(mfg::QC_MODE_OFF);
+        offFallbackOk = !qc.isPreInputNativeCapActive();
+
+        // Reflex silence timeout also returns cap ownership to Present-side fallback
+        qc.setMode(mfg::QC_MODE_AUTO);
+        const uint64_t tNow = GetTickCount64() + 1000ULL;
+        qc.tickReflexActivityTimeout(tNow);
+        qc.tickReflexActivityTimeout(tNow + 16ULL);
+        qc.tickReflexActivityTimeout(tNow + 32ULL);
+        timeoutFallbackOk = !qc.isPreInputNativeCapActive();
+        qc.shutdown();
+    }
+
+    // Part B: OptiScaler FramerateLimit=150 @ 3x (50 base FPS = 20ms) under LowLatencyOutput=7 (FPS Limiter)
+    //         Must swallow OptiScaler's 2x-assumed Mode-7 Sleep at 3x, pace at ~20ms, and preserve Mode-7 passthrough at 2x!
+    bool opti3xSwallowed = false, opti3xPeriodOk = false, opti2xMode7Preserved = false;
+    {
+        g_c58NvSleepCalls.store(0);
+        mfg::NoExcuseQC qc;
+        qc.init(nullptr, mfg::QC_MODE_AUTO);
+        qc.setOptiHostContext(true, mfg::NoExcuseQC::kOptiLlFpsLimiter, 150.0f, false);
+        qc.setPipelineContext(true, false, false);
+        qc.setNativeLimiterCapMs(0.0, 3);
+        qc.installDirectReflexHooksForTest(
+            reinterpret_cast<void*>(&c58_mockNvD3DSleep),
+            reinterpret_cast<void*>(&c58_mockNvSetSleepMode),
+            reinterpret_cast<void*>(&c58_mockNvSetLatencyMarker),
+            nullptr, nullptr, nullptr, false, "mock-opti-c61b");
+
+        // Send a stale 2x-assumed minimumIntervalUs (13.33ms = 75 base FPS) from OptiScaler;
+        // FramerateLimit=150 @ 3x must override it to 20.0ms (50 base FPS -> 150 output FPS)!
+        alignas(8) uint8_t nvParams[48] = {};
+        const uint32_t ver = (1u << 16) | 48u;
+        const uint32_t stale2xUs = 13333u;
+        memcpy(nvParams, &ver, 4);
+        nvParams[4] = 1u;
+        memcpy(nvParams + 8, &stale2xUs, 4);
+        c58_mockNvSetSleepMode(fakeDev, nvParams);
+
+        double sumIntervalMs = 0.0;
+        int intervals = 0;
+        LARGE_INTEGER prevWake{};
+        for (int f = 0; f < 5; ++f) {
+            qc.onPostProxyPresent(nullptr, true, 1.0, 2.0, 20.0, 0.0f, 0);
+            c58_mockNvD3DSleep(fakeDev);
+            LARGE_INTEGER w{};
+            QueryPerformanceCounter(&w);
+            if (f >= 1) {
+                sumIntervalMs += (double)(w.QuadPart - prevWake.QuadPart) / qpcMs;
+                intervals++;
+            }
+            prevWake = w;
+        }
+        const double avgMs = (intervals > 0) ? (sumIntervalMs / (double)intervals) : 0.0;
+        opti3xSwallowed = (g_c58NvSleepCalls.load() == 0);
+        opti3xPeriodOk  = (avgMs >= 18.0 && avgMs <= 24.0);
+
+        // Switching back to 2x under Mode-7 must preserve OptiScaler's native Sleep passthrough
+        qc.setNativeLimiterCapMs(0.0, 2);
+        qc.onPostProxyPresent(nullptr, true, 1.0, 2.0, 13.3, 0.0f, 0);
+        c58_mockNvD3DSleep(fakeDev);
+        opti2xMode7Preserved = (g_c58NvSleepCalls.load() == 1);
+        qc.shutdown();
+    }
+
+    const bool ok = nativeCapOwns && nativePeriodOk && nativeWaitReported &&
+                    offFallbackOk && timeoutFallbackOk &&
+                    opti3xSwallowed && opti3xPeriodOk && opti2xMode7Preserved;
+    printf("[CASE61 noexcuse_qc_preinput_native_limiter_and_opti_mult] own=%d natP=%d natW=%d offFb=%d toFb=%d swl3x=%d opti3xP=%d m7_2x=%d -> %s\n",
+           nativeCapOwns ? 1 : 0, nativePeriodOk ? 1 : 0, nativeWaitReported ? 1 : 0,
+           offFallbackOk ? 1 : 0, timeoutFallbackOk ? 1 : 0,
+           opti3xSwallowed ? 1 : 0, opti3xPeriodOk ? 1 : 0, opti2xMode7Preserved ? 1 : 0,
+           ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 3 && strcmp(argv[1], "--case") == 0) {
@@ -8491,6 +8620,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "luma_dual_swapchain_shared_vtable_and_idle_al2_direct") == 0) return case_luma_dual_swapchain_shared_vtable_and_idle_al2_direct();
         if (strcmp(c, "noexcuse_qc_reflex_binding_and_override") == 0) return case_noexcuse_qc_reflex_binding_and_override();
         if (strcmp(c, "msfs2024_depth_extra_res_switch_deferred_release") == 0) return case_msfs2024_depth_extra_res_switch_deferred_release();
+        if (strcmp(c, "noexcuse_qc_preinput_native_limiter_and_opti_mult") == 0) return case_noexcuse_qc_preinput_native_limiter_and_opti_mult();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -8557,9 +8687,10 @@ int main(int argc, char** argv) {
         "noexcuse_qc_idle_privdata_and_al2_timeout",
         "luma_dual_swapchain_shared_vtable_and_idle_al2_direct",
         "noexcuse_qc_reflex_binding_and_override",
-        "msfs2024_depth_extra_res_switch_deferred_release"
+        "msfs2024_depth_extra_res_switch_deferred_release",
+        "noexcuse_qc_preinput_native_limiter_and_opti_mult"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (60 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (61 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);
