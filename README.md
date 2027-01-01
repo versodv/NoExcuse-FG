@@ -1,6 +1,6 @@
 # NoExcuse-FG
 
-**FSR 4 ML Frame Generation (`Adaptive 1.0×-6.0×` & `2×-6×`) for AMD RDNA 4, RDNA 3 / 3.5, RDNA 2, Intel Arc (XMX), plus Universal SM 6.0 FSR 3.1 MFG Fallback - No OptiScaler Required**
+**Universal Multi-Frame Generation (`Adaptive 1.0×-6.0×` & `2×-6×`) for Almost Every DX12 GPU - AMD RDNA 4 / 3 / 2, Intel Arc (XMX), plus Zero-Setup SM 6.0 FSR 3.1 MFG for RDNA 1, Polaris, Vega, GTX 900-1600 & Intel UHD/Iris Xe**
 
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-fg?label=Latest%20Release&color=c266fa)](https://github.com/versodv/noexcuse-fg/releases/latest)
 [![CI Build & Audit](https://img.shields.io/github/actions/workflow/status/versodv/noexcuse-fg/ci.yml?label=CI%20Build%20%26%20Audit)](https://github.com/versodv/noexcuse-fg/actions/workflows/ci.yml)
@@ -9,14 +9,30 @@
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Support-EA4AAA?logo=github-sponsors&logoColor=white)](https://github.com/sponsors/versodv)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/umutcancil)
 
-**NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · **NoExcuse-FG (Auto / 2×–6× Frame Gen)** · [NoExcuse-SR (FSR4+ / FSR4−)](https://github.com/versodv/noexcuse-sr) · [NoExcuse-QC (QueueCut)](https://github.com/versodv/NoExcuse-QC) · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
+**NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · **NoExcuse-FG (Auto / 2×-6× Frame Gen)** · [NoExcuse-SR (FSR4+ / FSR4-)](https://github.com/versodv/noexcuse-sr) · [NoExcuse-QC (QueueCut)](https://github.com/versodv/NoExcuse-QC) · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
 
-> **Solo Student Developer — Hardware Test Bench Goal:** Built and maintained solo by a university student in my spare time. I'm currently expanding the ecosystem to bring **NoExcuse-RR (Neural Ray Regeneration)**, **Intel Arc Frame Generation**, **NVIDIA RTX 2000/3000 Frame Generation**, and full **RDNA 4 (RX 9000)** compatibility.  
-> To develop and verify directly on each architecture, I need a 4-GPU test bench (**RTX 2080 · RTX 3070/3080 · Intel Arc · RX 9070 XT**). Every contribution via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** goes straight toward these test GPUs — thank you!
+> [!IMPORTANT]
+> **New in `v1.8.0` - Multi-Frame Generation Breaks Out of AMD-Only Hardware:**
+> - **Intel Arc XMX Support (Phase 1):** Run FSR 4 MLFG on Intel Arc Alchemist, Battlemage, and Lunar Lake via a custom DX12-to-Vulkan `VK_KHR_cooperative_matrix` bridge and Pure-C++ SPIR-V 1.6 shader pipeline.
+> - **Universal SM 6.0 FSR 3.1 MFG Fallback (Zero Setup):** True **`2×-6×`** and **Fractional Adaptive (`1.0×-6.0×`)** Multi-Frame Generation on **RX 5000 (RDNA 1), RX 400/500 (Polaris), Vega, NVIDIA GTX 900/1000/1600, and Intel UHD/Iris Xe** with **zero shader packs** and full `HUDLess`, `HUD-FIX`, `QueueCut`, and `OptiScaler` support.
+
+> **Solo Student Developer - Hardware Test Bench Goal:** Built and maintained solo by a university student in my spare time. With **Intel Arc XMX Phase 1** and **Universal SM 6.0 FSR 3.1 MFG** now live, I'm pushing ahead on **Intel Arc XMX Phase 2**, **NVIDIA RTX 2000/3000 Tensor FG**, **NoExcuse-RR (Neural Ray Regeneration)**, and full **RDNA 4 (RX 9000)** validation.  
+> To develop and verify directly on physical silicon, I need a 4-GPU test bench (**Intel Arc · RTX 2080 · RTX 3070/3080 · RX 9070 XT**). Every contribution via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** goes straight toward these test GPUs - thank you!
 
 ---
 
-**NoExcuse-FG** brings AMD FSR 4.0.2 Machine-Learning Frame Generation, smooth **Fractional Adaptive (`1.0×-6.0×`)** and fixed **`2×-6×` Multi-Frame Generation**, and built-in **QueueCut** input-latency control to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld/laptop APUs like ROG Ally & Radeon 780M)**, **RDNA 2 (RX 6000)**, **Intel Arc (XMX Phase 1)**, and legacy/lower-power GPUs via **Universal SM 6.0 FSR 3.1 MFG fallback** (**RDNA 1 RX 5000, Polaris, Vega, GTX 900/1000/1600, Intel UHD/Iris Xe**) - with a clean 12-theme in-game `[Home]` menu and one-click installer.
+**NoExcuse-FG** unlocks **FSR 4.0.2 Machine-Learning Frame Generation** and **Universal SM 6.0 FSR 3.1 Multi-Frame Generation** with smooth **Fractional Adaptive (`1.0×-6.0×`)**, fixed **`2×-6×`** multipliers, and built-in **QueueCut** input-latency control across virtually any DirectX 12 GPU - completely standalone (**no OptiScaler required**) or as an optional OptiScaler v10+ plugin, with a clean 12-theme in-game `[Home]` menu.
+
+### Supported GPUs & Automatic Engine Routing
+
+| GPU Architecture | Examples | Active FG Backend | Modes | Local Shader Pack |
+| :--- | :--- | :--- | :---: | :---: |
+| **AMD RDNA 4** | RX 9070 XT, RX 9060 XT | Native **FSR 4.0.2 MLFG** (FP8 WMMA) | `Auto / 2×-6×` | None |
+| **AMD RDNA 3 / 3.5** | RX 7900 XTX, RX 7800 XT, ROG Ally, Radeon 780M | **FSR 4.0.2 MLFG** (HW FP16 WMMA) | `Auto / 2×-6×` | Auto-built once (`rdna3_island.bin`) |
+| **AMD RDNA 2** | RX 6900 XT, RX 6800, RX 6700 XT, RX 6600 | **FSR 4.0.2 MLFG** (5 live speed profiles) | `Auto / 2×-6×` | Auto-built once (`rdna2_*.bin`) |
+| **Intel Arc (XMX)** *(Phase 1)* | Arc A-Series (Alchemist), B-Series (Battlemage), Lunar Lake | **FSR 4.0.2 MLFG** via Vulkan `VK_KHR_cooperative_matrix` | `Auto / 2×-6×` | Auto-built once (`intel_xmx_shaders.bin`) |
+| **Legacy & Universal DX12 (SM 6.0+)** | **RX 5000 (RDNA 1)**, **RX 400/500 (Polaris)**, **Vega**, **GTX 900/1000/1600**, **Intel UHD / Iris Xe** | **Universal SM 6.0 FSR 3.1 MFG** *(also automatic safety-net fallback)* | `Auto / 2×-6×` | **None (Zero Setup)** |
+| **NVIDIA RTX 2000+** *(Planned)* | RTX 20/30/40/50 Series | Dedicated `NVIDIA_TENSOR` slot reserved *(runs Universal FSR 3.1 MFG today)* | `Auto / 2×-6×` | None today |
 
 > [!CAUTION]
 > **Single-Player Games Only & License:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.  
@@ -50,17 +66,17 @@
 
 > Türkçe kurulum rehberi için: **[docs/INSTALL_TR.md](docs/INSTALL_TR.md)**
 
-### Option A — Recommended: [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher)
+### Option A - Recommended: [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher)
 Download **NoExcuse Launcher**, pick any detected game, check **NoExcuse-FG** (and optionally **NoExcuse-SR**), and click **Install / Update**. Updates, backups, SHA-256 checks, settings, and OptiScaler plugin installs are all handled for you.
 
-### Option B — Standalone ZIP (3 Steps)
+### Option B - Standalone ZIP (3 Steps)
 1. **Download & Extract:** Grab the latest release ZIP from **[Releases](https://github.com/versodv/noexcuse-fg/releases/latest)** and extract it anywhere (e.g. `C:\NoExcuse\`).
 2. **Run `install_game.bat`:** Double-click **`install_game.bat`** (or drag your game folder onto it):
-   - **First-time PC setup (automatic):** On **RDNA 4**, no shader build is needed. On **RDNA 3/3.5 & RDNA 2**, the installer locates your official AMD FSR 4.0.2 DLL (or helps download the official AMD FidelityFX SDK) and prepares your shared local shader cache once.
+   - **First-time PC setup (automatic):** On **RDNA 4** and **Universal SM 6.0 FSR 3.1 MFG** GPUs (RDNA 1 / Polaris / Vega / GTX / Intel UHD & Iris Xe), no local shader build is needed. On **RDNA 3/3.5, RDNA 2, and Intel Arc XMX**, the installer locates your official AMD FSR 4.0.2 DLL (or helps download the official AMD FidelityFX SDK) and prepares your shared local shader cache once.
    - **Game setup:** Pick your game from Steam, Epic, GOG, Xbox, or any folder. Original files are safely backed up and can be restored anytime with `uninstall_game.bat`.
 3. **Play:** Launch your game, turn on **FSR 3.1 Frame Generation** in graphics settings, and press **`Home`** to control everything live.
 
-### Option C — Linux / Proton
+### Option C - Linux / Proton
 See **[Linux / Proton Notes](#linux--proton-notes)** below for manual modular install and native Linux shader pack generation (no Wine required).
 
 > [!TIP]
@@ -70,7 +86,7 @@ See **[Linux / Proton Notes](#linux--proton-notes)** below for manual modular in
 
 ## Key Features
 
-- **Fractional Adaptive FG (`1.0×–6.0×`) & Fixed `2×–6×`:** In **`Auto`** mode, NoExcuse-FG smoothly scales your multiplier (e.g. `2.55×`, `3.64×`, `4.74×`) to lock onto your monitor's VRR cap or custom target FPS without jarring multiplier jumps — or switch live to classic integer `Step` or fixed **`2×–6×`**.
+- **Fractional Adaptive FG (`1.0×-6.0×`) & Fixed `2×-6×`:** In **`Auto`** mode, NoExcuse-FG smoothly scales your multiplier (e.g. `2.55×`, `3.64×`, `4.74×`) to lock onto your monitor's VRR cap or custom target FPS without jarring multiplier jumps - or switch live to classic integer `Step` or fixed **`2×-6×`**.
 - **Works Across RDNA 4, RDNA 3 / 3.5, RDNA 2, Intel Arc & Legacy GPUs:** Native FP8 on RX 9000, HW FP16 WMMA on RX 7000 / handheld APUs, **5 live speed profiles** on RX 6000, **Intel Arc XMX Phase 1** (Vulkan `VK_KHR_cooperative_matrix`), and a zero-setup **Universal SM 6.0 FSR 3.1 MFG fallback** (`2×-6×` + Adaptive) for RX 5000 (RDNA 1), Polaris, Vega, GTX 900-1600, and Intel non-XMX (`Windows 10 & 11`, plus Linux/Proton).
 - **Clean `[Home]` Overlay (12 Themes):** Adjust FG mode, VRR cap, target FPS, **QueueCut**, artifact guards (`Depth-Aware`, `Halo Guard`, `Anti-Ghost`), RDNA 2 profiles, **NoExcuse-SR** (`FSR4+ / FSR4- / Lite` + RCAS), and 12 synced themes live without restarting.
 - **Built-In Low-Latency Control ([NoExcuse-QC / QueueCut](https://github.com/versodv/NoExcuse-QC)):** Cuts render-queue input lag automatically in DX12 games without native Anti-Lag 2, and steps aside with `0.00 ms` overhead whenever AMD Anti-Lag 2 is active.
@@ -86,7 +102,7 @@ On RDNA 2, switch between 5 profiles **live in-game** via the `[Home]` menu *(RD
 
 | Profile | Best For | RX 6800 (`1440p` Cyberpunk 2077) |
 | :--- | :--- | :--- |
-| **`FAST 75%`** *(Default ≤1440p)* | Best everyday balance — big speedup with full-res final output pass | `3.30 ms` (`2×`: `207 FPS` · `4×`: `311 FPS`) |
+| **`FAST 75%`** *(Default ≤1440p)* | Best everyday balance - big speedup with full-res final output pass | `3.30 ms` (`2×`: `207 FPS` · `4×`: `311 FPS`) |
 | **`FAST 50%`** *(Default 4K)* | Maximum FPS for 4K, `240–360 Hz`, or RX 6600–6700 XT | `2.81 ms` (`2×`: `245 FPS` · `6×`: `398 FPS`) |
 | **`BALANCED`** | High speed at full `100%` internal neural resolution | `4.36 ms` (`2×`: `169 FPS`) |
 | **`QUALITY`** | Near-native image quality at `100%` resolution | `5.76 ms` (`2×`: `150 FPS`) |
@@ -98,7 +114,7 @@ On RDNA 2, switch between 5 profiles **live in-game** via the `[Home]` menu *(RD
 
 ## Verified Real-Game Highlights (`RX 7800 XT`, `1440p @ 240 Hz`)
 
-### Fractional Adaptive FG (`Auto`, `1.0×–6.0×` — Default)
+### Fractional Adaptive FG (`Auto`, `1.0×-6.0×` - Default)
 
 | Game | Adaptive Range | Base FPS (1% Low) | Output FPS (1% Low) | Jitter | MLFG GPU | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -147,14 +163,14 @@ On RDNA 2, switch between 5 profiles **live in-game** via the `[Home]` menu *(RD
 ## Known Issues & Roadmap
 
 - **Ray-Traced Shadows (RT Shadows):** In games with Ray-Traced Shadows enabled (e.g., *Cyberpunk 2077* RT Psycho), moving or shifting RT shadows lack dedicated 3D motion vectors and can occasionally exhibit trailing or ghosting on generated frames.
-- **Future Official AMD MFG (`v2.0` Roadmap):** Once AMD releases an active native Multi-Frame Generation (MFG) backend for RX 9000 (RDNA 4), NoExcuse-FG plans to evaluate and port it to **RDNA 3 / 3.5 (RX 7000)** and **RDNA 2 (RX 6000)** via our existing local shader pipeline — while keeping **Fractional Adaptive FG**, **QueueCut**, **FSR 3.1 auto-upgrade**, and **HUD-FIX** on top.
+- **Future Official AMD MFG (`v2.0` Roadmap):** Once AMD releases an active native Multi-Frame Generation (MFG) backend for RX 9000 (RDNA 4), I plan to evaluate and port it to **RDNA 3 / 3.5 (RX 7000)** and **RDNA 2 (RX 6000)** via my existing local shader pipeline - while keeping **Fractional Adaptive FG**, **QueueCut**, **FSR 3.1 auto-upgrade**, and **HUD-FIX** on top.
 
 ---
 
 ## Safety, Privacy & Transparency
 
 - **Zero AMD Binaries Distributed:** Neither this repository nor any release ZIP contains AMD DLLs, neural weights, or derived shaders. Local shader packs are built on your PC from your own official AMD FSR 4.0.2 DLL.
-- **100% Local — Zero Network Calls:** Logs, benchmark reports, and diagnostics never leave your PC.
+- **100% Local - Zero Network Calls:** Logs, benchmark reports, and diagnostics never leave your PC.
 - **Verifiable Builds:** Every release is built publicly on GitHub Actions from this source code with per-release `SHA256SUMS.txt` on the [Releases](https://github.com/versodv/noexcuse-fg/releases) page.
 - **Supported Games:** DirectX 12 games with native AMD FSR 3.1+ Frame Generation work standalone. DLSS-only or legacy FSR 3.0 games work in DX12 via **OptiScaler v10+**.
 
@@ -166,20 +182,20 @@ NoExcuse-FG works under Linux/Proton (`vkd3d-proton` + Mesa RADV) via manual mod
 
 1. Rename `amd_fidelityfx_framegeneration_dx12.dll` → `amd_fidelityfx_framegeneration_dx12.dll.old`.
 2. Copy in NoExcuse-FG's `amd_fidelityfx_framegeneration_dx12.dll`, `rdna3_mlfg.ini`, and your official AMD FSR 4.0.2 DLL as `fsr402_core.dll`.
-3. **RDNA 4 GPUs (RX 9000):** Runs native FP8 — no local shader pack or extra launch option required.
+3. **RDNA 4 GPUs (RX 9000) & Universal SM 6.0 FSR 3.1 MFG Fallback (RDNA 1 / Polaris / Vega / GTX / Intel non-XMX):** No local shader pack or extra launch option required.
 4. **RDNA 3 / 3.5 GPUs (RX 7000 & handheld APUs):** Add this Steam launch option to enable native FP8 WMMA via `vkd3d-proton` (no local shader pack required):
    ```bash
    DXIL_SPIRV_CONFIG=wmma_rdna3_workaround %command%
    ```
    Alternatively, if you prefer using the local FP16 island pack (or are on an older `vkd3d-proton`/Mesa stack), run `scripts/setup_shaders.sh` below and copy `rdna3_island.bin` next to `fsr402_core.dll`.
-5. **RDNA 2 GPUs (RX 6000):** Build the local shader packs natively on Linux without Wine (requires `g++`, `curl`, and `tar`). Since `scripts/setup_shaders.sh` is in the source repository (not the Windows release ZIP), clone the repo once and run:
+5. **RDNA 2 (RX 6000) & Intel Arc XMX GPUs:** Build the local shader packs natively on Linux without Wine (requires `g++`, `curl`, and `tar`). Since `scripts/setup_shaders.sh` is in the source repository (not the Windows release ZIP), clone the repo once and run:
    ```bash
    git clone https://github.com/versodv/NoExcuse-FG.git
    cd NoExcuse-FG
    scripts/setup_shaders.sh /path/to/official/amd_fidelityfx_framegeneration_dx12.dll ./packs
    ```
-   Then copy the generated `rdna2_*.bin` files next to `fsr402_core.dll`.  
-   *(The script builds both `rdna3_island.bin` and all `rdna2_*.bin` packs once using Microsoft's official Linux DXC release; the same packs can be reused across all games.)*
+   Then copy the generated `rdna2_*.bin` (or `intel_xmx_shaders.bin` for Intel Arc XMX) files next to `fsr402_core.dll`.  
+   *(The script builds `rdna3_island.bin`, all `rdna2_*.bin` packs, and `intel_xmx_shaders.bin` once using Microsoft's official Linux DXC release; the same packs can be reused across all games.)*
 
 ---
 
