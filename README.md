@@ -1,6 +1,6 @@
 # NoExcuse-FG
 
-**FSR 4 ML Frame Generation (`Adaptive 1.0×–6.0×` & `2×–6×`) for AMD RDNA 4, RDNA 3 / 3.5, and RDNA 2 — No OptiScaler Required**
+**FSR 4 ML Frame Generation (`Adaptive 1.0×-6.0×` & `2×-6×`) for AMD RDNA 4, RDNA 3 / 3.5, RDNA 2, Intel Arc (XMX), plus Universal SM 6.0 FSR 3.1 MFG Fallback - No OptiScaler Required**
 
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-fg?label=Latest%20Release&color=c266fa)](https://github.com/versodv/noexcuse-fg/releases/latest)
 [![CI Build & Audit](https://img.shields.io/github/actions/workflow/status/versodv/noexcuse-fg/ci.yml?label=CI%20Build%20%26%20Audit)](https://github.com/versodv/noexcuse-fg/actions/workflows/ci.yml)
@@ -16,7 +16,7 @@
 
 ---
 
-**NoExcuse-FG** brings AMD FSR 4.0.2 Machine-Learning Frame Generation, smooth **Fractional Adaptive (`1.0×–6.0×`)** and fixed **`2×–6×` Multi-Frame Generation**, and built-in **QueueCut** input-latency control to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean 12-theme in-game `[Home]` menu and one-click installer.
+**NoExcuse-FG** brings AMD FSR 4.0.2 Machine-Learning Frame Generation, smooth **Fractional Adaptive (`1.0×-6.0×`)** and fixed **`2×-6×` Multi-Frame Generation**, and built-in **QueueCut** input-latency control to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld/laptop APUs like ROG Ally & Radeon 780M)**, **RDNA 2 (RX 6000)**, **Intel Arc (XMX Phase 1)**, and legacy/lower-power GPUs via **Universal SM 6.0 FSR 3.1 MFG fallback** (**RDNA 1 RX 5000, Polaris, Vega, GTX 900/1000/1600, Intel UHD/Iris Xe**) - with a clean 12-theme in-game `[Home]` menu and one-click installer.
 
 > [!CAUTION]
 > **Single-Player Games Only & License:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.  
@@ -71,7 +71,7 @@ See **[Linux / Proton Notes](#linux--proton-notes)** below for manual modular in
 ## Key Features
 
 - **Fractional Adaptive FG (`1.0×–6.0×`) & Fixed `2×–6×`:** In **`Auto`** mode, NoExcuse-FG smoothly scales your multiplier (e.g. `2.55×`, `3.64×`, `4.74×`) to lock onto your monitor's VRR cap or custom target FPS without jarring multiplier jumps — or switch live to classic integer `Step` or fixed **`2×–6×`**.
-- **Works Across RDNA 4, RDNA 3 / 3.5 & RDNA 2:** Native FP8 on RX 9000, HW FP16 WMMA on RX 7000 / handheld APUs, and **5 live speed profiles** on RX 6000 (`Windows 10 & 11`, plus experimental Linux/Proton).
+- **Works Across RDNA 4, RDNA 3 / 3.5, RDNA 2, Intel Arc & Legacy GPUs:** Native FP8 on RX 9000, HW FP16 WMMA on RX 7000 / handheld APUs, **5 live speed profiles** on RX 6000, **Intel Arc XMX Phase 1** (Vulkan `VK_KHR_cooperative_matrix`), and a zero-setup **Universal SM 6.0 FSR 3.1 MFG fallback** (`2×-6×` + Adaptive) for RX 5000 (RDNA 1), Polaris, Vega, GTX 900-1600, and Intel non-XMX (`Windows 10 & 11`, plus Linux/Proton).
 - **Clean `[Home]` Overlay (12 Themes):** Adjust FG mode, VRR cap, target FPS, **QueueCut**, artifact guards (`Depth-Aware`, `Halo Guard`, `Anti-Ghost`), RDNA 2 profiles, **NoExcuse-SR** (`FSR4+ / FSR4- / Lite` + RCAS), and 12 synced themes live without restarting.
 - **Built-In Low-Latency Control ([NoExcuse-QC / QueueCut](https://github.com/versodv/NoExcuse-QC)):** Cuts render-queue input lag automatically in DX12 games without native Anti-Lag 2, and steps aside with `0.00 ms` overhead whenever AMD Anti-Lag 2 is active.
 - **VRR, HDR & Built-In Tools:** Ready for FreeSync/VRR, HDR10/scRGB, a 1-line **`PageUp`** FPS/latency counter, **`F7`** benchmark recorder, and **`COLLECT LOG`** diagnostics.
@@ -117,13 +117,17 @@ On RDNA 2, switch between 5 profiles **live in-game** via the `[Home]` menu *(RD
 | **Cyberpunk 2077** | RX 7800 XT, RX 6800, RX 6700 XT, RX 9060 XT | `Auto / 2×–6×` | Select **FSR 3.1 FG** in-game for zero HUD ghosting; up to `363.6 FPS @ 6×` (RX 7800 XT) / `398 FPS @ 6×` (RX 6800 `FAST 50%`) |
 | **Pragmata** | RX 7800 XT, RX 9060 XT | `Auto / 2×–6×` | HDR10 PQ, `0` crashes, up to `576 FPS @ 6×`; **QueueCut** trims up to `7.57 ms` render-queue wait |
 | **Crimson Desert** | RX 7800 XT | `Auto / 2×–6×` | `99–100%` GPU, up to `344.7 FPS @ 6×` (`0.08–0.10 ms` jitter), Anti-Lag 2 ON |
-| **The Witcher 3: Wild Hunt** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `0` stalls, `446 FPS @ 6×` (`0.24 ms` jitter) |
-| **Ghost of Tsushima** | RX 7800 XT | `Auto / 2×–6×` | Anti-Lag 2 ON, `HUDLess=YES`, `5×/6×` pacing verified |
-| **Resident Evil Requiem** | RX 7800 XT (RDNA 3 & RDNA 2) | `Auto / 2×–6×` | HDR10 PQ, `381 FPS @ 6×` (RDNA 3) · `278 FPS @ 5×` (RDNA 2 `FAST 75%`) |
-| **Marvel's Spider-Man Remastered** | RX 6800 XT | `Auto / 2×–6×` | Monolithic FFX (`236 FPS @ 3×`, `221 FPS @ 4×`), Zero-Touch Adrenalin FSR 4 Upscaler preserved |
-| **Death Stranding 2** *(Community)* | **RX 9060 XT 16 GB** *(RDNA 4)* | `2×–6×` | Native FP8, **`47 → 283 FPS @ 6×`** (`~2.54 ms` FG) |
-| **Ratchet & Clank: Rift Apart** *(Community)* | **RX 6900 XT** *(RDNA 2)* | `2×–6×` | OptiScaler Plugin + live RDNA 2 profile switcher (`BALANCED INT8 100%`) |
-| **CONTROL Resonant** *(Community)* | **RX 7900 XTX** *(Linux / Proton)* | `Auto / 2×–4×` | CachyOS / Mesa RADV / Proton `11.0`, `4K` HDR10 (`101.7–103.7 FPS`) |
+| **The Witcher 3: Wild Hunt** | RX 7800 XT, RX 7900 XTX *(Community #20)* | `Auto / 2×-6×` | Anti-Lag 2 ON, `0` stalls, `446 FPS @ 6×` (`0.24 ms` jitter); `v1.8.0` 3×/4× silhouette & Halo Guard Z-depth fixes |
+| **Ghost of Tsushima** | RX 7800 XT | `Auto / 2×-6×` | Anti-Lag 2 ON, `HUDLess=YES`, `5×/6×` pacing verified |
+| **Resident Evil Requiem** | RX 7800 XT (RDNA 3 & RDNA 2) | `Auto / 2×-6×` | HDR10 PQ, `381 FPS @ 6×` (RDNA 3) · `278 FPS @ 5×` (RDNA 2 `FAST 75%`) |
+| **Marvel's Spider-Man Remastered** | RX 6800 XT | `Auto / 2×-6×` | Monolithic FFX (`236 FPS @ 3×`, `221 FPS @ 4×`), Zero-Touch Adrenalin FSR 4 Upscaler preserved |
+| **Path of Exile 2** *(Community #11)* | **RX 6800**, RX 7800 XT | `Auto / 2×-6×` | Isometric halo fix & `2×` fused Depth/Halo Guard + `AUTO-HUDLESS-GUARD` |
+| **Warhammer 40,000: Space Marine 2** *(Community #12)* | **RX 7900 XTX** *(RDNA 3)* | `Auto / 2×-6×` | `RegisterUiResourceDX12` (`0x00030002`) `HUD-FIX` eliminates 3×-6× HUD flickering |
+| **Diablo IV** *(Community #16)* | RX 7800 XT | `Auto / 2×-6×` | Static-camera VFX / projectile & cursor protection (`pass190_nohud_post`) |
+| **Death Stranding 2: On the Beach** *(Community #2, #16)* | **RX 9060 XT 16 GB** *(RDNA 4)*, **RX 7900 XTX** | `2×-6×` | Native FP8 on RX 9060 XT (**`47 → 283 FPS @ 6×`**, `~2.54 ms` FG) + OptiScaler DLSSG Bridge depth/camera fixes |
+| **Ratchet & Clank: Rift Apart** *(Community #8)* | **RX 6900 XT** *(RDNA 2)* | `2×-6×` | OptiScaler Plugin + live RDNA 2 profile switcher (`BALANCED INT8 100%`) |
+| **CONTROL Resonant** *(Community #1)* | **RX 7900 XTX** *(Linux / Proton)* | `Auto / 2×-4×` | CachyOS / Mesa RADV / Proton `11.0`, `4K` HDR10 (`101.7-103.7 FPS`), native Linux `setup_shaders.sh` (PR #21) |
+| **Horizon Zero Dawn Remastered** *(Community #24)* | **Radeon 780M** *(RDNA 3 iGPU)* | `Auto / 2×-6×` | Native DX12 RDNA 3 APU verified (`0x1900` PCI ID added in `v1.8.0`) |
 
 ---
 
