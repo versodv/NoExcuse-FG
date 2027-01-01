@@ -13,8 +13,9 @@
 
 > [!IMPORTANT]
 > **New in `v1.8.0` - Multi-Frame Generation Breaks Out of AMD-Only Hardware:**
-> - **Intel Arc XMX Support (Phase 1):** Run FSR 4 MLFG on Intel Arc Alchemist, Battlemage, and Lunar Lake via a custom DX12-to-Vulkan `VK_KHR_cooperative_matrix` bridge and Pure-C++ SPIR-V 1.6 shader pipeline.
-> - **Universal SM 6.0 FSR 3.1 MFG Fallback (Zero Setup):** True **`2×-6×`** and **Fractional Adaptive (`1.0×-6.0×`)** Multi-Frame Generation on **RX 5000 (RDNA 1), RX 400/500 (Polaris), Vega, NVIDIA GTX 900/1000/1600, and Intel UHD/Iris Xe** with **zero shader packs** and full `HUDLess`, `HUD-FIX`, `QueueCut`, and `OptiScaler` support.
+> - **Intel Arc XMX Support (Phase 1 - Experimental):** Run FSR 4 MLFG on Intel Arc Alchemist, Battlemage, and Lunar Lake via a custom DX12-to-Vulkan `VK_KHR_cooperative_matrix` bridge and Pure-C++ SPIR-V 1.6 shader pipeline.
+> - **Universal SM 6.0 FSR 3.1 MFG Fallback (Zero Setup - Experimental):** True **`2×-6×`** and **Fractional Adaptive (`1.0×-6.0×`)** Multi-Frame Generation on **RX 5000 (RDNA 1), RX 400/500 (Polaris), Vega, NVIDIA GTX 900/1000/1600, and Intel UHD/Iris Xe** with **zero shader packs** and full `HUDLess`, `HUD-FIX`, `QueueCut`, and `OptiScaler` support.
+> - *Both new paths are early community previews and may not run flawlessly on every GPU/game yet - I will continue refining them with your **`Home` -> `COLLECT LOG`** reports and feedback.*
 
 > **Solo Student Developer - Hardware Test Bench Goal:** Built and maintained solo by a university student in my spare time. With **Intel Arc XMX Phase 1** and **Universal SM 6.0 FSR 3.1 MFG** now live, I'm pushing ahead on **Intel Arc XMX Phase 2**, **NVIDIA RTX 2000/3000 Tensor FG**, **NoExcuse-RR (Neural Ray Regeneration)**, and full **RDNA 4 (RX 9000)** validation.  
 > To develop and verify directly on physical silicon, I need a 4-GPU test bench (**Intel Arc · RTX 2080 · RTX 3070/3080 · RX 9070 XT**). Every contribution via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** goes straight toward these test GPUs - thank you!
@@ -23,16 +24,19 @@
 
 **NoExcuse-FG** unlocks **FSR 4.0.2 Machine-Learning Frame Generation** and **Universal SM 6.0 FSR 3.1 Multi-Frame Generation** with smooth **Fractional Adaptive (`1.0×-6.0×`)**, fixed **`2×-6×`** multipliers, and built-in **QueueCut** input-latency control across virtually any DirectX 12 GPU - completely standalone (**no OptiScaler required**) or as an optional OptiScaler v10+ plugin, with a clean 12-theme in-game `[Home]` menu.
 
-### Supported GPUs & Automatic Engine Routing
+### Support Tiers & Automatic Engine Routing
 
-| GPU Architecture | Examples | Active FG Backend | Modes | Local Shader Pack |
-| :--- | :--- | :--- | :---: | :---: |
-| **AMD RDNA 4** | RX 9070 XT, RX 9060 XT | Native **FSR 4.0.2 MLFG** (FP8 WMMA) | `Auto / 2×-6×` | None |
-| **AMD RDNA 3 / 3.5** | RX 7900 XTX, RX 7800 XT, ROG Ally, Radeon 780M | **FSR 4.0.2 MLFG** (HW FP16 WMMA) | `Auto / 2×-6×` | Auto-built once (`rdna3_island.bin`) |
-| **AMD RDNA 2** | RX 6900 XT, RX 6800, RX 6700 XT, RX 6600 | **FSR 4.0.2 MLFG** (5 live speed profiles) | `Auto / 2×-6×` | Auto-built once (`rdna2_*.bin`) |
-| **Intel Arc (XMX)** *(Phase 1)* | Arc A-Series (Alchemist), B-Series (Battlemage), Lunar Lake | **FSR 4.0.2 MLFG** via Vulkan `VK_KHR_cooperative_matrix` | `Auto / 2×-6×` | Auto-built once (`intel_xmx_shaders.bin`) |
-| **Legacy & Universal DX12 (SM 6.0+)** | **RX 5000 (RDNA 1)**, **RX 400/500 (Polaris)**, **Vega**, **GTX 900/1000/1600**, **Intel UHD / Iris Xe** | **Universal SM 6.0 FSR 3.1 MFG** *(also automatic safety-net fallback)* | `Auto / 2×-6×` | **None (Zero Setup)** |
-| **NVIDIA RTX 2000+** *(Planned)* | RTX 20/30/40/50 Series | Dedicated `NVIDIA_TENSOR` slot reserved *(runs Universal FSR 3.1 MFG today)* | `Auto / 2×-6×` | None today |
+| Support Tier | GPU Architecture | Examples | Active FG Backend | Modes | Local Shader Pack |
+| :--- | :--- | :--- | :--- | :---: | :---: |
+| **Tier 1** *(Native)* | **AMD RDNA 4** | RX 9070 XT, RX 9060 XT | Native **FSR 4.0.2 MLFG** (FP8 WMMA) | `Auto / 2×-6×` | None |
+| **Tier 2** *(Primary)* | **AMD RDNA 3 / 3.5** | RX 7900 XTX, RX 7800 XT, ROG Ally, Radeon 780M | **FSR 4.0.2 MLFG** (HW FP16 WMMA) | `Auto / 2×-6×` | Auto-built once (`rdna3_island.bin`) |
+| **Tier 3** *(Optimized)* | **AMD RDNA 2** | RX 6900 XT, RX 6800, RX 6700 XT, RX 6600 | **FSR 4.0.2 MLFG** (5 live speed profiles) | `Auto / 2×-6×` | Auto-built once (`rdna2_*.bin`) |
+| **Experimental** *(Community Preview)* | **Intel Arc (XMX)** *(Phase 1)* | Arc A-Series (Alchemist), B-Series (Battlemage), Lunar Lake | **FSR 4.0.2 MLFG** via Vulkan `VK_KHR_cooperative_matrix` | `Auto / 2×-6×` | Auto-built once (`intel_xmx_shaders.bin`) |
+| **Experimental** *(Community Preview)* | **Universal DX12 (SM 6.0+)** | **RX 5000 (RDNA 1)**, **RX 400/500 (Polaris)**, **Vega**, **GTX 900/1000/1600**, **Intel UHD / Iris Xe** | **Universal SM 6.0 FSR 3.1 MFG** *(also automatic safety-net fallback)* | `Auto / 2×-6×` | **None (Zero Setup)** |
+| **Planned** | **NVIDIA RTX 2000+** | RTX 20/30/40/50 Series | Dedicated `NVIDIA_TENSOR` slot reserved *(runs Experimental FSR 3.1 MFG today)* | `Auto / 2×-6×` | None today |
+
+> [!NOTE]
+> **About Experimental Support (Intel Arc XMX & Universal SM 6.0 FSR 3.1 MFG):** These backends are newly introduced in `v1.8.0` and may not work flawlessly across every GPU model, driver version, or game engine yet. Since I develop solo without physical access to every architecture, both paths will be improved directly through community testing and feedback. If you run into bugs, artifacts, or crashes (or confirm a working setup), please press **`Home` -> `COLLECT LOG`** and share the bundle on [GitHub Issues](https://github.com/versodv/NoExcuse-FG/issues).
 
 > [!CAUTION]
 > **Single-Player Games Only & License:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.  
