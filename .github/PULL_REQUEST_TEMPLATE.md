@@ -11,6 +11,7 @@
 - [ ] CI / build / repository tooling
 
 ## Checklist
+- [ ] No AI `Co-Authored-By` trailers (e.g. Claude / `@anthropic.com`, Copilot, Cursor, Codex, Gemini) in commit messages or PR description
 - [ ] No proprietary AMD binaries, extracted weights, `.bin` shader packs, `.dll`, or `.log` files are staged
 - [ ] No personal file paths or usernames exist in code, comments, or test fixtures
 - [ ] `scripts/build.ps1` compiles cleanly and passes the zero-MinGW-DLL `objdump -p` audit
