@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+namespace {
+
 // Upgrades all 78 decompiled RDNA 2 WMMA shaders (including Stage-2 even FP8-island passes 158..184)
 // from 72 ds_bpermute/WMMA -> 4 ds_bpermute/WMMA + native dot2add + [WaveSize(32)]:
 // - SwmLoadA_Init(byteOff, stride, lane) returns (byteOff, stride, 0u) without loading or bpermuting A!
@@ -222,6 +224,8 @@ SWM SwmMulAccum(SWM aM, SWM bM, SWM c, uint lane, uint wbase) {
     }
     return SwmMake(asuint(s0), asuint(s1), asuint(s2), asuint(s3), asuint(s4), asuint(s5), asuint(s6), asuint(s7));
 })HLSL";
+
+} // namespace
 
 int main(int argc, char** argv) {
     if (argc < 3) {

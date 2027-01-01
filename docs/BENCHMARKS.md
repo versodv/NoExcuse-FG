@@ -1,9 +1,24 @@
-# NoExcuse-FG — Benchmarks, Pacing & Latency Report (Current: v1.7.0; Includes v1.0.0 – v1.6.0 Baselines)
+# NoExcuse-FG - Benchmarks, Pacing & Latency Report (Current: v1.8.0; Includes v1.0.0 - v1.7.0 Baselines)
 
 > [!NOTE]
-> **Applies to:** NoExcuse-FG through `v1.7.0`. Core MLFG shader packs remain identical to `v1.5.7.1` (`0.00 ms` compute delta); Section `00` adds verified **`v1.7.0` Fractional Adaptive FG (`1.0×–6.0×`)** real-game benchmarks, while Sections `0A–0C` cover `NoExcuse-QC (QueueCut)` render-queue latency reduction and full `2×–6×` × `NeuralScale` matrices. Each table explicitly states the build/settings it was measured with.
+> **Applies to:** NoExcuse-FG through `v1.8.0`. Core MLFG shader packs remain identical to `v1.5.7.1` (`0.00 ms` compute delta); Section `00A` records verified **`v1.8.0` Universal SM 6.0 FSR 3.1 MFG fallback (`GpuPath::FSR31_MFG`)** and regression verification metrics (`58/58` Cross-Engine Stress PASS), Section `00` covers **`v1.7.0+` Fractional Adaptive FG (`1.0×-6.0×`)** real-game benchmarks, and Sections `0A-0C` cover `NoExcuse-QC (QueueCut)` render-queue latency reduction and full `2×-6×` × `NeuralScale` matrices. Each table explicitly states the build/settings it was measured with.
 
-This report aggregates verified real-game and synthetic measurements across AMD RDNA 3 (RX 7800 XT) and AMD RDNA 2 (RX 6800), alongside combined NoExcuse-SR + NoExcuse-FG measurements and historical baselines. For independent community field reports across additional GPUs and platforms (RDNA 4 `RX 9060 XT`, RDNA 2 `RX 6900 XT`, RDNA 3 `RX 7900 XTX` on Linux/Proton), see [docs/COMMUNITY_TESTS.md](COMMUNITY_TESTS.md).
+This report aggregates verified real-game and synthetic measurements across AMD RDNA 3 (RX 7800 XT) and AMD RDNA 2 (RX 6800), alongside combined NoExcuse-SR + NoExcuse-FG measurements and historical baselines. For independent community field reports across additional GPUs and platforms (RDNA 4 `RX 9060 XT`, RDNA 2 `RX 6900 XT` / `RX 6800`, RDNA 3 `RX 7900 XTX` on Windows & Linux/Proton, Radeon `780M` iGPU), see [docs/COMMUNITY_TESTS.md](COMMUNITY_TESTS.md).
+
+---
+
+## 00A. `v1.8.0` Universal SM 6.0 FSR 3.1 MFG Fallback & Synthetic Verification (`RX 7800 XT`, `2560×1440`)
+
+*Measured with: NoExcuse-FG `v1.8.0` (`DXC 1.8.2502.8`, `verify_release.ps1` `overallPass: true`, `58/58` Cross-Engine Stress PASS, `OPTISCALER_DLSSG_ALL_PASSED`).*
+
+| Benchmark Suite | Backend / Mode | Quality (PSNR / SSIM) | GPU Time / Status |
+| :--- | :--- | :---: | :---: |
+| **Procedural 1440p 3D (`bench_proc3d`)** | `FSR31_MFG` (`MLFG_FORCE_FSR31_MFG=1`, `3×`) | `34.67 dB` / `0.9544` | `1.67 ms` (`devRem=0`) |
+| **Procedural 1440p 3D (`bench_proc3d`)** | `FSR31_MFG` (`MLFG_FORCE_FSR31_MFG=1`, `4×`) | `35.03 dB` / `0.9594` | `2.17 ms` (`devRem=0`) |
+| **Procedural 1440p 3D (`bench_proc3d`)** | `FSR31_MFG` (`MLFG_FORCE_FSR31_MFG=1`, `6×`) | `35.48 dB` / `0.9638` | `2.19 ms` (`devRem=0`) |
+| **Procedural 1440p 3D (`bench_proc3d`)** | `RDNA3_FP16` (`4×` MLFG regression) | `33.93 dB` / `0.9480` | PASS (`devRem=0`) |
+| **Procedural 1440p 3D (`bench_proc3d`)** | `RDNA2_SWM FAST` (`2×` MLFG regression) | `33.24 dB` / `0.9395` | PASS (`devRem=0`) |
+| **MPI Sintel Ground-Truth (`bench_sintel`)** | `RDNA2_SWM FAST` (`alley_2`) | `33.32 dB` / `0.9533` | PASS (`devRem=0`) |
 
 ---
 

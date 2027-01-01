@@ -6,7 +6,7 @@
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.7.3", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.8.0", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false, bool enableDebugPacingLines = false)
 {
     g_mfg.log = logFn;
@@ -315,7 +315,10 @@ static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
     g_mfg.tele.setBackendPath(p, fbReason);
     int gen = 0;
     if (p) {
-        if (strstr(p, "RDNA4"))           gen = 4;
+        if (strstr(p, "FSR 3.1") || strstr(p, "FSR31")) gen = 7;
+        else if (strstr(p, "INTEL ARC [XMX"))  gen = 5;
+        else if (strstr(p, "INTEL ARC"))  gen = 6;
+        else if (strstr(p, "RDNA4"))      gen = 4;
         else if (strstr(p, "RDNA3"))      gen = 3;
         else if (strstr(p, "INT8-SCALE")) gen = 30;
         else if (strstr(p, "INT8-HYBRID") || strstr(p, "INT8-STATIC")) gen = 29;
@@ -445,6 +448,7 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.haveRealTarget = false;
         g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
         g_mfg.requestPacerReset.store(2, std::memory_order_release);
+        g_mfg.requestDeferredBurstReset.store(true, std::memory_order_release);
         g_mfg.vrrNextProxyQpc = 0;
         g_mfg.lastGamePresentQpc = 0;
         g_mfg.dfgUpSinceTick = 0;
@@ -604,7 +608,7 @@ static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& 
         int saveSc = (clampedI8 == 3 && (cfg.neuralScale == 50 || cfg.neuralScale == 75)) ? cfg.neuralScale : 0;
         snprintf(buf, sizeof(buf), "%d", saveSc);
         WritePrivateProfileStringA("Settings", "NeuralScale", buf, iniPath.c_str());
-    } else if (archGen == 3) {
+    } else if (archGen == 3 || archGen == 5) {
         int saveSc = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : 100;
         snprintf(buf, sizeof(buf), "%d", saveSc);
         WritePrivateProfileStringA("Settings", "NeuralScale", buf, iniPath.c_str());
@@ -695,10 +699,10 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
     g_mfg.vrrMode = cfg.vrrMode;
     g_mfg.atomicSelectedMode.store(cfg.selectedMode, std::memory_order_release);
     const bool prevDepth = g_mfg.depthAwareLive.exchange(cfg.depthAware, std::memory_order_acq_rel);
-    if (prevDepth && !cfg.depthAware) {
+    const bool prevGuard = g_mfg.fgGuardLive.exchange(cfg.fgGuard, std::memory_order_acq_rel);
+    if ((prevDepth || prevGuard) && !cfg.depthAware && !cfg.fgGuard) {
         g_mfg.depthValidFrames.store(0, std::memory_order_release);
     }
-    g_mfg.fgGuardLive.store(cfg.fgGuard, std::memory_order_release);
     g_mfg.antiGhostLive.store(cfg.antiGhost, std::memory_order_release);
     g_mfg.tele.onMfgQualityFlags(cfg.depthAware, cfg.fgGuard);
     if (multChanged) {
@@ -713,7 +717,7 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
         g_mfg.desiredRdna2Profile.store(clampedI8, std::memory_order_release);
         g_mfg.desiredNeuralScale.store(saveSc, std::memory_order_release);
         g_mfg.hotSwapPending.store(true, std::memory_order_release);
-    } else if (archGen == 3) {
+    } else if (archGen == 3 || archGen == 5) {
         int saveSc = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : 100;
         g_mfg.desiredNeuralScale.store(saveSc, std::memory_order_release);
         g_mfg.hotSwapPending.store(true, std::memory_order_release);
@@ -844,6 +848,8 @@ static void releasePresentGpuResources() {
     g_mfg.deferredRealSaveH = 0;
     g_mfg.deferredRealSaveFmt = DXGI_FORMAT_UNKNOWN;
     g_mfg.deferredBurst.active = false;
+    g_mfg.deferredBurst.al2Ext = nullptr;
+    g_mfg.deferredBurst.al2IsNonNative = false;
     g_mfg.adaptSwallowNextCase2 = false;
     g_mfg.adaptPhase = 0.0;
     g_mfg.adaptLastT = 1.0;
@@ -964,6 +970,9 @@ static inline bool isDepthAwareWanted() {
 
 static inline bool isFgGuardWanted() {
     return g_mfg.fgGuardLive.load(std::memory_order_acquire);
+}
+static inline bool isAnyDepthConsumerWanted() {
+    return isDepthAwareWanted() || isFgGuardWanted();
 }
 static inline bool isAntiGhostWanted() {
     return g_mfg.antiGhostLive.load(std::memory_order_acquire);
@@ -1221,7 +1230,7 @@ static void launchDepthPrewarmAsync(ID3D12Device* dev) {
 }
 
 static void onPrepareDispatchDepth(const void* prepDesc) {
-    if (!prepDesc || !isDepthAwareWanted() || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return;
+    if (!prepDesc || !isAnyDepthConsumerWanted() || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return;
 
     const uint8_t* pr = (const uint8_t*)prepDesc;
     const uint64_t prepFrameId = *(const uint64_t*)(pr + 16);
@@ -1470,6 +1479,10 @@ static void releaseContextPsos(EngineState::ContextPsos& cp) {
         if (cp.multiRootSig) { cp.multiRootSig->Release(); cp.multiRootSig = nullptr; }
         if (cp.multiHeap)    { cp.multiHeap->Release();    cp.multiHeap = nullptr; }
         if (cp.ghostMaskBuf) { cp.ghostMaskBuf->Release(); cp.ghostMaskBuf = nullptr; }
+        if (cp.fsr31.multiPso)     { cp.fsr31.multiPso->Release();     cp.fsr31.multiPso = nullptr; }
+        if (cp.fsr31.multiRootSig) { cp.fsr31.multiRootSig->Release(); cp.fsr31.multiRootSig = nullptr; }
+        if (cp.fsr31.multiHeap)    { cp.fsr31.multiHeap->Release();    cp.fsr31.multiHeap = nullptr; }
+        cp.fsr31 = {};
         InterlockedExchange(&cp.multiReady, 0);
         InterlockedExchange(&cp.ghostMaskReady, 0);
     } else {
@@ -1478,6 +1491,10 @@ static void releaseContextPsos(EngineState::ContextPsos& cp) {
         if (cp.multiRootSig) { cp.multiRootSig->Release(); cp.multiRootSig = nullptr; }
         if (cp.multiHeap)    { cp.multiHeap->Release();    cp.multiHeap = nullptr; }
         if (cp.ghostMaskBuf) { cp.ghostMaskBuf->Release(); cp.ghostMaskBuf = nullptr; }
+        if (cp.fsr31.multiPso)     { cp.fsr31.multiPso->Release();     cp.fsr31.multiPso = nullptr; }
+        if (cp.fsr31.multiRootSig) { cp.fsr31.multiRootSig->Release(); cp.fsr31.multiRootSig = nullptr; }
+        if (cp.fsr31.multiHeap)    { cp.fsr31.multiHeap->Release();    cp.fsr31.multiHeap = nullptr; }
+        cp.fsr31 = {};
         InterlockedExchange(&cp.multiReady, 0);
         InterlockedExchange(&cp.ghostMaskReady, 0);
     }
@@ -1685,6 +1702,10 @@ static bool configureNeuralScale(ID3D12Device* dev, uint32_t dispW, uint32_t dis
     return sc.active;
 }
 
+static int getPendingNeuralScalePct() {
+    return g_mfg.pendingCreatePsos.scale.active ? g_mfg.pendingCreatePsos.scale.scalePct : 100;
+}
+
 static void beginRdna2HotSwap(int initShaderSet) {
     auto& hs = g_mfg.pendingCreatePsos.hotSwap;
     hs.enabled = true;
@@ -1769,7 +1790,6 @@ static void registerScaledIoPso(
 
 static void registerMlfgPassPso(int passId, ID3D12PipelineState* pso) {
     if (!pso || passId < 0 || passId > 190) return;
-    if (!g_mfg.pendingCreatePsos.scale.ready && !g_mfg.pendingCreatePsos.hotSwap.enabled) return;
     g_mfg.pendingCreatePsos.scale.psoPassMap.push_back({pso, passId});
 }
 
@@ -2230,6 +2250,28 @@ static void onPass190Created(
     if (g_mfg.log) {
         g_mfg.log("[RDNA-MLFG] MFG: Registered %s pass190 template (stock=%p, lazy PSO mode: 0 compiled at startup)\n",
             is8k ? "8K" : "4K", stockPso);
+    }
+}
+
+static void onFsr31PsoCreated(ID3D12Device* dev, ID3D12PipelineState* pso, bool isInpainting) {
+    if (!dev || !pso) return;
+    auto& pending = g_mfg.pendingCreatePsos;
+    if (!pending.psoCreateMtx) pending.psoCreateMtx = std::make_unique<std::mutex>();
+    pending.fgDevice = dev;
+    if (pending.multiDescInc == 0) {
+        pending.multiDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    pending.fsr31.active = true;
+    if (isInpainting) {
+        pending.fsr31.psoInpainting = pso;
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] FSR31-MFG: Captured FSR 3.1.6 Inpainting PSO (%p)\n", pso);
+        }
+    } else {
+        pending.fsr31.psoFrameInterp = pso;
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] FSR31-MFG: Captured FSR 3.1.6 FrameInterpolation PSO (%p)\n", pso);
+        }
     }
 }
 

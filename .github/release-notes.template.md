@@ -1,35 +1,27 @@
-# NoExcuse-FG __TAG__ — OptiScaler DLSSG Fixes & Ghosting Revert (#16), PoE 2 2× Depth/Halo Guard (#11), RDNA 2/3 INT8 & Speedups
+# NoExcuse-FG __TAG__ - Universal SM 6.0 FSR 3.1 MFG, Intel Arc XMX Phase 1, OptiScaler/DLSSG & Luma Interop Fixes
 
-> [!IMPORTANT]
-> **One-Time RDNA 2 Shader Pack Refresh:** Because `v1.7.3` upgrades the RDNA 2 INT8 shader pack format (`R2I9` / `R2S3`) with higher quantization precision and GPU optimizations, `install_game.bat` / `setup_shaders.bat` will automatically refresh your local `%LOCALAPPDATA%\RDNA3-MLFG\` shader packs once (~15 seconds) when upgrading from `v1.7.2` or earlier (users already on `v1.7.3-preview.1–3` reuse their existing packs automatically).
+> [!NOTE]
+> **Stable Release (`__TAG__`):** Consolidates all four `v1.8.0-preview` milestones plus post-preview OptiScaler, DLSSG-bridge, QueueCut, and Luma DX12 interop fixes into a single verified release on `main`.
 
-## What's New in __TAG__ (vs `v1.7.2`)
+## What's New in __TAG__ (vs `v1.7.3`)
 
-### 1. OptiScaler DLSSG Bridge, `pass190_multi` Ghosting Revert & Diablo IV VFX Fix (#16)
-- **Fixed Scrambled AMD FFX `CreateContext` Flag Bits (`fgFlags`):** Corrected `NVSDK_NGX_D3D12_EvaluateFeature` to use official AMD `ffx_framegeneration.h` bit positions (`1<<1` `DISPLAY_RESOLUTION_MOTION_VECTORS`, `1<<2` `MOTION_VECTORS_JITTER_CANCELLATION`, `1<<3` `DEPTH_INVERTED`, `1<<4` `DEPTH_INFINITE`, `1<<5` `HIGH_DYNAMIC_RANGE`). Previously `HIGH_DYNAMIC_RANGE` was mapped to `1<<1` (`DISPLAY_RESOLUTION_MOTION_VECTORS`), causing upscaled HDR games like *Dead Space Remake* (`1080p → 4K`) to sample motion vectors at the wrong resolution and *AILA* to accidentally enable `JITTER_CANCELLATION`.
-- **Smart FlipMeter Static Dummy Camera Filter (`CameraBasisTracker`):** Rejects OptiScaler FlipMeter's static `Pos=(0,0,0)` placeholder camera basis (`Up=(0,0,1), Right=(0,1,0), Fwd=(1,0,0)`) while passing real world-space (`Pos != 0`) or live-rotating cameras, plus exact `DEPTH_INVERTED` / `DEPTH_INFINITE` (`FLT_MAX`) plane resolution and `DXGI_FORMAT_R24G8_TYPELESS` → `FFX_API_SURFACE_FORMAT_R32_UINT` mapping.
-- **Reverted `v1.7.2` Non-Depth `pass190_multi` Heuristics (`DepthAware=0`):** Restored clean `v1.7.1`-level character/arm motion quality on `DepthAware=0` (*Death Stranding Director's Cut*, *AILA*, etc.) by removing aggressive non-depth splat/flow overrides, `bleedHitF`, and `w4Eff` attenuation while keeping `wsSym`/`wfSym` symmetry and locking `DepthAware=1` / `FgGuard=1` rescues strictly to real depth cliffs.
-- **Diablo IV Low-FPS Skill Projectile / VFX Fix (`pass190_nohud_post`):** Protects flow-tracked 3D animations and bright/saturated VFX particles (`sat > 0.28, lum > 0.18`) from being snapped to base FPS (`rgb1`) by the static-camera 2D cursor filter, and adds emissive VFX protection to moving-camera ghost erasure while keeping sharp neutral 2D mouse cursor snap intact.
+### 1. Universal SM 6.0 FSR 3.1 MFG Fallback (`GpuPath::FSR31_MFG`) - Closes #18
+- **Broad Zero-Setup GPU Support:** I added an embedded SM 6.0 (`cs_6_0`, 18 KB) fused multi-`t` compute shader (`tools/gen_fsr31_mfg.cpp`, `src/fsr31_mfg.h`) that hooks FSR 3.1.6 Optical Flow, Motion Vectors, Disocclusion Mask, and Inpainting Pyramid outputs to run `2x-6x` and **Fractional Adaptive (`1.0x-6.0x`)** Multi-Frame Generation with **zero shader packs** and full `HUDLess`, `HUD-FIX`, `Anti-Lag 2`, `QueueCut`, `OptiScaler`, and `DLSSG Bridge` support.
+- **Automatic Hardware & Safety-Net Routing:** Automatically activates on **AMD RDNA 1 (`RX 5000`)**, **Polaris (`RX 400/500`)**, **Vega / older GCN**, **NVIDIA `GTX 900/1000/1600`**, **Intel non-XMX (`UHD` / `Iris Xe`)**, `HighestShaderModel < SM 6.6` GPUs, `>4K` on non-RDNA 4 GPUs, and whenever local MLFG shader packs are missing. Can also be forced on any GPU via `ForceFsr31Mfg=1` (`MLFG_FORCE_FSR31_MFG=1`).
+- **Reserved `NVIDIA_TENSOR` Backend Slot:** Cleanly separates future RTX 2000+ hardware acceleration from legacy GTX fallback.
 
-### 2. Path of Exile 2 Isometric Character Halo, 2× Fused Depth-Aware & Tonemap HUDLess Guard (#11)
-- **2× Fused Depth-Aware & Halo Guard (`wantFused2x`, Zero Extra VRAM):** Routes `2×` mode through the fused 1-dispatch adaptive pipeline (`synthCnt=1, extraCnt=0`) and enables `onPrepareDispatchDepth` at `2×` whenever `DepthAwareMfg=1`, `FgGuardMfg=1`, or `HUDLess=NO + AntiGhostMfg=1` is enabled (zero overhead when opt-in guards are OFF; `+0.47 dB` PSNR in 1440p 3D 2× benchmark).
-- **Isometric / 3rd-Person Depth-Aware Thresholds:** Tunes `applyDepthOcc` (`dzMax: 0.08–0.10`) and bidirectional `canFgRescue` (`fgLead`/`bgLead > 0.08`, `3.5 px` motion gate) so distant isometric camera-locked characters (*Path of Exile 2*, `Δlog2(z) ≈ 0.08–0.15`) are protected cleanly without 1st-person regressions.
-- **Tonemap / Post-Process Mismatch `AUTO-HUDLESS-GUARD`:** Automatically detaches incompatible `HUDLess` textures (such as OptiScaler Extended HUDFix capturing a pre-tonemap stage with `hiCnt >= 20/25`, `midCnt >= 22/25`, `meanDiff >= 0.045` during active motion) so `pass190` never silently falls back to 100% duplicate-frame bypass.
+### 2. Intel Arc XMX Phase 1 (`GpuPath::INTEL_XMX`) - #17
+- **Dynamic Vulkan Cooperative Matrix Bridge:** Added dynamic `vulkan-1.dll` loading, DX12-to-Vulkan shared VRAM + timeline fence/semaphore synchronization (`src/intel_xmx_bridge.h`, `src/intel_xmx_handoff.h`), a Pure-C++ SPIR-V 1.6 generator (`tools/gen_intel_xmx.cpp` -> `intel_xmx_shaders.bin`), and a 31-pass FP8 island handoff (`pass156..186`) with `[Home]` HUD and OptiScaler status badges.
 
-### 3. RDNA 2 / RDNA 3 INT8 Quantization Precision & NaN Safety
-- **Dead-Channel Masking (`pass115` / `pass117` / `pass145`):** Masks unused channels `24..31` on RDNA 2 to match RDNA 3 and prevent garbage values from corrupting downstream quantization scales.
-- **Per-Plane Dynamic INT8 `pass186` & FP16 `pass145`:** Upgrades `pass186` to 16-channel per-plane dynamic INT8 with single-barrier LDS scales, and keeps `pass145` in FP16 on RDNA 2 `BALANCED` / `FAST` to avoid `±5.0` clipping before the optical-flow head.
-- **255-Level Offset-ReLU (`FN48-up` Stage 3, `pass178..184`):** Pre-folds biases on CPU and uses full 255-level unsigned Offset-ReLU quantization for sharper reconstruction.
-- **Zero-NaN Hardening:** Fixes all-negative Softmax `0/0` NaN in `pass188`, adds `pack_clamp_s8` + `isfinite` guards across RDNA 2 INT8 passes (including `gen176_int8`), and sanitizes RGB inputs in `pass0_scaled` / `pass152_scaled`.
+### 3. Single Consolidated Shader Tool & Build Provenance - Closes #19
+- **2 Release Binaries Total:** Consolidated all 11 Windows local shader setup executables into a single multi-call binary (**`noexcuse_tools.exe`**) with clean PE metadata, plus GitHub Artifact Attestations and VirusTotal reporting in CI.
+- **Linux Native Shader Pack Builder (PR #21):** Wine-free `scripts/build_tools.sh` and `scripts/setup_shaders.sh` now build `rdna3_island.bin`, `rdna2_*.bin`, and `intel_xmx_shaders.bin` directly on Linux.
 
-### 4. RDNA 2 `BALANCED` & `FAST` GPU Optimizations (Zero Quality Loss)
-- **Faster 4× Synthesis (`pass190_clean_m4` / `Depth`):** Eliminates live `splat0`/`splat1` VGPRs via `effS0`/`effS1` identity (`-4 VGPR`), packs `raw0`/`raw1` in `half3` with `curRgbH` reuse, raises the Softmax channel gate from `1e-4f` to `0.001f`, and branches uniformly on `antiGhost` (`-0.14` to `-0.17 ms` at 1440p 4× on RX 7800 XT; larger expected savings on physical RDNA 2).
-- **Faster `FAST 2×` Synthesis (`pass190_t50_clean`):** Adds a `WaveActiveAllTrue` fast path to skip redundant `Gather4` splat-validity taps plus `w03.y/x > 0.004f` guard (`~10%` faster `pass190`).
-- **RDNA 2 L1 I-Cache & LDS Improvements:** Converts `pass154` `dx=0..2` loops to `[loop]`, shrinking DXIL by **53.7%** (`32,056 B → 14,852 B`) to fit comfortably inside RDNA 2's 32 KB L1 I-cache, and converts `FN64` (`pass168..176`) LDS tiles to 0-bank-conflict `stride=33` `uint2` (`ds_read_b64`).
-- **Verified Visual Parity (1440p A/B):** `BALANCED 2×` is **bit-exact** (`0 / 3,686,400` pixel diff, `∞ dB`); `BALANCED 4×`, `FAST 2×`, and `FAST 4×` measure **`72.1–74.2 dB` PSNR** with `MaxDiff = 1/255` (±1 LSB).
-
-### 5. Adaptive FG Cold-Start EMA & Pacer Warmup Fix
-- Seeds the base frametime EMA on cold start and skips adaptive slew-clamping during the initial warmup frames, cutting Adaptive FG cold-start jitter by **48–62%** in synthetic stress verification (Case 39: `0.73 ms → 0.32 ms`).
+### 4. OptiScaler v10+, DLSSG-Bridge, QueueCut & Luma DX12 Interop Fixes
+- **3x/4x Character Silhouette Anti-Ghosting & Halo Guard Z-Depth (#20):** Automatic Z-depth capture and `t8/t9` binding whenever `FgGuard=1`, bidirectional near-side velocity occlusion, and 1x1 splat cross-check (`Case 55`).
+- **OptiScaler v10+ Stability & Live AL2 Tick Verification:** Fixed `AntiLag2::deinit` UAF, spoofed FP8 WMMA probe detection, `SaveSettings` spam (`Case 54`), and false-positive `AL2 Active` QueueCut locks by verifying live `amdxc64.dll` AL2 ticks with idle timeout unlock (`Case 57`).
+- **DLSSG-Bridge Alignment with OptiScaler:** Added `CameraViewToClip` frustum extraction + finite infinite-depth normalization, camera-free `PREPARE (0x00020004)` fallback, lazy `cs_5_0` `RegionConvert` (subrect offset, MV scale/size, format/sRGB HUDLess, `BidirectionalDistortionField`, 8-frame DRS deferred release), missing Depth/MV passthrough + reset, and `IDXGIOutput6` HDR luminance + FlipMeter `InterpolationTime` support.
+- **Luma DX11-DX12 Interop & Radeon 780M Fixes (#24):** Isolated shared `dxgi.dll` SwapChain vtable calls (`sc != g_mfg.realSC`) so auxiliary SwapChains never race or corrupt realSC telemetry/FPS counts, gated idle `DirectFallback` AL2 `0x0C/0x04` keepalives when `amdxc64.dll` confirms `al2=0`, added lock-free `deferredBurst` reset on `onConfigureFg` transitions, and added Radeon 780M (`0x1900`) to `isRdna3PciDevice()` (`Case 58`).
 
 ---
 
@@ -38,17 +30,18 @@
 
 | Verification Suite | Scope | Result |
 | :--- | :--- | :--- |
-| Toolchain & Binary Audit | DXC `1.8.2502.8` shader compilation + `objdump -p` zero-MinGW audit (10/10 binaries) | **PASS (10/10)** |
-| Procedural 1440p 3D Quality | RDNA 3 Native `4×` (`PSNR 33.94 dB`, `SSIM 0.9475`) & RDNA 2 `FAST 2×` (`PSNR 33.24 dB`, `SSIM 0.9395`) | **PASS (`devRem=0`)** |
-| MPI Sintel Ground-Truth Replay | RDNA 2 `FAST` (`alley_2`: `AvgPSNR 33.32 dB`, `AvgSSIM 0.9533`) | **PASS (`devRem=0`)** |
-| Cross-Engine & OptiScaler Suites | Cross-Engine Stress (**52/52** scenarios incl. #11/#16/#7) + OptiScaler Plugin v3 / DLSSG Bridge | **PASS (52/52 + ALL)** |
+| Toolchain & Binary Audit | DXC `1.8.2502.8` shader compilation + `objdump -p` zero-MinGW audit (2/2 binaries: wrapper DLL + `noexcuse_tools.exe`) | **PASS (2/2)** |
+| Procedural 1440p 3D - FSR 3.1 MFG | `MLFG_FORCE_FSR31_MFG=1`: **3x** `34.67 dB / 0.9544 / 1.67 ms`, **4x** `35.03 dB / 0.9594 / 2.17 ms`, **6x** `35.48 dB / 0.9638 / 2.19 ms` | **PASS (`devRem=0`)** |
+| Procedural 1440p 3D - MLFG Regression | RX 7800 XT RDNA 3 `4x` (`33.93 dB / 0.9480`) + RDNA 2 `FAST 2x` (`33.24 dB / 0.9395`) | **PASS (`devRem=0`)** |
+| MPI Sintel Real Ground-Truth | RDNA 2 `FAST` (`alley_2`): `AvgPSNR=33.32 dB / AvgSSIM=0.9533` | **PASS (`devRem=0`)** |
+| Cross-Engine & OptiScaler Suites | Cross-Engine Stress (**58/58** cases incl. Case 55-58) + OptiScaler Plugin v3 / DLSSG Bridge (`OPTISCALER_DLSSG_ALL_PASSED`) | **PASS (58/58 + DLSSG)** |
 
 </details>
 
 ---
 
 > [!CAUTION]
-> **Single-Player Only — Anti-Cheat Warning:** Do not use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
+> **Single-Player Only - Anti-Cheat Warning:** Do not use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
 
 > [!IMPORTANT]
-> **Zero Proprietary Binaries / Local Shader Generation:** No AMD DLLs, neural weights, or derived shaders are included in this repository or its release archives; the wrapper DLL is compiled from source on GitHub Actions and audited for zero MinGW/pthread runtime dependencies.
+> **Zero Proprietary Binaries / Local Shader Generation:** No AMD DLLs, neural weights, or derived shaders are included in this repository or its release archives; the wrapper DLL and `noexcuse_tools.exe` are compiled from source on GitHub Actions and audited for zero MinGW/pthread runtime dependencies.

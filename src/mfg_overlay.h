@@ -419,6 +419,7 @@ struct OverlaySettings {
     bool fgGuard      = false;         // false=v1.5.6 default, true=opt-in Head/Whip FG Protection
     bool antiGhost    = false;         // false=off (0.00ms), true=opt-in 2X-6X rotor/hair anti-ghosting
     int  llMode       = 1;             // NoExcuse-QC (QueueCut): 0=Off, 1=Auto (default, AL2-absent only), 2=Conservative, 3=Aggressive
+    int  intelXmxMode = 2;             // Intel Arc XMX mode: 0=Off(SM6.6), 1=On, 2=Auto
 };
 
 struct OverlayCB {
@@ -685,9 +686,14 @@ public:
         } else {
             OverlayInputBlocker::instance().ensureAttached(fg);
         }
-        const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
-        const bool isRdna3 = (backendArchGen == 3);
-        const bool canLiveScale = isRdna2 || isRdna3;
+        const bool isRdna2     = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
+        const bool isRdna3     = (backendArchGen == 3);
+        const bool isIntelXmx  = (backendArchGen == 5);
+        const bool isIntelSm66 = (backendArchGen == 6);
+        const bool isFsr31Mfg  = (backendArchGen == 7);
+        const bool canLiveScale = isRdna2 || isRdna3 || isIntelXmx;
+        (void)isIntelSm66;
+        (void)isFsr31Mfg;
         const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
                            : (backendArchGen == 30 ? 3 : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0)));
         const int autoFastPct  = (m_lastDispW >= 3200u) ? 50 : 75;
@@ -882,7 +888,7 @@ public:
                         cfg.rdna2Int8 = 3;    // 50% FAST
                         cfg.neuralScale = 50;
                     }
-                } else if (isRdna3) {
+                } else if (isRdna3 || isIntelXmx) {
                     cfg.neuralScale = (opt == 0) ? 100 : ((opt == 1) ? 75 : 50);
                 }
                 changed = true;
@@ -1355,9 +1361,14 @@ public:
         if (!ensureResources(dev, uavFmt)) { restoreBbIfEarlyExit(); return; }
 
         const uint64_t nowTick = GetTickCount64();
-        const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
-        const bool isRdna3 = (backendArchGen == 3);
-        const bool canLiveScale = isRdna2 || isRdna3;
+        const bool isRdna2     = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
+        const bool isRdna3     = (backendArchGen == 3);
+        const bool isIntelXmx  = (backendArchGen == 5);
+        const bool isIntelSm66 = (backendArchGen == 6);
+        const bool isFsr31Mfg  = (backendArchGen == 7);
+        const bool canLiveScale = isRdna2 || isRdna3 || isIntelXmx;
+        (void)isIntelSm66;
+        (void)isFsr31Mfg;
         const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
                            : (backendArchGen == 30 ? 3 : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0)));
         const int selInt8  = std::clamp(cfg.rdna2Int8, 0, 3);
@@ -1390,7 +1401,7 @@ public:
                                ? activeNeuralScalePct : ((isRdna2 && dispInt8 != 3) ? 100 : (isRdna2 ? effScalePct : cfg.neuralScale));
         const uint32_t liveScaleOpt = isRdna2
             ? ((dispInt8 == 2) ? 0u : ((dispInt8 == 3) ? ((dispScalePct == 50) ? 2u : ((dispScalePct == 75) ? 1u : 0u)) : 3u))
-            : (isRdna3
+            : ((isRdna3 || isIntelXmx)
                 ? ((dispScalePct == 50) ? 2u : ((dispScalePct == 75) ? 1u : 0u))
                 : 3u);
         const char* profShort = isRdna2
@@ -1398,10 +1409,10 @@ public:
              : ((liveScaleOpt == 1u) ? "75% FAST"
              : ((liveScaleOpt == 2u) ? "50% FAST"
              : ((dispInt8 == 1) ? "INI:QLT" : "INI:NAT"))))
-            : (isRdna3
+            : ((isRdna3 || isIntelXmx)
                 ? ((liveScaleOpt == 0u) ? "100% NAT"
                  : ((liveScaleOpt == 1u) ? "75% BAL" : "50% FAST"))
-                : ((backendArchGen == 4) ? "RDNA4 FP8" : "NATIVE"));
+                : (isFsr31Mfg ? "FSR3.1 MFG" : (isIntelSm66 ? "INTEL SM6.6" : ((backendArchGen == 4) ? "RDNA4 FP8" : "NATIVE"))));
 
         const int effHz = (cfg.vrrMode == VRR_AUTO) ? (detectedMonHz > 0 ? detectedMonHz : 144) : cfg.vrrManualHz;
         const int vrrOutInt = (cfg.vrrMode == VRR_OFF) ? 0 : (int)std::lround((double)effHz * 0.965);
@@ -1420,7 +1431,13 @@ public:
                 : ((liveScaleOpt == 0u) ? "Native"
                  : ((liveScaleOpt == 1u) ? "Balanced 75%" : "Fast 50%"));
             char modernBadge[40] = {};
-            if (isRdna2) {
+            if (isFsr31Mfg) {
+                snprintf(modernBadge, sizeof(modernBadge), "FSR 3.1 \x03 MFG");
+            } else if (isIntelXmx) {
+                snprintf(modernBadge, sizeof(modernBadge), "INTEL ARC [XMX]");
+            } else if (isIntelSm66) {
+                snprintf(modernBadge, sizeof(modernBadge), "INTEL ARC [SM6.6]");
+            } else if (isRdna2) {
                 const char* r2Path = (dispInt8 == 0) ? "FP16" : ((dispInt8 == 1) ? "INT8 Dyn" : ((dispInt8 == 2) ? "INT8 Hyb" : "DP4A"));
                 snprintf(modernBadge, sizeof(modernBadge), "RDNA2 \x03 %s", r2Path);
             } else if (isRdna3) {
@@ -1576,7 +1593,7 @@ public:
             } else if (showPackMissingToast) {
                 snprintf(line, sizeof(line), "INT8 PACK MISSING - RUN SETUP_SHADERS.BAT");
             } else if (showLiveProfToast) {
-                snprintf(line, sizeof(line), "%s MODE: %s (LIVE)", isRdna3 ? "RDNA3" : "RDNA2", profShort);
+                snprintf(line, sizeof(line), "%s MODE: %s (LIVE)", isIntelXmx ? "INTEL XMX" : (isRdna3 ? "RDNA3" : "RDNA2"), profShort);
             } else if (benchRec) {
                 int sec = (int)benchSec;
                 if (fgActive) {
@@ -1599,7 +1616,13 @@ public:
         } else {
             // Row 0: Left title + right-aligned architecture/backend badge (disambiguated from Mode row scale)
             char hdrBtn[32];
-            if (isRdna2) {
+            if (isFsr31Mfg) {
+                snprintf(hdrBtn, sizeof(hdrBtn), "FSR 3.1 [MFG]");
+            } else if (isIntelXmx) {
+                snprintf(hdrBtn, sizeof(hdrBtn), "INTEL ARC [XMX]");
+            } else if (isIntelSm66) {
+                snprintf(hdrBtn, sizeof(hdrBtn), "INTEL ARC [SM6.6]");
+            } else if (isRdna2) {
                 const char* r2Path = (dispInt8 == 0) ? "FP16" : ((dispInt8 == 1) ? "INT8 DYN" : ((dispInt8 == 2) ? "INT8 HYB" : "DP4A"));
                 snprintf(hdrBtn, sizeof(hdrBtn), "RDNA2 %s", r2Path);
             } else if (isRdna3) {

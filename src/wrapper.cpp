@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.7.3";
+static constexpr const char* kProductVersion = "1.8.0";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -53,6 +53,14 @@ static std::vector<uint8_t> g_r2Int8HybDecompBuf;
 static std::unordered_map<int, ShaderSlice> g_r2Int8HybShaders;
 static bool g_r2Int8HybLoaded = false;
 
+static std::vector<uint8_t> g_intelXmxDecompBuf;
+static std::unordered_map<uint32_t, intel_xmx::ShaderSlice> g_intelXmxShaders;
+static bool g_intelXmxLoaded = false;
+static intel_xmx::ProbeResult g_intelXmxProbe{};
+static bool g_isIntelAdapter = false;
+static uint32_t g_detectedVendorId = 0;
+static uint32_t g_detectedDeviceId = 0;
+
 static int  g_rdna2Int8Active  = 0; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled Neural + INT8-HYBRID)
 static bool g_neuralScaleActive = false;
 static int  g_neuralScalePct    = 100;
@@ -76,6 +84,7 @@ static size_t getModuleImageSize(HMODULE mod) {
 static bool loadR3IslandPack();
 static bool loadR2ShaderPack();
 static bool loadR2Int8ShaderPack(int mode);
+static bool loadIntelXmxShaderPack();
 
 // Official FFX API C types
 typedef uint32_t ffxReturnCode_t;
@@ -128,9 +137,12 @@ static constexpr uint64_t EXTRA_INIT_SIZE    = 524288ULL;   // +512 KB (>= 2 * 2
 static constexpr uint64_t NEW_INIT_SIZE      = ORIG_INIT_SIZE + EXTRA_INIT_SIZE; // 11,181,440 B
 
 enum class GpuPath : int {
-    RDNA2_SWM    = 0, // Pure SM 6.6 Software-WMMA (RDNA 2 RX 6000 / generic SM 6.6)
-    RDNA3_FP16   = 1, // RDNA 3 / 3.5 Hardware FP16 WMMA + FP8->FP16 shadow island (RX 7000, 780M/890M/8060S)
-    RDNA4_NATIVE = 2, // RDNA 4 Native Hardware FP8 WMMA — ZERO emulation, MFG-only (RX 9000)
+    RDNA2_SWM     = 0, // Pure SM 6.6 Software-WMMA (RDNA 2 RX 6000 / NVIDIA RTX 2000+ until dedicated NVIDIA_TENSOR pass)
+    RDNA3_FP16    = 1, // RDNA 3 / 3.5 Hardware FP16 WMMA + FP8->FP16 shadow island (RX 7000, 780M/890M/8060S)
+    RDNA4_NATIVE  = 2, // RDNA 4 Native Hardware FP8 WMMA — ZERO emulation, MFG-only (RX 9000)
+    INTEL_XMX     = 3, // Intel Arc XMX (Alchemist/Battlemage/Lunar Lake/Panther Lake) via Vulkan VK_KHR_cooperative_matrix
+    NVIDIA_TENSOR = 4, // Reserved slot: NVIDIA RTX 2000+ (Turing/Ampere/Ada/Blackwell) dedicated Tensor/CoopMat pass
+    FSR31_MFG     = 5, // Universal FSR 3.1.6 Optical Flow + SM 6.0 Multi-t MFG fallback (RX 5000, RX 400/500, Vega, GTX 900/1000/1600, Intel UHD/Iris Xe)
 };
 static GpuPath g_gpuPath = GpuPath::RDNA3_FP16;
 
@@ -291,6 +303,9 @@ static const char* kExpectedOrigSha256 = "E6843252F58B0341A0D80F6A20BC0D840643EE
 // Runtime configuration (loaded from rdna3_mlfg.ini next to DLL, overridable via env vars)
 static bool g_cfgDisableLog       = false;
 static bool g_cfgForceRdna2       = false;
+static bool g_cfgForceFsr31Mfg    = false; // 1=Force universal FSR 3.1.6 Optical Flow + SM 6.0 MFG fallback (2x-6x + Adaptive, zero shader pack)
+static int  g_cfgIntelXmx         = -1; // -1=Auto (default), 1=Force On (Intel), 0=Off (SM 6.6 fallback)
+static bool g_cfgForceVulkanXmx   = false; // 1=Force Vulkan CoopMat bridge on any capable GPU (e.g. AMD RDNA 3 local verification)
 static int  g_cfgRdna2Int8        = 3; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled+INT8, default on RDNA 2)
 static std::atomic<int>  g_cfgNeuralScaleAtomic{0};
 static int  g_cfgNeuralScale      = 0; // 0=auto (75% @ <=1440p / 50% @ 4K for FAST), or explicit 75 / 50 override
@@ -560,6 +575,18 @@ static void ensureLoaded() {
         g_dllDir = dir;
         g_cfgDisableLog        = readBoolEnvOrIni("MLFG_DISABLE_LOG",   iniPath.c_str(), "DisableLog",        false);
         g_cfgForceRdna2        = readBoolEnvOrIni("MLFG_FORCE_RDNA2",   iniPath.c_str(), "ForceRDNA2",        false);
+        g_cfgForceFsr31Mfg     = readBoolEnvOrIni("MLFG_FORCE_FSR31_MFG", iniPath.c_str(), "ForceFsr31Mfg",   false);
+        {
+            char xbuf[32] = {};
+            g_cfgIntelXmx = -1; // Auto
+            if (GetEnvironmentVariableA("MLFG_INTEL_XMX", xbuf, sizeof(xbuf)) > 0 ||
+                GetPrivateProfileStringA("Settings", "IntelXMX", "", xbuf, sizeof(xbuf), iniPath.c_str()) > 0) {
+                if (_stricmp(xbuf, "0") == 0 || _stricmp(xbuf, "off") == 0 || _stricmp(xbuf, "false") == 0 || _stricmp(xbuf, "sm66") == 0) g_cfgIntelXmx = 0;
+                else if (_stricmp(xbuf, "1") == 0 || _stricmp(xbuf, "on") == 0 || _stricmp(xbuf, "true") == 0 || _stricmp(xbuf, "xmx") == 0) g_cfgIntelXmx = 1;
+                else g_cfgIntelXmx = -1;
+            }
+            g_cfgForceVulkanXmx = readBoolEnvOrIni("MLFG_FORCE_VULKAN_XMX", iniPath.c_str(), "ForceVulkanXMX", false);
+        }
         {
             char ibuf[32] = {};
             g_cfgRdna2Int8 = 3;
@@ -659,6 +686,7 @@ static void ensureLoaded() {
         initOverlayCfg.depthAware = readBoolEnvOrIni("MLFG_DEPTH_AWARE", iniPath.c_str(), "DepthAwareMfg", false);
         initOverlayCfg.fgGuard    = readBoolEnvOrIni("MLFG_FG_GUARD", iniPath.c_str(), "FgGuardMfg", false);
         initOverlayCfg.antiGhost  = readBoolEnvOrIni("MLFG_ANTI_GHOST", iniPath.c_str(), "AntiGhostMfg", false);
+        initOverlayCfg.intelXmxMode = (g_cfgIntelXmx == 0) ? 0 : ((g_cfgIntelXmx == 1) ? 1 : 2); // 0=Off, 1=On, 2=Auto
 
         QueryPerformanceFrequency(&g_qpcFreq);
         if (g_cfgEnablePacingStats) {
@@ -686,7 +714,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.7.3 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.8.0 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -695,9 +723,9 @@ static void ensureLoaded() {
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
         mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, kProductVersion, g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats, g_cfgDebugPacingLines);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
-        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d MenuKey=%s(0x%02X) FpsKey=%s(0x%02X) Theme=%s (ini=%s)\n",
+        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d IntelXMX=%d ForceVulkanXMX=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d MenuKey=%s(0x%02X) FpsKey=%s(0x%02X) Theme=%s (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
-            (int)g_cfgForceRdna2, (int)g_cfgRdna2Int8, (int)g_cfgNeuralScale, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, (int)g_cfgBlockInputInMenu,
+            (int)g_cfgForceRdna2, g_cfgIntelXmx, (int)g_cfgForceVulkanXmx, (int)g_cfgRdna2Int8, (int)g_cfgNeuralScale, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, (int)g_cfgBlockInputInMenu,
             mfg::getMenuKeyLabel(), (unsigned)mfg::getMenuKeyVk(), mfg::getFpsKeyLabel(), (unsigned)mfg::getFpsKeyVk(), mfg::overlayThemeIniName(initOverlayCfg.overlayTheme), iniPath.c_str());
 
         // In Monolithic mode, bind the game's original monolithic DLL for Upscaler & non-FG effects:
@@ -873,6 +901,7 @@ static ID3D12Resource* g_lastScratchRes = nullptr;
 static ID3D12Resource* g_lastInitDefRes = nullptr;
 static ID3D12Resource* g_lastInitUpRes  = nullptr;
 static int g_replacedPsoCount = 0;
+static int g_fsr31PsoIdx = 0;
 
 static bool loadExternalShaderPack(
     const char* fileName, uint32_t expectedMagic, const char* label,
@@ -1038,6 +1067,21 @@ static bool loadR2ShaderPack() {
     return loadExternalShaderPack("rdna2_shaders.bin", 0x48533252u, "RDNA2 Pure-SM6.6 shader pack", g_r2DecompBuf, g_r2Shaders);
 }
 
+static bool loadIntelXmxShaderPack() {
+    std::lock_guard<std::mutex> lk(g_packMtx);
+    if (g_intelXmxLoaded) return !g_intelXmxShaders.empty();
+    g_intelXmxLoaded = true;
+    std::unordered_map<int, ShaderSlice> tmpMap;
+    if (!loadExternalShaderPack("intel_xmx_shaders.bin", intel_xmx::PACK_MAGIC_IXMX, "Intel Arc XMX SPIR-V pack", g_intelXmxDecompBuf, tmpMap)) {
+        return false;
+    }
+    g_intelXmxShaders.clear();
+    for (const auto& kv : tmpMap) {
+        g_intelXmxShaders[(uint32_t)kv.first] = { kv.second.data, kv.second.size };
+    }
+    return !g_intelXmxShaders.empty();
+}
+
 static bool loadR2Int8ShaderPack(int mode) {
     std::lock_guard<std::mutex> lk(g_packMtx);
     const int packMode = (mode >= 2) ? 2 : mode; // mode 2 (BALANCED) and mode 3 (FAST) share the Hybrid INT8 pack!
@@ -1136,6 +1180,20 @@ static int findMlfi4kPass(const void* bc, size_t len, bool* outIs8k = nullptr) {
 
 static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp) {
     if (g_inCreateContext && desc && desc->CS.pShaderBytecode) {
+        if (g_gpuPath == GpuPath::FSR31_MFG) {
+            HRESULT hr = g_origCreateComputePSO(dev, desc, riid, pp);
+            if (SUCCEEDED(hr) && pp && *pp) {
+                const int idx = g_fsr31PsoIdx++;
+                // AMD FSR 3.1.6 fixed pass enum order: 0..6 OpticalFlow, 7..17 FrameInterpolation
+                // (13 = INTERPOLATION, 14 = INPAINTING_PYRAMID, 15 = INPAINTING)
+                if (idx == 13) {
+                    mfg::onFsr31PsoCreated(dev, (ID3D12PipelineState*)(*pp), /*isInpainting=*/false);
+                } else if (idx == 15) {
+                    mfg::onFsr31PsoCreated(dev, (ID3D12PipelineState*)(*pp), /*isInpainting=*/true);
+                }
+            }
+            return hr;
+        }
         bool is8k = false;
         int pn = findMlfi4kPass(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, &is8k);
         if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
@@ -1154,8 +1212,26 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
             }
             return g_origCreateComputePSO(dev, desc, riid, pp);
         }
-        const bool useScaleAwareIO = (g_gpuPath == GpuPath::RDNA2_SWM) || (g_gpuPath == GpuPath::RDNA3_FP16) || g_neuralScaleActive;
-        if (g_gpuPath == GpuPath::RDNA2_SWM) {
+        const bool useScaleAwareIO = (g_gpuPath == GpuPath::RDNA2_SWM) || (g_gpuPath == GpuPath::RDNA3_FP16) || (g_gpuPath == GpuPath::INTEL_XMX) || g_neuralScaleActive;
+        if (g_gpuPath == GpuPath::INTEL_XMX) {
+            // Intel Arc XMX path: non-island WMMA passes use pure lossless SM 6.6 (ZERO AmdExt);
+            // closed FP8 island passes (156..186) are also registered so findMlfgPassId() routes them
+            // to the Vulkan VK_KHR_cooperative_matrix bridge (and serves as zero-crash SM 6.6 fallback).
+            auto it = g_r2Shaders.find(pn);
+            if (it != g_r2Shaders.end()) {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
+                mod.CS.pShaderBytecode = it->second.data;
+                mod.CS.BytecodeLength  = it->second.size;
+                HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
+                g_replacedPsoCount++;
+                if (SUCCEEDED(hr) && pp && *pp && pn >= 0 && pn <= 190) {
+                    mfg::registerMlfgPassPso(pn, (ID3D12PipelineState*)(*pp));
+                } else if (FAILED(hr)) {
+                    logMsg("[RDNA-MLFG] ERROR: Intel-XMX SM6.6 PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                }
+                return hr;
+            }
+        } else if (g_gpuPath == GpuPath::RDNA2_SWM) {
             const auto& r2Map = (g_rdna2Int8Active == 0) ? g_r2Shaders
                               : ((g_rdna2Int8Active == 1) ? g_r2Int8DynShaders : g_r2Int8HybShaders);
             auto it = r2Map.find(pn);
@@ -1210,7 +1286,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
         // On RDNA 3 (4K path), use our HUD-less-safe + alpha=1.0 (Bug C8/H7 fixed) pass190_t50 for 2x/4x/6x too (bit-exact SDR/HDR10 PQ);
         // keep 100% stock AMD pass0/pass152/pass190 on RDNA 2 100% profiles and pre-register scale-aware sidecars for live hot-swap!
         HRESULT hr = E_FAIL;
-        if (pn == 190 && g_gpuPath == GpuPath::RDNA3_FP16) {
+        if (pn == 190 && (g_gpuPath == GpuPath::RDNA3_FP16 || g_gpuPath == GpuPath::INTEL_XMX)) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC opt190 = *desc;
             opt190.CachedPSO.pCachedBlob = nullptr;
             opt190.CachedPSO.CachedBlobSizeInBytes = 0;
@@ -1249,14 +1325,18 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommittedResource(
     const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp)
 {
     if (g_inCreateContext && rd && hp && rd->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        const bool needShared = (g_gpuPath == GpuPath::INTEL_XMX);
         if (rd->Width == ORIG_SCRATCH_SIZE && hp->Type == D3D12_HEAP_TYPE_DEFAULT) {
             D3D12_RESOURCE_DESC mod = *rd;
             mod.Width = NEW_SCRATCH_SIZE;
-            HRESULT hr = g_origCreateCommittedResource(dev, hp, fl, &mod, st, cv, riid, pp);
+            D3D12_HEAP_FLAGS modFl = needShared ? (fl | D3D12_HEAP_FLAG_SHARED) : fl;
+            D3D12_RESOURCE_STATES modSt = needShared ? D3D12_RESOURCE_STATE_COMMON : st;
+            HRESULT hr = g_origCreateCommittedResource(dev, hp, modFl, &mod, modSt, cv, riid, pp);
             if (SUCCEEDED(hr) && pp && *pp) {
                 g_lastScratchRes = (ID3D12Resource*)(*pp);
-                logMsg("[RDNA-MLFG] Expanded ScratchBuffer %p: %llu -> %llu B\n",
-                    g_lastScratchRes, (unsigned long long)ORIG_SCRATCH_SIZE, (unsigned long long)NEW_SCRATCH_SIZE);
+                logMsg("[RDNA-MLFG] Expanded ScratchBuffer %p: %llu -> %llu B%s\n",
+                    g_lastScratchRes, (unsigned long long)ORIG_SCRATCH_SIZE, (unsigned long long)NEW_SCRATCH_SIZE,
+                    needShared ? " [DX12-SHARED]" : "");
             }
             return hr;
         }
@@ -1264,12 +1344,16 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommittedResource(
             const uint64_t targetInitSize = activeInitSize();
             D3D12_RESOURCE_DESC mod = *rd;
             mod.Width = targetInitSize;
-            HRESULT hr = g_origCreateCommittedResource(dev, hp, fl, &mod, st, cv, riid, pp);
+            const bool shareInitDef = needShared && (hp->Type == D3D12_HEAP_TYPE_DEFAULT);
+            D3D12_HEAP_FLAGS modFl = shareInitDef ? (fl | D3D12_HEAP_FLAG_SHARED) : fl;
+            D3D12_RESOURCE_STATES modSt = shareInitDef ? D3D12_RESOURCE_STATE_COMMON : st;
+            HRESULT hr = g_origCreateCommittedResource(dev, hp, modFl, &mod, modSt, cv, riid, pp);
             if (SUCCEEDED(hr) && pp && *pp) {
                 if (hp->Type == D3D12_HEAP_TYPE_DEFAULT) {
                     g_lastInitDefRes = (ID3D12Resource*)(*pp);
-                    logMsg("[RDNA-MLFG] Expanded InitializerBuffer DEFAULT %p: %llu -> %llu B\n",
-                        g_lastInitDefRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)targetInitSize);
+                    logMsg("[RDNA-MLFG] Expanded InitializerBuffer DEFAULT %p: %llu -> %llu B%s\n",
+                        g_lastInitDefRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)targetInitSize,
+                        shareInitDef ? " [DX12-SHARED]" : "");
                 } else if (hp->Type == D3D12_HEAP_TYPE_UPLOAD) {
                     g_lastInitUpRes = (ID3D12Resource*)(*pp);
                     logMsg("[RDNA-MLFG] Expanded InitializerBuffer UPLOAD  %p: %llu -> %llu B\n",
@@ -1349,14 +1433,88 @@ static bool isRdna3PciDevice(uint32_t vendorId, uint32_t deviceId) {
     if (deviceId >= 0x7440u && deviceId <= 0x749Fu) return true;
     // RDNA 3 / 3.5 APUs (Phoenix, Hawk Point, Strix Point, Strix Halo, Krackan)
     if (deviceId == 0x15BFu || deviceId == 0x15C8u || deviceId == 0x150Eu ||
-        deviceId == 0x1586u || deviceId == 0x1681u || deviceId == 0x1114u) return true;
+        deviceId == 0x1586u || deviceId == 0x1681u || deviceId == 0x1114u ||
+        deviceId == 0x1900u) return true;
     return false;
+}
+
+static bool isRdna2PciDevice(uint32_t vendorId, uint32_t deviceId) {
+    if (vendorId != 0x1002u) return false;
+    // Navi 21/22/23/24 (RDNA 2 discrete RX 6000 series)
+    if (deviceId >= 0x73A0u && deviceId <= 0x743Fu) return true;
+    // RDNA 2 APUs (Van Gogh, Raphael, Mendocino)
+    if (deviceId == 0x163Fu || deviceId == 0x164Du || deviceId == 0x164Eu || deviceId == 0x1506u) return true;
+    return false;
+}
+
+static bool isRunningUnderWine() {
+    HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+    return (hNtdll && GetProcAddress(hNtdll, "wine_get_version") != nullptr);
+}
+
+static GpuPath resolveAmdProbePath(bool hasFp8Wmma, bool hasFp16Wmma,
+                                   uint32_t vendorId, uint32_t deviceId,
+                                   bool isWine, bool* outSpoofBlocked = nullptr) {
+    if (outSpoofBlocked) *outSpoofBlocked = false;
+    if (hasFp8Wmma) {
+        // Guard against spoofed FP8 WMMA probe (e.g. OptiScaler Fsr4GpuSupport=1 on RDNA 3/2).
+        // On Windows, known RDNA 3/3.5, RDNA 2, or non-AMD PCI IDs cannot execute native RDNA 4 FP8 WMMA.
+        // Linux/Proton (Wine) is excluded so DXIL_SPIRV_CONFIG=wmma_rdna3_workaround keeps working,
+        // and unknown future AMD PCI IDs (e.g. RDNA 5+) remain allowed.
+        if (!isWine && vendorId != 0) {
+            if (isRdna3PciDevice(vendorId, deviceId)) {
+                if (outSpoofBlocked) *outSpoofBlocked = true;
+                return GpuPath::RDNA3_FP16;
+            }
+            if (isRdna2PciDevice(vendorId, deviceId) || vendorId != 0x1002u) {
+                if (outSpoofBlocked) *outSpoofBlocked = true;
+                return GpuPath::RDNA2_SWM;
+            }
+        }
+        return GpuPath::RDNA4_NATIVE;
+    }
+    if (hasFp16Wmma) return GpuPath::RDNA3_FP16;
+    return GpuPath::RDNA2_SWM;
 }
 
 static std::string g_backendFallbackReason = "none";
 
-static GpuPath detectGpuPath(ID3D12Device* dev) {
+static GpuPath detectGpuPath(ID3D12Device* dev, D3D_SHADER_MODEL highestSm = (D3D_SHADER_MODEL)0x66) {
     g_backendFallbackReason = "none";
+    g_intelXmxProbe = {};
+    g_isIntelAdapter = false;
+    g_detectedVendorId = 0;
+    g_detectedDeviceId = 0;
+
+    if (dev) {
+        LUID luid = dev->GetAdapterLuid();
+        IDXGIFactory4* dxgiFac = nullptr;
+        if (SUCCEEDED(zero_touch::dynCreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&dxgiFac)) && dxgiFac) {
+            IDXGIAdapter1* adp = nullptr;
+            if (SUCCEEDED(dxgiFac->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), (void**)&adp)) && adp) {
+                DXGI_ADAPTER_DESC1 ad{};
+                if (SUCCEEDED(adp->GetDesc1(&ad))) {
+                    g_detectedVendorId = ad.VendorId;
+                    g_detectedDeviceId = ad.DeviceId;
+                    g_isIntelAdapter   = intel_xmx::isIntelVendor(ad.VendorId);
+                }
+                adp->Release();
+            }
+            dxgiFac->Release();
+        }
+    }
+
+    if (g_cfgForceFsr31Mfg) {
+        g_backendFallbackReason = "ForceFsr31Mfg=1 in rdna3_mlfg.ini";
+        logMsg("[RDNA-MLFG] ForceFsr31Mfg enabled -> forcing universal FSR 3.1.6 MFG fallback (2x-6x + Adaptive, SM 6.0)\n");
+        return GpuPath::FSR31_MFG;
+    }
+    if (highestSm != (D3D_SHADER_MODEL)0 && (unsigned)highestSm < 0x66u) {
+        g_backendFallbackReason = "Device ShaderModel < SM 6.6 -> FSR 3.1 MFG";
+        logMsg("[RDNA-MLFG] Device HighestSM=0x%X (< SM 6.6 required by MLFG 4.0.2) -> automatic FSR 3.1 MFG fallback (SM 6.0)\n",
+               (unsigned)highestSm);
+        return GpuPath::FSR31_MFG;
+    }
     if (g_cfgForceRdna2) {
         g_backendFallbackReason = "ForceRDNA2=1 in rdna3_mlfg.ini";
         logMsg("[RDNA-MLFG] ForceRDNA2 enabled -> forcing RDNA 2 Pure-SM6.6 Software-WMMA path (ZERO AmdExt)\n");
@@ -1364,7 +1522,60 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
     }
     if (!dev) {
         g_backendFallbackReason = "null ID3D12Device";
-        return GpuPath::RDNA2_SWM;
+        return GpuPath::FSR31_MFG;
+    }
+
+    // Developer/QA override: ForceVulkanXMX=1 runs the Vulkan VK_KHR_cooperative_matrix bridge on any capable GPU (e.g. AMD RDNA 3 16x16x16)
+    if (g_cfgForceVulkanXmx) {
+        g_intelXmxProbe = intel_xmx::probeVulkanCoopMat(dev, /*allowNonIntelForce=*/true);
+        if (g_intelXmxProbe.supported) {
+            logMsg("[RDNA-MLFG] ForceVulkanXMX=1 ACTIVE: Vulkan CoopMat probe SUPPORTED (%s | tile=%s | sg=%u | api=%u.%u)\n",
+                   g_intelXmxProbe.deviceName, intel_xmx::tileVariantName(g_intelXmxProbe.tileVariant),
+                   g_intelXmxProbe.subgroupSize, g_intelXmxProbe.apiMajor, g_intelXmxProbe.apiMinor);
+            return GpuPath::INTEL_XMX;
+        }
+        logMsg("[RDNA-MLFG] ForceVulkanXMX=1 requested but Vulkan CoopMat probe failed (%s) -> continuing normal GPU probe\n",
+               g_intelXmxProbe.failReason);
+    }
+
+    // Intel Arc / Xe GPU detection: probe Vulkan VK_KHR_cooperative_matrix (XMX DPAS); non-XMX UHD/Iris Xe -> FSR 3.1 MFG
+    if (g_isIntelAdapter) {
+        if (g_cfgIntelXmx == 0 && intel_xmx::isIntelArcXmxPci(g_detectedVendorId, g_detectedDeviceId)) {
+            g_backendFallbackReason = "IntelXMX=0 in rdna3_mlfg.ini";
+            logMsg("[RDNA-MLFG] Intel Arc GPU (0x%04X:0x%04X) with IntelXMX=0 -> using Intel Xe-tuned Pure-SM6.6 path\n",
+                   g_detectedVendorId, g_detectedDeviceId);
+            return GpuPath::RDNA2_SWM;
+        }
+        if (g_cfgIntelXmx != 0) {
+            g_intelXmxProbe = intel_xmx::probeVulkanCoopMat(dev, /*allowNonIntelForce=*/false);
+            if (g_intelXmxProbe.supported) {
+                logMsg("[RDNA-MLFG] Intel Arc XMX probe: SUPPORTED (%s | Device=0x%04X | tile=%s | sg=%u | api=%u.%u)\n",
+                       g_intelXmxProbe.deviceName, g_detectedDeviceId,
+                       intel_xmx::tileVariantName(g_intelXmxProbe.tileVariant),
+                       g_intelXmxProbe.subgroupSize, g_intelXmxProbe.apiMajor, g_intelXmxProbe.apiMinor);
+                return GpuPath::INTEL_XMX;
+            }
+        }
+        g_backendFallbackReason = std::string("Intel non-XMX -> FSR 3.1 MFG (") + g_intelXmxProbe.failReason + ")";
+        logMsg("[RDNA-MLFG] Intel GPU (0x%04X:0x%04X): XMX unavailable -> automatic FSR 3.1 MFG fallback (SM 6.0, zero shader pack)\n",
+               g_detectedVendorId, g_detectedDeviceId);
+        return GpuPath::FSR31_MFG;
+    }
+
+    // NVIDIA GPU routing:
+    //   - RTX 2000+ (Turing RTX / Ampere / Ada / Blackwell): reserved for future dedicated NVIDIA_TENSOR pass;
+    //     for now uses SM 6.6 MLFG (with automatic FSR 3.1 MFG fallback if rdna2_shaders.bin is absent).
+    //   - Legacy GTX 900/1000/1600 (Maxwell/Pascal/Turing non-RTX): automatic FSR 3.1 MFG fallback!
+    if (fsr31_mfg::isNvidiaVendor(g_detectedVendorId)) {
+        if (fsr31_mfg::isNvidiaRtx2000PlusPci(g_detectedVendorId, g_detectedDeviceId)) {
+            logMsg("[RDNA-MLFG] NVIDIA RTX 2000+ detected (0x10DE:0x%04X) -> SM 6.6 MLFG (NVIDIA_TENSOR slot reserved for dedicated pass)\n",
+                   g_detectedDeviceId);
+            return GpuPath::RDNA2_SWM;
+        }
+        g_backendFallbackReason = "Legacy NVIDIA GTX (no Tensor) -> FSR 3.1 MFG";
+        logMsg("[RDNA-MLFG] Legacy NVIDIA GPU (0x10DE:0x%04X, no Tensor cores) -> automatic FSR 3.1 MFG fallback (2x-6x + Adaptive, SM 6.0)\n",
+               g_detectedDeviceId);
+        return GpuPath::FSR31_MFG;
     }
 
     bool probeRan = false;
@@ -1413,10 +1624,16 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
     }
 
     GpuPath path = GpuPath::RDNA2_SWM;
+    const bool isWine = isRunningUnderWine();
+    bool spoofBlocked = false;
     if (probeRan) {
-        if (hasFp8Wmma)       path = GpuPath::RDNA4_NATIVE;
-        else if (hasFp16Wmma) path = GpuPath::RDNA3_FP16;
-        else                  path = GpuPath::RDNA2_SWM;
+        path = resolveAmdProbePath(hasFp8Wmma, hasFp16Wmma, g_detectedVendorId, g_detectedDeviceId, isWine, &spoofBlocked);
+        if (spoofBlocked) {
+            g_backendFallbackReason = "Blocked spoofed FP8 WMMA probe via PCI ID guard";
+            logMsg("[RDNA-MLFG] WARN: Blocked spoofed Hardware FP8 WMMA probe on PCI 0x%04X:0x%04X (e.g. OptiScaler Fsr4GpuSupport=1) -> using %s!\n",
+                g_detectedVendorId, g_detectedDeviceId,
+                path == GpuPath::RDNA3_FP16 ? "RDNA3/3.5 HW-WMMA FP16" : "RDNA2/Generic Pure-SM6.6");
+        }
     } else {
         // Fallback for wrapped ID3D12Device* (e.g. AGS/OptiScaler/Overlay): query DXGI adapter LUID
         LUID luid = dev->GetAdapterLuid();
@@ -1439,6 +1656,13 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
             }
             dxgiFac->Release();
         }
+    }
+
+    if (path == GpuPath::RDNA2_SWM && fsr31_mfg::isLegacyAmdGpuPci(g_detectedVendorId, g_detectedDeviceId)) {
+        g_backendFallbackReason = "Legacy AMD GPU (RDNA 1 / Polaris / Vega / GCN) -> FSR 3.1 MFG";
+        logMsg("[RDNA-MLFG] Legacy AMD GPU (0x1002:0x%04X, pre-RDNA2 / no DP4a) -> automatic FSR 3.1 MFG fallback (2x-6x + Adaptive, SM 6.0)\n",
+               g_detectedDeviceId);
+        return GpuPath::FSR31_MFG;
     }
 
     if (path == GpuPath::RDNA4_NATIVE) {
@@ -1690,7 +1914,8 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 
     std::lock_guard<std::mutex> lk(g_hookMtx);
     logAdapterIdentityOnce(dev);
-    // Log D3D12 HighestShaderModel for diagnostics (MLFG 4.0.2 requires SM 6.6 = 0x66)
+    // Log D3D12 HighestShaderModel for diagnostics (MLFG 4.0.2 requires SM 6.6 = 0x66; FSR 3.1 MFG only needs SM 6.0 = 0x60)
+    D3D_SHADER_MODEL detectedSm = (D3D_SHADER_MODEL)0;
     {
         D3D12_FEATURE_DATA_SHADER_MODEL smData = { (D3D_SHADER_MODEL)0x68 };
         HRESULT hrSm = dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData));
@@ -1698,36 +1923,38 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             smData.HighestShaderModel = (D3D_SHADER_MODEL)0x66;
             hrSm = dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData));
         }
+        if (FAILED(hrSm)) {
+            smData.HighestShaderModel = (D3D_SHADER_MODEL)0x60;
+            hrSm = dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData));
+        }
+        if (SUCCEEDED(hrSm)) detectedSm = smData.HighestShaderModel;
         logMsg("[RDNA-MLFG] Device ShaderModel probe: hr=0x%08lX HighestSM=0x%X display=%ux%u fgFlags=0x%X\n",
-            hrSm, (unsigned)smData.HighestShaderModel, dispW, dispH, fgFlags);
+            hrSm, (unsigned)detectedSm, dispW, dispH, fgFlags);
     }
-    g_gpuPath = detectGpuPath(dev);
+    g_gpuPath = detectGpuPath(dev, detectedSm);
 
-    // 4K+ (>3840x2160) Safe Fallback Guard: only needed on RDNA 3/2 (mlfi_8k FP8 runs natively on RDNA 4!).
-    if (g_gpuPath != GpuPath::RDNA4_NATIVE && (dispW > 3840u || dispH > 2160u) && !g_cfgAllowAbove4K) {
-        if (isExplicit316) {
-            ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
-            if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
-            logMsg("[RDNA-MLFG] >4K explicit FSR 3.1.6 passthrough (%ux%u) rc=%u ctx=%p\n", dispW, dispH, rc, context ? *context : nullptr);
-            return rc;
-        }
-        if (reqVer == 0ULL) {
-            logMsg("[RDNA-MLFG] Resolution %ux%u exceeds 4K (3840x2160); auto-falling back to FSR 3.1.6 for stability\n", dispW, dispH);
-            ffxApiHeader* tail = desc;
-            while (tail->pNext) tail = tail->pNext;
-            FfxOverrideVersionDesc fbOv = { { 5ULL, nullptr }, 0xF600000000C01006ULL };
-            tail->pNext = &fbOv.header;
-            ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
-            tail->pNext = nullptr;
-            if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
-            logMsg("[RDNA-MLFG] >4K FSR 3.1.6 auto-fallback rc=%u ctx=%p\n", rc, context ? *context : nullptr);
-            return rc;
-        }
-        logMsg("[RDNA-MLFG] Resolution %ux%u exceeds 4K (3840x2160); declining explicit MLFG 4.0.2 (rc=4 NO_PROVIDER -> fallback to FSR 3.1.6)\n", dispW, dispH);
-        return 4; // FFX_API_RETURN_NO_PROVIDER
+    // 4K+ (>3840x2160) Safe Fallback Guard: only needed on non-RDNA4 (mlfi_8k FP8 runs natively on RDNA 4!).
+    // Route >4K to universal FSR 3.1 MFG so even >4K gets full 2x-6x + Adaptive MFG!
+    if (g_gpuPath != GpuPath::RDNA4_NATIVE && g_gpuPath != GpuPath::FSR31_MFG && (dispW > 3840u || dispH > 2160u) && !g_cfgAllowAbove4K) {
+        logMsg("[RDNA-MLFG] Resolution %ux%u exceeds 4K (3840x2160); routing to FSR 3.1 MFG fallback for full 2x-6x + Adaptive stability\n", dispW, dispH);
+        g_backendFallbackReason = ">4K resolution -> FSR 3.1 MFG";
+        g_gpuPath = GpuPath::FSR31_MFG;
     }
 
     g_rdna2Int8Active = 0;
+    if (g_gpuPath == GpuPath::INTEL_XMX) {
+        const bool haveXmxPack = loadIntelXmxShaderPack();
+        const bool haveSm66Pack = loadR2ShaderPack();
+        if (!haveSm66Pack) {
+            logMsg("[RDNA-MLFG] WARNING: Intel Arc XMX requires 'rdna2_shaders.bin' (not found) -> auto-falling back to FSR 3.1 MFG (2x-6x + Adaptive)\n");
+            g_backendFallbackReason = "rdna2_shaders.bin missing -> FSR 3.1 MFG";
+            g_gpuPath = GpuPath::FSR31_MFG;
+        } else if (!haveXmxPack) {
+            logMsg("[RDNA-MLFG] WARNING: 'intel_xmx_shaders.bin' not found -> falling back to Pure-SM6.6 path. Run setup_shaders.bat to build Intel XMX shaders.\n");
+            g_backendFallbackReason = "intel_xmx_shaders.bin missing";
+            g_gpuPath = GpuPath::RDNA2_SWM;
+        }
+    }
     if (g_gpuPath == GpuPath::RDNA2_SWM) {
         // Sync live-selected profile & scale from overlay so resolution changes / context recreates preserve live hot-swaps!
         g_cfgRdna2Int8   = std::clamp(mfg::getDesiredRdna2Profile(), 0, 3);
@@ -1747,30 +1974,36 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             }
         }
         if (g_rdna2Int8Active == 0 && !loadR2ShaderPack()) {
-            logMsg("[RDNA-MLFG] ERROR: RDNA 2 GPU detected but local 'rdna2_shaders.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
-            return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
+            logMsg("[RDNA-MLFG] WARNING: Local 'rdna2_shaders.bin' not found -> auto-falling back to FSR 3.1 MFG (2x-6x + Adaptive, zero shader pack)\n");
+            g_backendFallbackReason = "rdna2_shaders.bin missing -> FSR 3.1 MFG";
+            g_gpuPath = GpuPath::FSR31_MFG;
         }
     } else if (g_gpuPath == GpuPath::RDNA3_FP16) {
         if (!loadR3IslandPack()) {
-            logMsg("[RDNA-MLFG] ERROR: RDNA 3 GPU detected but local 'rdna3_island.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
-            return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
+            logMsg("[RDNA-MLFG] WARNING: Local 'rdna3_island.bin' not found -> auto-falling back to FSR 3.1 MFG (2x-6x + Adaptive, zero shader pack)\n");
+            g_backendFallbackReason = "rdna3_island.bin missing -> FSR 3.1 MFG";
+            g_gpuPath = GpuPath::FSR31_MFG;
+        } else {
+            enableAmdExtIntrinsics(dev);
         }
-        enableAmdExtIntrinsics(dev);
-    } else {
+    } else if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
         enableAmdExtIntrinsics(dev);
         logMsg("[RDNA-MLFG] RDNA 4 NATIVE mode: zero shader emulation, zero buffer expansion -> pure MFG (DFG/2x-6x, 4K & >4K/8K) layer active!\n");
+    } else if (g_gpuPath == GpuPath::FSR31_MFG) {
+        logMsg("[RDNA-MLFG] FSR 3.1 MFG fallback mode: embedded FSR 3.1.6 OpticalFlow + SM 6.0 Multi-t (2x-6x & Adaptive, zero shader pack)!\n");
     }
 
     g_lastScratchRes = nullptr;
     g_lastInitDefRes = nullptr;
     g_lastInitUpRes  = nullptr;
     g_replacedPsoCount = 0;
+    g_fsr31PsoIdx = 0;
 
-    // Configure Neural Resolution Scaling (prebuilds 75% & 50% CB slots on BOTH RDNA 3 & RDNA 2 for live zero-restart hot-swap!)
+    // Configure Neural Resolution Scaling (prebuilds 75% & 50% CB slots on RDNA 3, RDNA 2, and Intel Arc XMX for live zero-restart hot-swap!)
     g_neuralScaleActive = false;
     g_neuralScalePct    = 100;
     int wantScalePct = 100;
-    if (g_gpuPath == GpuPath::RDNA3_FP16) {
+    if (g_gpuPath == GpuPath::RDNA3_FP16 || g_gpuPath == GpuPath::INTEL_XMX) {
         const int liveSc = mfg::getDesiredNeuralScale();
         if (liveSc == 50 || liveSc == 75 || liveSc == 100) g_cfgNeuralScale = liveSc;
     }
@@ -1781,17 +2014,17 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
 
     mfg::beginCreateContextPsos();
-    const bool prebuildScaleSlots = (g_gpuPath == GpuPath::RDNA2_SWM || g_gpuPath == GpuPath::RDNA3_FP16);
+    const bool prebuildScaleSlots = (g_gpuPath == GpuPath::RDNA2_SWM || g_gpuPath == GpuPath::RDNA3_FP16 || g_gpuPath == GpuPath::INTEL_XMX);
     if (mfg::configureNeuralScale(dev, dispW, dispH, wantScalePct, prebuildScaleSlots)) {
         g_neuralScaleActive = true;
-        g_neuralScalePct    = wantScalePct;
+        g_neuralScalePct    = mfg::getPendingNeuralScalePct();
     }
     if (g_gpuPath == GpuPath::RDNA2_SWM) {
         const int initSet = (g_rdna2Int8Active == 0) ? 0 : ((g_rdna2Int8Active == 1) ? 1 : 2);
         mfg::beginRdna2HotSwap(initSet);
     }
 
-    const bool needEmulationHooks = (g_gpuPath != GpuPath::RDNA4_NATIVE);
+    const bool needEmulationHooks = (g_gpuPath != GpuPath::RDNA4_NATIVE && g_gpuPath != GpuPath::FSR31_MFG);
 
     // Temporarily hook ID3D12Device vtable slot 11 (PSO) always (for pass190 cloning on RDNA4 & replacements on RDNA3/2),
     // and slots 18 (SRV), 19 (UAV), 27 (CommittedResource) ONLY when FP8->FP16 buffer expansion is needed (RDNA3/2)!
@@ -1819,7 +2052,26 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 
     g_inCreateContext = true;
     ffxReturnCode_t rc = 1;
-    if (isExplicit316 && g_cfgUpgradeFsr31) {
+    if (g_gpuPath == GpuPath::FSR31_MFG) {
+        // Force embedded FSR 3.1.6 (0xF600000000C01006ULL) while capturing PSO 13 & PSO 15 for SM 6.0 Multi-t MFG!
+        FfxOverrideVersionDesc* mutOv = nullptr;
+        for (ffxApiHeader* cur = desc; cur; cur = cur->pNext) {
+            if (cur->type == 5ULL) { mutOv = (FfxOverrideVersionDesc*)cur; break; }
+        }
+        if (mutOv) {
+            const uint64_t savedVer = mutOv->versionId;
+            mutOv->versionId = fsr31_mfg::FSR316_VERSION_ID;
+            rc = g_origCreateContext(context, desc, memCb);
+            mutOv->versionId = savedVer;
+        } else {
+            ffxApiHeader* tail = desc;
+            while (tail->pNext) tail = tail->pNext;
+            FfxOverrideVersionDesc fbOv = { { 5ULL, nullptr }, fsr31_mfg::FSR316_VERSION_ID };
+            tail->pNext = &fbOv.header;
+            rc = g_origCreateContext(context, desc, memCb);
+            tail->pNext = nullptr;
+        }
+    } else if (isExplicit316 && g_cfgUpgradeFsr31) {
         // Auto-upgrade explicit FSR 3.1.6 (0xF600000000C01006) -> FSR 4.0.2 MLFG + 2x-6x MFG by temporarily
         // unlinking the OVERRIDE_VERSION node so the game's FSR 3.1 HUDLess pipeline stays intact while MLFG 4.0.2 runs!
         ffxApiHeader* prev = nullptr;
@@ -1856,8 +2108,32 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         VirtualProtect(vt, 32 * sizeof(void*), oldP, &oldP);
     }
 
+    // Initialize Vulkan VK_KHR_cooperative_matrix interop bridge when INTEL_XMX path succeeded
+    bool intelXmxLive = false;
+    if (rc == 0 && g_gpuPath == GpuPath::INTEL_XMX && g_lastScratchRes && g_lastInitDefRes) {
+        intelXmxLive = intel_xmx::initHandoff(
+            dev,
+            g_lastScratchRes, NEW_SCRATCH_SIZE,
+            g_lastInitDefRes, NEW_INIT_SIZE,
+            dispW, dispH, g_neuralScaleActive ? g_neuralScalePct : 100,
+            g_intelXmxProbe, g_intelXmxShaders, logMsg);
+        if (!intelXmxLive) {
+            g_backendFallbackReason = "Vulkan XMX bridge init failed -> SM6.6 fallback";
+            logMsg("[RDNA-MLFG] WARNING: Intel Arc XMX bridge init failed -> seamlessly using Pure-SM6.6 DX12 PSOs!\n");
+        }
+    }
+
     char pathLabelBuf[64] = {};
-    if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
+    if (g_gpuPath == GpuPath::FSR31_MFG) {
+        snprintf(pathLabelBuf, sizeof(pathLabelBuf), "FSR 3.1 [MFG]");
+    } else if (g_gpuPath == GpuPath::INTEL_XMX && intelXmxLive) {
+        if (g_neuralScaleActive && g_neuralScalePct == 75)      snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [XMX-SCALE75]");
+        else if (g_neuralScaleActive && g_neuralScalePct == 50) snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [XMX-SCALE50]");
+        else                                                    snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [XMX]");
+    } else if (g_isIntelAdapter || (g_gpuPath == GpuPath::INTEL_XMX && !intelXmxLive)) {
+        if (g_rdna2Int8Active == 3 && g_neuralScaleActive)      snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [SM6.6-SCALE%d]", g_neuralScalePct);
+        else                                                    snprintf(pathLabelBuf, sizeof(pathLabelBuf), "INTEL ARC [SM6.6]");
+    } else if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
         snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA4 NATIVE [FP8]");
     } else if (g_gpuPath == GpuPath::RDNA3_FP16) {
         if (g_neuralScaleActive && g_neuralScalePct == 75)      snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA3 BALANCED [FP16-SCALE75]");
@@ -1952,6 +2228,7 @@ ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
     if (g_cfgTargetBaseFps > 0) {
         g_pacerNextQpc.QuadPart = 0;
     }
+    bool shutdownXmxNow = false;
     {
         std::lock_guard<std::mutex> lk(g_hookMtx);
         if (context && *context) {
@@ -1962,6 +2239,7 @@ ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
                     if (prev <= 0) g_pendingTailUploads.store(0, std::memory_order_release);
                 }
                 g_contexts.erase(it);
+                if (g_contexts.empty() && intel_xmx::isActive()) shutdownXmxNow = true;
             }
         }
     }
@@ -1976,6 +2254,7 @@ ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
     mfg::beginDestroyContext(destroyingCtx);
     ffxReturnCode_t rc = g_origDestroyContext(context, memCb);
     mfg::finishDestroyContext(destroyingCtx);
+    if (shutdownXmxNow) intel_xmx::shutdownHandoff();
     return rc;
 }
 
@@ -2276,16 +2555,19 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
                 InterlockedExchangePointer(&clvt[15], (void*)hook_CopyBufferRegion);
             }
 
-            ffxReturnCode_t rc = (desc && desc->type == 0x00020003ULL && g_neuralScaleActive)
+            ffxReturnCode_t rc = (desc && desc->type == 0x00020003ULL && (g_neuralScaleActive || intel_xmx::isActive()))
                 ? mfg::dispatchFrameGenMfg(context, desc, (uint32_t(*)(void*, const void*))g_origDispatch)
                 : g_origDispatch(context, desc);
-            if (rc == 0 && desc && desc->type == 0x00020003ULL && !g_neuralScaleActive) {
+            if (rc == 0 && desc && desc->type == 0x00020003ULL && !g_neuralScaleActive && !intel_xmx::isActive()) {
                 mfg::onSlowPathFgDispatched();
             }
 
             if (vpOk) {
                 g_activeCopyCl.store(nullptr, std::memory_order_release);
-                InterlockedExchangePointer(&clvt[15], (void*)savedCopy);
+                // Only restore clvt[15] if still pointing to our temporary hook (never clobber Intel XMX CL redirect thunk!)
+                if (clvt[15] == (void*)hook_CopyBufferRegion) {
+                    InterlockedExchangePointer(&clvt[15], (void*)savedCopy);
+                }
                 VirtualProtect(clvt, 32 * sizeof(void*), oldP, &oldP);
             }
 
@@ -2341,7 +2623,12 @@ static void optiFgDrawTab(void*) {
     bool tearFree = snap.tearFree;
     bool hudFix = snap.hudFixEnabled;
     int32_t dhMode = std::clamp(snap.disableHudlessCfg, 0, 2);
-    bool changed = false;
+    const mfg::OverlaySettings origCfg = cfg;
+    const bool origTearFree = tearFree;
+    const bool origHudFix = hudFix;
+    const int32_t origDhMode = dhMode;
+    const int32_t origBaseCap = g_cfgTargetBaseFps;
+    bool commitDisk = false;
 
     if (OPTI_API_HAS(api, Section)) {
         char secBuf[96];
@@ -2349,13 +2636,19 @@ static void optiFgDrawTab(void*) {
         api->Section(secBuf);
     }
 
-    const bool isRdna2 = (snap.archGen == 2 || snap.archGen == 28 || snap.archGen == 29 || snap.archGen == 30);
-    const bool isRdna3 = (snap.archGen == 3);
-    const bool isRdna4 = (snap.archGen == 4);
+    const bool isRdna2     = (snap.archGen == 2 || snap.archGen == 28 || snap.archGen == 29 || snap.archGen == 30);
+    const bool isRdna3     = (snap.archGen == 3);
+    const bool isRdna4     = (snap.archGen == 4);
+    const bool isIntelXmx  = (snap.archGen == 5);
+    const bool isIntelSm66 = (snap.archGen == 6);
+    const bool isFsr31Mfg  = (snap.archGen == 7);
 
     if (OPTI_API_HAS(api, TextDisabled)) {
         char stBuf[192];
-        const char* archStr = isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting"));
+        const char* archStr = isFsr31Mfg ? "FSR 3.1 [MFG]"
+                            : (isIntelXmx ? "Intel Arc [XMX]"
+                            : (isIntelSm66 ? "Intel Arc [SM6.6]"
+                            : (isRdna4 ? "RDNA 4" : (isRdna2 ? "RDNA 2" : (isRdna3 ? "RDNA 3" : "Detecting")))));
         const char* qcTag = snap.al2Detected ? "Off (AL2 Active)"
             : (snap.dlssgBridge ? "Host / FlipMeter"
             : ((cfg.llMode == 0) ? "Off"
@@ -2403,29 +2696,42 @@ static void optiFgDrawTab(void*) {
             api->ItemTooltip("In DLSSG / FlipMeter mode, set the multiplier in OptiScaler's Frame Generation -> DLSSG Settings.");
         }
     } else if (OPTI_API_HAS(api, Combo) && api->Combo("FG Mode##ne_fg_mode", &fgIdx, fgModes, 6, nullptr)) {
-        cfg.selectedMode = (fgIdx == 0) ? mfg::MODE_DFG : (fgIdx + 1);
-        if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "FgMode", cfg.selectedMode);
-        changed = true;
+        const int newMode = (fgIdx == 0) ? mfg::MODE_DFG : (fgIdx + 1);
+        if (newMode != cfg.selectedMode) {
+            cfg.selectedMode = newMode;
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "FgMode", cfg.selectedMode);
+            commitDisk = true;
+        }
     }
 
     if (!snap.dlssgBridge && cfg.selectedMode == mfg::MODE_DFG) {
         const char* autoModes[2] = { "Adaptive (Fractional 1.0x-6.0x)", "Tier (Integer 2x-6x)" };
         int32_t amIdx = cfg.dfgAdaptive ? 0 : 1;
         if (OPTI_API_HAS(api, Combo) && api->Combo("Auto Mode##ne_fg_dfg_adapt", &amIdx, autoModes, 2, nullptr)) {
-            cfg.dfgAdaptive = (amIdx == 0);
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAdaptive", cfg.dfgAdaptive);
-            changed = true;
+            const bool newAdapt = (amIdx == 0);
+            if (newAdapt != cfg.dfgAdaptive) {
+                cfg.dfgAdaptive = newAdapt;
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAdaptive", cfg.dfgAdaptive);
+                commitDisk = true;
+            }
         }
         if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Auto Target Monitor Hz##ne_fg_dfg_auto", &cfg.dfgAuto)) {
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAuto", cfg.dfgAuto);
-            changed = true;
+            if (cfg.dfgAuto != origCfg.dfgAuto) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAuto", cfg.dfgAuto);
+                commitDisk = true;
+            }
         }
         if (!cfg.dfgAuto) {
             int32_t tgt = cfg.dfgTargetFps;
             if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Target Output FPS##ne_fg_dfg_tgt", &tgt, 60, 360, "%d FPS")) {
-                cfg.dfgTargetFps = tgt;
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DfgTargetFps", tgt);
-                changed = true;
+                if (tgt != cfg.dfgTargetFps) {
+                    cfg.dfgTargetFps = tgt;
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DfgTargetFps", tgt);
+                    if (!OPTI_API_HAS(api, ItemDeactivatedAfterEdit)) commitDisk = true;
+                }
+            }
+            if (OPTI_API_HAS(api, ItemDeactivatedAfterEdit) && api->ItemDeactivatedAfterEdit()) {
+                commitDisk = true;
             }
         }
     }
@@ -2440,50 +2746,73 @@ static void optiFgDrawTab(void*) {
         const char* vrrItems[3] = { "Manual Hz", "Auto (Monitor Hz)", "Off (Uncapped)" };
         int32_t vrrIdx = std::clamp(cfg.vrrMode, 0, 2);
         if (OPTI_API_HAS(api, Combo) && api->Combo("VRR Cap##ne_fg_vrr", &vrrIdx, vrrItems, 3, nullptr)) {
-            cfg.vrrMode = vrrIdx;
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "VrrMode", vrrIdx);
-            changed = true;
+            if (vrrIdx != cfg.vrrMode) {
+                cfg.vrrMode = vrrIdx;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "VrrMode", vrrIdx);
+                commitDisk = true;
+            }
         }
         if (cfg.vrrMode == mfg::VRR_MANUAL) {
             int32_t mhz = cfg.vrrManualHz;
             if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Manual VRR Hz##ne_fg_vrr_hz", &mhz, 30, 360, "%d Hz")) {
-                cfg.vrrManualHz = mhz;
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "ManualVrrHz", mhz);
-                changed = true;
+                if (mhz != cfg.vrrManualHz) {
+                    cfg.vrrManualHz = mhz;
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "ManualVrrHz", mhz);
+                    if (!OPTI_API_HAS(api, ItemDeactivatedAfterEdit)) commitDisk = true;
+                }
+            }
+            if (OPTI_API_HAS(api, ItemDeactivatedAfterEdit) && api->ItemDeactivatedAfterEdit()) {
+                commitDisk = true;
             }
         }
         {
             int32_t baseCap = g_cfgTargetBaseFps;
             if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Base FPS Cap (0=Off)##ne_fg_basecap", &baseCap, 0, 240, baseCap > 0 ? "%d Base FPS" : "Off")) {
-                g_cfgTargetBaseFps = std::clamp(baseCap, 0, 360);
-                g_pacerNextQpc.QuadPart = 0;
-                mfg::setTargetBaseFps(g_cfgTargetBaseFps);
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "TargetBaseFps", g_cfgTargetBaseFps);
-                changed = true;
+                const int32_t clampedCap = std::clamp(baseCap, 0, 360);
+                if (clampedCap != g_cfgTargetBaseFps) {
+                    g_cfgTargetBaseFps = clampedCap;
+                    g_pacerNextQpc.QuadPart = 0;
+                    mfg::setTargetBaseFps(g_cfgTargetBaseFps);
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "TargetBaseFps", g_cfgTargetBaseFps);
+                    if (!OPTI_API_HAS(api, ItemDeactivatedAfterEdit)) commitDisk = true;
+                }
+            }
+            if (OPTI_API_HAS(api, ItemDeactivatedAfterEdit) && api->ItemDeactivatedAfterEdit()) {
+                commitDisk = true;
             }
             if (OPTI_API_HAS(api, ItemTooltip)) {
                 api->ItemTooltip("Game-thread pacer-synced frame limiter (0 = Off). Prefer NoExcuse-FG VRR Cap or Base FPS Cap over OptiScaler's Frame Rate Limit for lowest latency & smooth 1/N pacing.");
             }
         }
         if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Tear-Free Mailbox##ne_fg_tearfree", &tearFree)) {
-            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "TearFree", tearFree);
-            changed = true;
+            if (tearFree != origTearFree) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "TearFree", tearFree);
+                commitDisk = true;
+            }
         }
     }
 
-    if (OPTI_API_HAS(api, Section)) api->Section("Image Quality Guards (Opt-In)");
+    if (!isFsr31Mfg) {
+        if (OPTI_API_HAS(api, Section)) api->Section("Image Quality Guards (Opt-In)");
 
-    if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Depth-Aware Disocclusion##ne_fg_depth", &cfg.depthAware)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DepthAware", cfg.depthAware);
-        changed = true;
-    }
-    if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Halo Guard (2x-6x)##ne_fg_halo", &cfg.fgGuard)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HaloGuard", cfg.fgGuard);
-        changed = true;
-    }
-    if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Anti-Ghost (2x-6x)##ne_fg_antighost", &cfg.antiGhost)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "AntiGhost", cfg.antiGhost);
-        changed = true;
+        if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Depth-Aware Disocclusion##ne_fg_depth", &cfg.depthAware)) {
+            if (cfg.depthAware != origCfg.depthAware) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DepthAware", cfg.depthAware);
+                commitDisk = true;
+            }
+        }
+        if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Halo Guard (2x-6x)##ne_fg_halo", &cfg.fgGuard)) {
+            if (cfg.fgGuard != origCfg.fgGuard) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HaloGuard", cfg.fgGuard);
+                commitDisk = true;
+            }
+        }
+        if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Anti-Ghost (2x-6x)##ne_fg_antighost", &cfg.antiGhost)) {
+            if (cfg.antiGhost != origCfg.antiGhost) {
+                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "AntiGhost", cfg.antiGhost);
+                commitDisk = true;
+            }
+        }
     }
 
     if (OPTI_API_HAS(api, Section)) api->Section("Low Latency (QueueCut)");
@@ -2510,9 +2839,11 @@ static void optiFgDrawTab(void*) {
         const char* qcItems[4] = { "Off", "Auto (Recommended)", "Conservative", "Aggressive" };
         int32_t qcIdx = std::clamp(cfg.llMode, 0, 3);
         if (OPTI_API_HAS(api, Combo) && api->Combo("QueueCut##ne_fg_qc", &qcIdx, qcItems, 4, nullptr)) {
-            cfg.llMode = qcIdx;
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "QueueCut", qcIdx);
-            changed = true;
+            if (qcIdx != cfg.llMode) {
+                cfg.llMode = qcIdx;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "QueueCut", qcIdx);
+                commitDisk = true;
+            }
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
             api->ItemTooltip("Cuts render-queue input latency when Anti-Lag 2 is absent. Automatically yields & locks Off if Anti-Lag 2 activates.");
@@ -2524,13 +2855,15 @@ static void optiFgDrawTab(void*) {
         const char* r2Items[4] = { "Native (FP16 100%)", "Quality (INT8 100%)", "Balanced (INT8 100%)", "Fast (INT8 Scaled)" };
         int32_t r2Idx = std::clamp(cfg.rdna2Int8, 0, 3);
         if (OPTI_API_HAS(api, Combo) && api->Combo("RDNA 2 Profile##ne_fg_r2", &r2Idx, r2Items, 4, nullptr)) {
-            cfg.rdna2Int8 = r2Idx;
-            if (r2Idx < 3) cfg.neuralScale = 0;
-            if (OPTI_API_HAS(api, SetInt)) {
-                api->SetInt(plugin, "Rdna2Profile", r2Idx);
-                api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+            if (r2Idx != cfg.rdna2Int8) {
+                cfg.rdna2Int8 = r2Idx;
+                if (r2Idx < 3) cfg.neuralScale = 0;
+                if (OPTI_API_HAS(api, SetInt)) {
+                    api->SetInt(plugin, "Rdna2Profile", r2Idx);
+                    api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                }
+                commitDisk = true;
             }
-            changed = true;
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
             api->ItemTooltip("Balanced (INT8 100%) recommended on RX 6800/6900 XT (1440p); Fast (75%) on RX 6600/6700 XT or 4K. Native FP16 is slowest (~2.5x heavier).");
@@ -2539,26 +2872,34 @@ static void optiFgDrawTab(void*) {
             const char* scItems[2] = { "75% (Auto / Balanced)", "50% (Performance)" };
             int32_t scIdx = (cfg.neuralScale == 50) ? 1 : 0;
             if (OPTI_API_HAS(api, Combo) && api->Combo("Neural Scale (Fast)##ne_fg_r2_sc", &scIdx, scItems, 2, nullptr)) {
-                cfg.neuralScale = (scIdx == 1) ? 50 : 75;
-                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
-                changed = true;
+                const int newScale = (scIdx == 1) ? 50 : 75;
+                if (newScale != cfg.neuralScale) {
+                    cfg.neuralScale = newScale;
+                    if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                    commitDisk = true;
+                }
             }
         }
-    } else if (isRdna3) {
-        if (OPTI_API_HAS(api, Section)) api->Section("RDNA 3 Neural Resolution Scale");
+    } else if (isRdna3 || isIntelXmx) {
+        if (OPTI_API_HAS(api, Section)) api->Section(isIntelXmx ? "Intel Arc XMX Neural Scale" : "RDNA 3 Neural Resolution Scale");
         const char* scItems[3] = { "100% (Native)", "75% (Quality)", "50% (Performance)" };
         int32_t scIdx = (cfg.neuralScale == 50) ? 2 : ((cfg.neuralScale == 75) ? 1 : 0);
         if (OPTI_API_HAS(api, Combo) && api->Combo("Neural Scale##ne_fg_r3_sc", &scIdx, scItems, 3, nullptr)) {
-            cfg.neuralScale = (scIdx == 2) ? 50 : ((scIdx == 1) ? 75 : 100);
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
-            changed = true;
+            const int newScale = (scIdx == 2) ? 50 : ((scIdx == 1) ? 75 : 100);
+            if (newScale != cfg.neuralScale) {
+                cfg.neuralScale = newScale;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "NeuralScale", cfg.neuralScale);
+                commitDisk = true;
+            }
         }
     }
 
     if (OPTI_API_HAS(api, Section)) api->Section("HUD & Diagnostics");
     if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("HUD-FIX (3x-6x UI Transfer)##ne_fg_hudfix", &hudFix)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HudFix", hudFix);
-        changed = true;
+        if (hudFix != origHudFix) {
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HudFix", hudFix);
+            commitDisk = true;
+        }
     }
     if (OPTI_API_HAS(api, ItemTooltip)) {
         api->ItemTooltip("Transfers UI onto 3x-6x extra frames for games using PresentCallback or RegisterUiResourceDX12.");
@@ -2566,8 +2907,10 @@ static void optiFgDrawTab(void*) {
     {
         const char* dhItems[3] = { "Auto (Guard)", "Force Off (Use Present)", "Keep Game HUDLess" };
         if (OPTI_API_HAS(api, Combo) && api->Combo("HUDLess Mode##ne_fg_dh", &dhMode, dhItems, 3, nullptr)) {
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DisableHudless", dhMode);
-            changed = true;
+            if (dhMode != origDhMode) {
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DisableHudless", dhMode);
+                commitDisk = true;
+            }
         }
         if (OPTI_API_HAS(api, ItemTooltip)) {
             api->ItemTooltip("Auto detects all-black/broken HUDLess buffers automatically. Keep forces game HUDLess untouched.");
@@ -2592,14 +2935,32 @@ static void optiFgDrawTab(void*) {
         }
     }
 
-    if (changed) {
-        mfg::applyOptiUiSettings(cfg, tearFree, hudFix ? 1 : 0, dhMode);
-    }
+    const bool anyDiff =
+        (cfg.selectedMode != origCfg.selectedMode) ||
+        (cfg.dfgAdaptive  != origCfg.dfgAdaptive)  ||
+        (cfg.dfgAuto      != origCfg.dfgAuto)      ||
+        (cfg.dfgTargetFps != origCfg.dfgTargetFps) ||
+        (cfg.vrrMode      != origCfg.vrrMode)      ||
+        (cfg.vrrManualHz  != origCfg.vrrManualHz)  ||
+        (cfg.depthAware   != origCfg.depthAware)   ||
+        (cfg.fgGuard      != origCfg.fgGuard)      ||
+        (cfg.antiGhost    != origCfg.antiGhost)    ||
+        (cfg.llMode       != origCfg.llMode)       ||
+        (cfg.rdna2Int8    != origCfg.rdna2Int8)    ||
+        (cfg.neuralScale  != origCfg.neuralScale)  ||
+        (tearFree         != origTearFree)         ||
+        (hudFix           != origHudFix)           ||
+        (dhMode           != origDhMode)           ||
+        (g_cfgTargetBaseFps != origBaseCap);
 
     if (OPTI_API_HAS(api, Spacing)) api->Spacing();
     const bool clickedSave = OPTI_API_HAS(api, Button) && api->Button("Save Settings##ne_fg_save");
-    if ((changed || clickedSave) && OPTI_API_HAS(api, SaveSettings)) {
-        api->SaveSettings(plugin);
+    if (anyDiff || commitDisk || clickedSave) {
+        const bool persistDisk = commitDisk || clickedSave;
+        mfg::applyOptiUiSettings(cfg, tearFree, hudFix ? 1 : 0, dhMode, persistDisk);
+        if (persistDisk && OPTI_API_HAS(api, SaveSettings)) {
+            api->SaveSettings(plugin);
+        }
     }
 }
 
@@ -2688,6 +3049,7 @@ static void dlssgDestroyFfxCtxLocked() {
     dlssg_bridge::g_dlssg.ctxFlags = 0;
     dlssg_bridge::g_dlssg.copyMismatchLogged = false;
     dlssg_bridge::g_dlssg.hudlessMismatchLogged = false;
+    dlssg_bridge::g_dlssg.historyLost = true;
     dlssg_bridge::g_dlssg.emaEvalDtMs = 0.0;
     dlssg_bridge::releaseScratchLocked();
     mfg::setDlssgBridgeMode(false, 2);
@@ -2723,6 +3085,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_Init_Ext(
     std::lock_guard<std::mutex> lk(dlssg_bridge::g_dlssg.mtx);
     if (dlssg_bridge::g_dlssg.device && dlssg_bridge::g_dlssg.device != InDevice) {
         dlssgDestroyFfxCtxLocked();
+        dlssg_bridge::releaseRegionConvertLocked();
         dlssg_bridge::g_dlssg.device->Release();
         dlssg_bridge::g_dlssg.device = nullptr;
     }
@@ -2748,6 +3111,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_Init(
 dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown1(ID3D12Device* /*InDevice*/) {
     std::lock_guard<std::mutex> lk(dlssg_bridge::g_dlssg.mtx);
     dlssgDestroyFfxCtxLocked();
+    dlssg_bridge::releaseRegionConvertLocked();
     if (dlssg_bridge::g_dlssg.device) {
         dlssg_bridge::g_dlssg.device->Release();
         dlssg_bridge::g_dlssg.device = nullptr;
@@ -2853,6 +3217,8 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_CreateFeature(
     unsigned int bbFmt = 0;
     if (InParameters) dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferFormat", bbFmt, 0u);
     dlssg_bridge::g_dlssg.featureActive = true;
+    dlssg_bridge::g_dlssg.historyLost = true;
+    dlssg_bridge::g_dlssg.hdrLumQueried = false;
     dlssg_bridge::g_dlssg.copyMismatchLogged = false;
     dlssg_bridge::g_dlssg.hudlessMismatchLogged = false;
     dlssg_bridge::g_dlssg.lastFrameId = 0xFFFFFFFFu;
@@ -2913,6 +3279,31 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
         : D3D12_RESOURCE_STATE_COMMON;
 
+    auto copyRealOutputIfNeeded = [&]() {
+        if (outputReal && outputReal != backbuffer) {
+            const D3D12_RESOURCE_DESC realDesc = outputReal->GetDesc();
+            const D3D12_RESOURCE_STATES realState = (realDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                : D3D12_RESOURCE_STATE_COMMON;
+            dlssg_bridge::safeCopyTexture(
+                InCmdList,
+                outputReal, realState, realState,
+                backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+    };
+    auto finishFallbackPassthrough = [&]() {
+        bool fmtMismatch = false;
+        dlssg_bridge::safeCopyTexture(
+            InCmdList,
+            output,     outState, outState,
+            backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            &fmtMismatch);
+        copyRealOutputIfNeeded();
+        mfg::clearLastDlssgExtraFrames();
+        mfg::setDlssgCustomTime(false, 0.5f);
+        dlssg_bridge::g_dlssg.historyLost = true;
+    };
+
     // Extra frames (MultiFrameIndex 2..5): zero MLFG re-execution, fast safe GPU copy from pass190_multi extraRing!
     if (multiIndex >= 2u) {
         ID3D12Resource* extra = mfg::getLastDlssgExtraFrame((int)(multiIndex - 2u));
@@ -2938,16 +3329,16 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
                    (unsigned long long)srcD.Width, srcD.Height, (unsigned)srcD.Format,
                    (unsigned long long)outDesc.Width, outDesc.Height, (unsigned)outDesc.Format);
         }
-        if (outputReal && outputReal != backbuffer) {
-            const D3D12_RESOURCE_DESC realDesc = outputReal->GetDesc();
-            const D3D12_RESOURCE_STATES realState = (realDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                : D3D12_RESOURCE_STATE_COMMON;
-            dlssg_bridge::safeCopyTexture(
-                InCmdList,
-                outputReal, realState, realState,
-                backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
+        copyRealOutputIfNeeded();
+        return dlssg_bridge::NGX_SUCCESS;
+    }
+
+    // Streamline / OptiScaler disable interpolation or omit depth/MVs in menus, loading screens, and cutscenes:
+    // repeat the real backbuffer, invalidate extraRing history, and return NGX_SUCCESS so Streamline never stops!
+    unsigned int enableInterp = 1u;
+    dlssg_bridge::ngxGetUI(InParameters, "DLSSG.EnableInterp", enableInterp, 1u);
+    if (enableInterp == 0u || !depth || !mvecs) {
+        finishFallbackPassthrough();
         return dlssg_bridge::NGX_SUCCESS;
     }
 
@@ -2955,6 +3346,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     const uint32_t dispW = (uint32_t)bbDesc.Width;
     const uint32_t dispH = (uint32_t)bbDesc.Height;
     const DXGI_FORMAT dispFmt = bbDesc.Format;
+    const dlssg_bridge::InputRect displayRect{ 0, 0, dispW, dispH };
 
     unsigned int depthInv = 0u, hdrFlag = 0u, resetFlag = 0u, mvJitter = 0u, mvDilated = 0u;
     dlssg_bridge::ngxGetUI(InParameters, "DLSSG.DepthInverted", depthInv, 0u);
@@ -2963,87 +3355,191 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MvecJittered", mvJitter, 0u);
     dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MvecDilated", mvDilated, 0u);
 
-    float camNear = 0.1f, camFar = 1000.0f, camFov = 0.0f;
     float jitX = 0.0f, jitY = 0.0f, mvScaleX = 1.0f, mvScaleY = 1.0f;
-    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraNear", camNear, 0.1f);
-    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFar", camFar, 1000.0f);
-    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFOV", camFov, 0.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.JitterOffsetX", jitX, 0.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.JitterOffsetY", jitY, 0.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.MvecScaleX", mvScaleX, 1.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.MvecScaleY", mvScaleY, 1.0f);
 
-    // Normalize FOV (deg -> rad if > 10.0; fallback 90 deg) and depth planes into AMD FFX convention:
-    // FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED requires cameraNear/cameraFar SWAPPED (and FLT_MAX for infinite).
-    if (camFov <= 0.001f || !std::isfinite(camFov)) camFov = 90.0f;
-    if (camFov > 10.0f) camFov *= 0.017453292519943295f; // deg -> rad
+    // Resolve camera frustum (preferring DLSSG.CameraViewToClip over separate Near/Far/FOV for UE5/Streamline accuracy)
+    const dlssg_bridge::CameraFrustum frustum = dlssg_bridge::resolveFfxFrustum(InParameters, depthInv != 0u);
+    const bool effDepthInv = frustum.fromMatrix ? frustum.inverted : (depthInv != 0u);
+    const bool effInfDepth = frustum.infinite;
 
-    float ffxCamNear = 0.1f, ffxCamFar = 1000.0f;
-    bool  infDepth   = false;
-    dlssg_bridge::resolveFfxDepthPlanes(camNear, camFar, (depthInv != 0u), ffxCamNear, ffxCamFar, infDepth);
+    // Resolve exact subrects for Backbuffer, Depth, MVecs, and optional BidirectionalDistortionField
+    const char* bbPrefixes[2] = { "DLSSG.InputBackbuffer", "DLSSG.Backbuffer" };
+    const dlssg_bridge::InputRect backbufferRect = dlssg_bridge::getNgxSubrect(InParameters, bbPrefixes, 2, dispW, dispH);
 
-    // Validate HUDLess precision group compatibility (matches OptiScaler Nvngx_FFX / AMD FFX requirements)
+    const D3D12_RESOURCE_DESC depthDesc = depth->GetDesc();
+    const char* depthPrefixes[1] = { "DLSSG.Depth" };
+    const dlssg_bridge::InputRect depthRect = dlssg_bridge::getNgxSubrect(
+        InParameters, depthPrefixes, 1, (uint32_t)depthDesc.Width, (uint32_t)depthDesc.Height);
+    const dlssg_bridge::InputRect renderRect{ 0, 0, depthRect.width, depthRect.height };
+
+    const D3D12_RESOURCE_DESC mvDesc = mvecs->GetDesc();
+    const char* mvPrefixes[2] = { "DLSSG.MVecs", "DLSSG.Mvec" };
+    const dlssg_bridge::InputRect mvRect = dlssg_bridge::getNgxSubrect(
+        InParameters, mvPrefixes, 2, (uint32_t)mvDesc.Width, (uint32_t)mvDesc.Height);
+
+    ID3D12Resource* distField = dlssg_bridge::ngxGetRes(InParameters, "DLSSG.BidirectionalDistortionField");
+    dlssg_bridge::InputRect fieldRect{};
+    float distScale = 1.0f, distBias = 0.0f;
+    if (distField) {
+        const D3D12_RESOURCE_DESC fd = distField->GetDesc();
+        const char* fPrefixes[1] = { "DLSSG.BidirectionalDistortionField" };
+        fieldRect = dlssg_bridge::getNgxSubrect(InParameters, fPrefixes, 1, (uint32_t)fd.Width, (uint32_t)fd.Height);
+        unsigned int lowPrec = 0u;
+        dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BidirectionalDistortionFieldLowPrecision.IsLowPrecision", lowPrec, 0u);
+        if (lowPrec != 0u) {
+            dlssg_bridge::ngxGetF(InParameters, "DLSSG.BidirectionalDistortionFieldLowPrecision.Scale", distScale, 1.0f);
+            dlssg_bridge::ngxGetF(InParameters, "DLSSG.BidirectionalDistortionFieldLowPrecision.Bias",  distBias,  0.0f);
+        }
+    }
+
+    // Match OptiScaler Nvngx_FFX: only set DISPLAY_RESOLUTION_MOTION_VECTORS when MVs are undistorted,
+    // display-sized, and distinct from render size (prevents redundant context rebuilds across DRS transitions).
+    const bool dispResMVs = (!distField) && mvRect.sameSize(displayRect) && !mvRect.sameSize(renderRect);
+    const dlssg_bridge::InputRect targetMvRect = dispResMVs ? displayRect : renderRect;
+
+    const float velToUvX = (mvRect.width  > 0u) ? (mvScaleX / (float)mvRect.width)  : 0.0f;
+    const float velToUvY = (mvRect.height > 0u) ? (mvScaleY / (float)mvRect.height) : 0.0f;
+    float effMvScaleX = mvScaleX;
+    float effMvScaleY = mvScaleY;
+
+    bool convertedAnyInput = false;
+    ID3D12Resource* effDepth = depth;
+    ID3D12Resource* effMvecs = mvecs;
+    if (distField != nullptr || depthRect.x != 0 || depthRect.y != 0) {
+        dlssg_bridge::RegionConvertConstants rc{};
+        rc.sourceOffset[0] = depthRect.x; rc.sourceOffset[1] = depthRect.y;
+        rc.sourceSize[0]   = (int32_t)depthRect.width; rc.sourceSize[1] = (int32_t)depthRect.height;
+        rc.targetOffset[0] = 0; rc.targetOffset[1] = 0;
+        rc.targetSize[0]   = (int32_t)renderRect.width; rc.targetSize[1] = (int32_t)renderRect.height;
+        rc.scale[0] = rc.scale[1] = rc.scale[2] = rc.scale[3] = 1.0f;
+        if (distField) {
+            rc.fieldOffset[0] = fieldRect.x; rc.fieldOffset[1] = fieldRect.y;
+            rc.fieldSize[0]   = (int32_t)fieldRect.width; rc.fieldSize[1] = (int32_t)fieldRect.height;
+            rc.fieldScale[0]  = distScale * velToUvX; rc.fieldScale[1] = distScale * velToUvY;
+            rc.fieldBias[0]   = distBias  * velToUvX; rc.fieldBias[1]  = distBias  * velToUvY;
+            rc.mode           = 1u; // Distort
+        }
+        if (ID3D12Resource* convD = dlssg_bridge::dispatchRegionConvertLocked(
+                dlssg_bridge::g_dlssg.device, InCmdList, dlssg_bridge::g_dlssg.rcDepth,
+                renderRect.width, renderRect.height, DXGI_FORMAT_R32_FLOAT,
+                depth, D3D12_RESOURCE_STATE_COPY_DEST, true,
+                distField, D3D12_RESOURCE_STATE_COPY_DEST, rc)) {
+            effDepth = convD;
+            convertedAnyInput = true;
+        }
+    }
+
+    if (distField != nullptr || mvRect.x != 0 || mvRect.y != 0 || !mvRect.sameSize(targetMvRect)) {
+        dlssg_bridge::RegionConvertConstants rc{};
+        rc.sourceOffset[0] = mvRect.x; rc.sourceOffset[1] = mvRect.y;
+        rc.sourceSize[0]   = (int32_t)mvRect.width; rc.sourceSize[1] = (int32_t)mvRect.height;
+        rc.targetOffset[0] = 0; rc.targetOffset[1] = 0;
+        rc.targetSize[0]   = (int32_t)targetMvRect.width; rc.targetSize[1] = (int32_t)targetMvRect.height;
+        if (distField) {
+            rc.scale[0] = velToUvX; rc.scale[1] = velToUvY; rc.scale[2] = 1.0f; rc.scale[3] = 1.0f;
+            rc.fieldOffset[0] = fieldRect.x; rc.fieldOffset[1] = fieldRect.y;
+            rc.fieldSize[0]   = (int32_t)fieldRect.width; rc.fieldSize[1] = (int32_t)fieldRect.height;
+            rc.fieldScale[0]  = distScale * velToUvX; rc.fieldScale[1] = distScale * velToUvY;
+            rc.fieldBias[0]   = distBias  * velToUvX; rc.fieldBias[1]  = distBias  * velToUvY;
+            rc.mode           = 2u; // DistortVelocity (writes target-pixel units directly)
+        } else {
+            rc.scale[0] = rc.scale[1] = rc.scale[2] = rc.scale[3] = 1.0f;
+            rc.mode = 0u; // Copy
+        }
+        if (ID3D12Resource* convMv = dlssg_bridge::dispatchRegionConvertLocked(
+                dlssg_bridge::g_dlssg.device, InCmdList, dlssg_bridge::g_dlssg.rcMvecs,
+                targetMvRect.width, targetMvRect.height, DXGI_FORMAT_R16G16_FLOAT,
+                mvecs, D3D12_RESOURCE_STATE_COPY_DEST, false,
+                distField, D3D12_RESOURCE_STATE_COPY_DEST, rc)) {
+            effMvecs = convMv;
+            convertedAnyInput = true;
+            if (distField) {
+                effMvScaleX = 1.0f;
+                effMvScaleY = 1.0f;
+            } else {
+                effMvScaleX = velToUvX * (float)targetMvRect.width;
+                effMvScaleY = velToUvY * (float)targetMvRect.height;
+            }
+        }
+    }
+
+    // Validate & optionally RegionConvert HUDLess when precision group or subrect alignment differs from backbuffer
     const uint32_t bbFfxFmt = dlssg_bridge::dxgiToFfxFormat(dispFmt);
+    const int      bbGrp    = dlssg_bridge::ffxFormatPrecisionGroup(bbFfxFmt);
     uint32_t hudlessFfxFmt = 0u;
-    if (hudless) {
-        const uint32_t hFmt = dlssg_bridge::dxgiToFfxFormat(hudless->GetDesc().Format);
-        const int hGrp = dlssg_bridge::ffxFormatPrecisionGroup(hFmt);
-        if (hGrp != -1 && hGrp == dlssg_bridge::ffxFormatPrecisionGroup(bbFfxFmt)) {
+    ID3D12Resource* effHudless = hudless;
+    if (effHudless) {
+        const D3D12_RESOURCE_DESC hDesc = effHudless->GetDesc();
+        const char* hPrefixes[1] = { "DLSSG.HUDLess" };
+        const dlssg_bridge::InputRect hudlessRect = dlssg_bridge::getNgxSubrect(
+            InParameters, hPrefixes, 1, (uint32_t)hDesc.Width, (uint32_t)hDesc.Height);
+        const uint32_t hFmt = dlssg_bridge::dxgiToFfxFormat(hDesc.Format);
+        const int      hGrp = dlssg_bridge::ffxFormatPrecisionGroup(hFmt);
+        const bool wholeSize = ((uint32_t)hDesc.Width == dispW && (uint32_t)hDesc.Height == dispH);
+        const bool sameArea  = hudlessRect.sameSize(backbufferRect);
+        const bool aligned   = wholeSize && (!sameArea || (hudlessRect.x == backbufferRect.x && hudlessRect.y == backbufferRect.y));
+
+        if (aligned && bbGrp != -1 && hGrp == bbGrp) {
             hudlessFfxFmt = (hFmt != bbFfxFmt) ? hFmt : 0u;
         } else {
-            if (!dlssg_bridge::g_dlssg.hudlessMismatchLogged) {
-                dlssg_bridge::g_dlssg.hudlessMismatchLogged = true;
-                logMsg("[RDNA-MLFG] DLSSG-BRIDGE: Ignoring incompatible HUDLess format ffx=%u (backbuffer ffx=%u)\n",
-                       hFmt, bbFfxFmt);
+            const DXGI_FORMAT targetHudDxgi = dlssg_bridge::getHudlessTargetDxgiFormat(bbGrp);
+            bool convertedHud = false;
+            if ((aligned || sameArea) && targetHudDxgi != DXGI_FORMAT_UNKNOWN) {
+                dlssg_bridge::RegionConvertConstants rc{};
+                const dlssg_bridge::InputRect srcR = aligned ? displayRect : hudlessRect;
+                const dlssg_bridge::InputRect dstR = aligned ? displayRect : backbufferRect;
+                rc.sourceOffset[0] = srcR.x; rc.sourceOffset[1] = srcR.y;
+                rc.sourceSize[0]   = (int32_t)srcR.width; rc.sourceSize[1] = (int32_t)srcR.height;
+                rc.targetOffset[0] = dstR.x; rc.targetOffset[1] = dstR.y;
+                rc.targetSize[0]   = (int32_t)dstR.width; rc.targetSize[1] = (int32_t)dstR.height;
+                rc.scale[0] = rc.scale[1] = rc.scale[2] = rc.scale[3] = 1.0f;
+                rc.encodeSrgb = dlssg_bridge::isSrgbDxgiFormat(hDesc.Format) ? 1u : 0u;
+                rc.mode = 0u;
+                if (ID3D12Resource* convH = dlssg_bridge::dispatchRegionConvertLocked(
+                        dlssg_bridge::g_dlssg.device, InCmdList, dlssg_bridge::g_dlssg.rcHudless,
+                        dispW, dispH, targetHudDxgi,
+                        effHudless, D3D12_RESOURCE_STATE_COPY_DEST, false,
+                        nullptr, D3D12_RESOURCE_STATE_COPY_DEST, rc)) {
+                    effHudless = convH;
+                    const uint32_t convFfxFmt = dlssg_bridge::dxgiToFfxFormat(targetHudDxgi);
+                    hudlessFfxFmt = (convFfxFmt != bbFfxFmt) ? convFfxFmt : 0u;
+                    convertedHud = true;
+                    convertedAnyInput = true;
+                }
             }
-            hudless = nullptr;
+            if (!convertedHud) {
+                if (!dlssg_bridge::g_dlssg.hudlessMismatchLogged) {
+                    dlssg_bridge::g_dlssg.hudlessMismatchLogged = true;
+                    logMsg("[RDNA-MLFG] DLSSG-BRIDGE: Ignoring incompatible HUDLess %llux%u ffx=%u (backbuffer %ux%u ffx=%u)\n",
+                           (unsigned long long)hDesc.Width, hDesc.Height, hFmt, dispW, dispH, bbFfxFmt);
+                }
+                effHudless = nullptr;
+                hudlessFfxFmt = 0u;
+            }
         }
-    }
-
-    // Determine render resolution (for maxRenderSize & PrepareV2) and whether MVs are at display resolution.
-    // OptiScaler FlipMeterFG_Dx12 / Nvngx_FFX use exact keys "DLSSG.MVecsSubrectWidth"/"Height" (capital V, plural s),
-    // with fallback to mvecs->GetDesc(). Set FFX DISPLAY_RESOLUTION_MOTION_VECTORS (1<<2) iff mvW == dispW && mvH == dispH.
-    unsigned int rW = dispW, rH = dispH;
-    if (depth) {
-        const D3D12_RESOURCE_DESC dDesc = depth->GetDesc();
-        rW = (uint32_t)dDesc.Width;
-        rH = (uint32_t)dDesc.Height;
-        dlssg_bridge::ngxGetUI(InParameters, "DLSSG.DepthSubrectWidth", rW, (uint32_t)dDesc.Width);
-        dlssg_bridge::ngxGetUI(InParameters, "DLSSG.DepthSubrectHeight", rH, (uint32_t)dDesc.Height);
-        if (rW == 0u || rH == 0u) { rW = (uint32_t)dDesc.Width; rH = (uint32_t)dDesc.Height; }
-    }
-
-    bool dispResMVs = false;
-    if (mvecs) {
-        const D3D12_RESOURCE_DESC mvDesc = mvecs->GetDesc();
-        unsigned int mvW = (uint32_t)mvDesc.Width;
-        unsigned int mvH = (uint32_t)mvDesc.Height;
-        unsigned int subW = 0u, subH = 0u;
-        if (!dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MVecsSubrectWidth", subW, 0u)) {
-            dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MvecSubrectWidth", subW, 0u);
-        }
-        if (!dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MVecsSubrectHeight", subH, 0u)) {
-            dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MvecSubrectHeight", subH, 0u);
-        }
-        if (subW > 0u && subH > 0u) {
-            mvW = subW;
-            mvH = subH;
-        }
-        dispResMVs = (mvW == dispW && mvH == dispH);
-    } else {
-        dispResMVs = (mvDilated != 0u);
     }
 
     const uint32_t fgFlags = dlssg_bridge::buildFfxCreateFlags(
-        dispResMVs, mvJitter != 0u, depthInv != 0u, infDepth, hdrFlag != 0u);
+        dispResMVs, mvJitter != 0u, effDepthInv, effInfDepth, hdrFlag != 0u);
 
-    const uint32_t wantMaxRenderW = std::max(dispW, (uint32_t)rW);
-    const uint32_t wantMaxRenderH = std::max(dispH, (uint32_t)rH);
+    const bool sameDisplay = (dlssg_bridge::g_dlssg.ctxWidth == dispW && dlssg_bridge::g_dlssg.ctxHeight == dispH);
+    const uint32_t wantMaxRenderW = std::max({ dispW, renderRect.width,  sameDisplay ? dlssg_bridge::g_dlssg.ctxMaxRenderW : 0u });
+    const uint32_t wantMaxRenderH = std::max({ dispH, renderRect.height, sameDisplay ? dlssg_bridge::g_dlssg.ctxMaxRenderH : 0u });
+
+    // Preserve previous hudlessFfxFmt while it still fits the backbuffer's precision group
+    if (!effHudless && dlssg_bridge::g_dlssg.ctxHudlessFfxFmt != 0u &&
+        dlssg_bridge::g_dlssg.ctxHudlessFfxFmt != bbFfxFmt &&
+        dlssg_bridge::ffxFormatPrecisionGroup(dlssg_bridge::g_dlssg.ctxHudlessFfxFmt) == bbGrp) {
+        hudlessFfxFmt = dlssg_bridge::g_dlssg.ctxHudlessFfxFmt;
+    }
 
     // Lazily create/recreate pure-compute FFX FG context (no SwapChain!)
     if (!dlssg_bridge::g_dlssg.ffxCtx ||
-        dlssg_bridge::g_dlssg.ctxWidth  != dispW ||
-        dlssg_bridge::g_dlssg.ctxHeight != dispH ||
+        !sameDisplay ||
         dlssg_bridge::g_dlssg.ctxMaxRenderW < wantMaxRenderW ||
         dlssg_bridge::g_dlssg.ctxMaxRenderH < wantMaxRenderH ||
         dlssg_bridge::g_dlssg.ctxFormat != dispFmt ||
@@ -3077,6 +3573,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         if (crc != 0 || !dlssg_bridge::g_dlssg.ffxCtx) {
             logMsg("[RDNA-MLFG] DLSSG-BRIDGE: ffxCreateContext failed rc=%u (%ux%u fmt=%u)\n",
                    (unsigned)crc, dispW, dispH, (unsigned)dispFmt);
+            finishFallbackPassthrough();
             return dlssg_bridge::NGX_FAIL_UNABLE_TO_INIT;
         }
         dlssg_bridge::g_dlssg.ctxWidth         = dispW;
@@ -3093,29 +3590,39 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     const int targetMult = (int)std::clamp(multiCount + 1u, 2u, 6u);
     mfg::setDlssgBridgeMode(true, targetMult);
 
+    // Optional FlipMeter constant-rate fractional time point (FrameInterpolation.InterpolationTime)
+    float customInterpT = 0.0f;
+    if (multiCount == 1u &&
+        dlssg_bridge::ngxGetF(InParameters, "FrameInterpolation.InterpolationTime", customInterpT, 0.0f) &&
+        std::isfinite(customInterpT) && customInterpT > 0.01f && customInterpT < 0.99f &&
+        std::fabs(customInterpT - 0.5f) > 0.005f) {
+        mfg::setDlssgCustomTime(true, customInterpT);
+    } else {
+        mfg::setDlssgCustomTime(false, 0.5f);
+    }
+
     const uint64_t fId = ++dlssg_bridge::g_dlssg.frameIdSeq;
     LARGE_INTEGER nowQ{};
     QueryPerformanceCounter(&nowQ);
-    float dtMs = 16.67f;
+    double rawDtMs = 0.0;
+    float dtMs = 16.6667f;
     if (dlssg_bridge::g_dlssg.lastEvalQpc > 0 && dlssg_bridge::g_dlssg.qpcFreq.QuadPart > 0) {
-        double d = 1000.0 * double(nowQ.QuadPart - dlssg_bridge::g_dlssg.lastEvalQpc) / double(dlssg_bridge::g_dlssg.qpcFreq.QuadPart);
-        if (d > 1.0 && d < 250.0) {
-            dtMs = (float)d;
-            dlssg_bridge::g_dlssg.emaEvalDtMs = (dlssg_bridge::g_dlssg.emaEvalDtMs <= 0.1)
-                ? d
-                : (dlssg_bridge::g_dlssg.emaEvalDtMs * 0.85 + d * 0.15);
-            const float baseFps = (float)(1000.0 / dlssg_bridge::g_dlssg.emaEvalDtMs);
-            mfg::updateDlssgLiveFps(baseFps, baseFps * (float)targetMult);
+        rawDtMs = 1000.0 * double(nowQ.QuadPart - dlssg_bridge::g_dlssg.lastEvalQpc) / double(dlssg_bridge::g_dlssg.qpcFreq.QuadPart);
+        if (rawDtMs > 0.5 && rawDtMs <= 500.0) {
+            dtMs = (float)rawDtMs;
+            if (rawDtMs > 1.0 && rawDtMs < 250.0) {
+                dlssg_bridge::g_dlssg.emaEvalDtMs = (dlssg_bridge::g_dlssg.emaEvalDtMs <= 0.1)
+                    ? rawDtMs
+                    : (dlssg_bridge::g_dlssg.emaEvalDtMs * 0.85 + rawDtMs * 0.15);
+                const float baseFps = (float)(1000.0 / dlssg_bridge::g_dlssg.emaEvalDtMs);
+                mfg::updateDlssgLiveFps(baseFps, baseFps * (float)targetMult);
+            }
         }
     }
     dlssg_bridge::g_dlssg.lastEvalQpc = nowQ.QuadPart;
-
-    unsigned int rectX = 0u, rectY = 0u, rectW = dispW, rectH = dispH;
-    dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferSubrectBaseX", rectX, 0u);
-    dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferSubrectBaseY", rectY, 0u);
-    dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferSubrectWidth", rectW, dispW);
-    dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferSubrectHeight", rectH, dispH);
-    if (rectW == 0u || rectH == 0u) { rectX = 0u; rectY = 0u; rectW = dispW; rectH = dispH; }
+    if (dlssg_bridge::g_dlssg.historyLost || rawDtMs > 500.0) {
+        resetFlag = 1u;
+    }
 
     // 1. Configure FG (no SwapChain; NO_SWAPCHAIN_CONTEXT_NOTIFY = 1<<3; HUDLess in COPY_DEST state)
     dlssg_bridge::FfxConfigureFGDesc cfg{};
@@ -3123,46 +3630,72 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     cfg.frameGenerationEnabled = true;
     cfg.allowAsyncWorkloads = false;
     cfg.flags = (1u << 3); // FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY
-    if (hudless) cfg.HUDLessColor = dlssg_bridge::makeFfxRes(hudless, (1u << 5), false); // COPY_DEST
-    cfg.generationRect = { (int32_t)rectX, (int32_t)rectY, (int32_t)rectW, (int32_t)rectH };
+    if (effHudless) cfg.HUDLessColor = dlssg_bridge::makeFfxRes(effHudless, (1u << 5), false); // COPY_DEST
+    cfg.generationRect = { backbufferRect.x, backbufferRect.y, (int32_t)backbufferRect.width, (int32_t)backbufferRect.height };
     cfg.frameID = fId;
     ffxConfigure(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&cfg));
 
-    bool camBasisOk = false;
-    // 2. Dispatch Prepare V2 (depth & motion vectors in COPY_DEST state; FFX-swapped near/far for inverted depth!)
-    if (depth && mvecs) {
+    // 2. Dispatch Prepare: use PREPARE_V2 (0x0002000C) only when live camera vectors are verified;
+    //    otherwise dispatch PREPARE (0x00020004) without zeroed camera vectors so AMD MLFG never
+    //    misinterprets zero basis vectors or degrades camera reprojection!
+    float cPos[3] = {}, cUp[3] = {}, cRight[3] = {}, cFwd[3] = {};
+    float sPos[3] = {}, sUp[3] = {}, sRight[3] = {}, sFwd[3] = {};
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosX",   cPos[0],   0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosY",   cPos[1],   0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosZ",   cPos[2],   0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpX",    cUp[0],    0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpY",    cUp[1],    0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpZ",    cUp[2],    0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightX", cRight[0], 0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightY", cRight[1], 0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightZ", cRight[2], 0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdX",   cFwd[0],   0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdY",   cFwd[1],   0.0f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdZ",   cFwd[2],   0.0f);
+    const bool camBasisOk = dlssg_bridge::sanitizeFfxCameraBasis(
+        cPos, cUp, cRight, cFwd,
+        sPos, sUp, sRight, sFwd,
+        &dlssg_bridge::g_dlssg.camTracker);
+
+    if (camBasisOk) {
         dlssg_bridge::FfxDispatchPrepV2Desc prep{};
         prep.header.type = 0x0002000CULL; // FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2
         prep.frameID = fId;
         prep.commandList = InCmdList;
-        prep.renderSize = { rW, rH };
+        prep.renderSize = { renderRect.width, renderRect.height };
         prep.jitterOffset = { jitX, jitY };
-        prep.motionVectorScale = { mvScaleX, mvScaleY };
+        prep.motionVectorScale = { effMvScaleX, effMvScaleY };
         prep.frameTimeDelta = dtMs;
         prep.reset = (resetFlag != 0u);
-        prep.cameraNear = ffxCamNear;
-        prep.cameraFar  = ffxCamFar;
-        prep.cameraFovAngleVertical = camFov;
+        prep.cameraNear = frustum.nearPlane;
+        prep.cameraFar  = frustum.farPlane;
+        prep.cameraFovAngleVertical = frustum.verticalFov;
         prep.viewSpaceToMetersFactor = 1.0f;
-        prep.depth         = dlssg_bridge::makeFfxRes(depth, (1u << 5), true);  // COPY_DEST
-        prep.motionVectors = dlssg_bridge::makeFfxRes(mvecs, (1u << 5), false); // COPY_DEST
-        float cPos[3] = {}, cUp[3] = {}, cRight[3] = {}, cFwd[3] = {};
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosX",   cPos[0],   0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosY",   cPos[1],   0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosZ",   cPos[2],   0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpX",    cUp[0],    0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpY",    cUp[1],    0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpZ",    cUp[2],    0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightX", cRight[0], 0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightY", cRight[1], 0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightZ", cRight[2], 0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdX",   cFwd[0],   0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdY",   cFwd[1],   0.0f);
-        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdZ",   cFwd[2],   0.0f);
-        camBasisOk = dlssg_bridge::sanitizeFfxCameraBasis(
-            cPos, cUp, cRight, cFwd,
-            prep.cameraPosition, prep.cameraUp, prep.cameraRight, prep.cameraForward,
-            &dlssg_bridge::g_dlssg.camTracker);
+        prep.depth         = dlssg_bridge::makeFfxRes(effDepth, (1u << 5), true);  // COPY_DEST
+        prep.motionVectors = dlssg_bridge::makeFfxRes(effMvecs, (1u << 5), false); // COPY_DEST
+        for (int i = 0; i < 3; ++i) {
+            prep.cameraPosition[i] = sPos[i];
+            prep.cameraUp[i]       = sUp[i];
+            prep.cameraRight[i]    = sRight[i];
+            prep.cameraForward[i]  = sFwd[i];
+        }
+        ffxDispatch(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&prep));
+    } else {
+        dlssg_bridge::FfxDispatchPrepV1Desc prep{};
+        prep.header.type = 0x00020004ULL; // FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE
+        prep.frameID = fId;
+        prep.commandList = InCmdList;
+        prep.renderSize = { renderRect.width, renderRect.height };
+        prep.jitterOffset = { jitX, jitY };
+        prep.motionVectorScale = { effMvScaleX, effMvScaleY };
+        prep.frameTimeDelta = dtMs;
+        prep.reset = (resetFlag != 0u);
+        prep.cameraNear = frustum.nearPlane;
+        prep.cameraFar  = frustum.farPlane;
+        prep.cameraFovAngleVertical = frustum.verticalFov;
+        prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth         = dlssg_bridge::makeFfxRes(effDepth, (1u << 5), true);  // COPY_DEST
+        prep.motionVectors = dlssg_bridge::makeFfxRes(effMvecs, (1u << 5), false); // COPY_DEST
         ffxDispatch(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&prep));
     }
 
@@ -3170,7 +3703,10 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     ID3D12Resource* fgOutTarget = outHasUav
         ? output
         : dlssg_bridge::ensureG0ScratchLocked((uint32_t)outDesc.Width, (uint32_t)outDesc.Height, outDesc.Format);
-    if (!fgOutTarget) return dlssg_bridge::NGX_FAIL_PLATFORM_ERROR;
+    if (!fgOutTarget) {
+        finishFallbackPassthrough();
+        return dlssg_bridge::NGX_FAIL_PLATFORM_ERROR;
+    }
 
     dlssg_bridge::FfxDispatchFGDesc ddesc{};
     ddesc.header.type = 0x00020003ULL; // FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION
@@ -3179,11 +3715,16 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     ddesc.outputs[0]   = dlssg_bridge::makeFfxRes(fgOutTarget, outHasUav ? (1u << 1) : (1u << 0), false); // UNORDERED_ACCESS if UAV output, else COMMON scratch
     ddesc.numGeneratedFrames = 1u;
     ddesc.reset = (resetFlag != 0u);
-    ddesc.backbufferTransferFunction = (dispFmt == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 2u :
-                                       ((dispFmt == DXGI_FORMAT_R10G10B10A2_UNORM && hdrFlag) ? 1u : 0u);
-    ddesc.minMaxLuminance[0] = 0.0f;
-    ddesc.minMaxLuminance[1] = hdrFlag ? 1000.0f : 300.0f;
-    ddesc.generationRect = { (int32_t)rectX, (int32_t)rectY, (int32_t)rectW, (int32_t)rectH };
+    // Match OptiScaler Nvngx_FFX: !hdr -> SRGB (0), hdr && FP16 -> scRGB (2), hdr && other -> PQ (1)
+    if (hdrFlag == 0u) {
+        ddesc.backbufferTransferFunction = 0u;
+        ddesc.minMaxLuminance[0] = 0.0001f;
+        ddesc.minMaxLuminance[1] = 1000.0f;
+    } else {
+        ddesc.backbufferTransferFunction = (bbGrp == 1) ? 2u : 1u;
+        dlssg_bridge::queryHdrLuminanceRangeLocked(dlssg_bridge::g_dlssg.device, ddesc.minMaxLuminance[0], ddesc.minMaxLuminance[1]);
+    }
+    ddesc.generationRect = { backbufferRect.x, backbufferRect.y, (int32_t)backbufferRect.width, (int32_t)backbufferRect.height };
     ddesc.frameID = fId;
 
     ffxReturnCode_t drc = ffxDispatch(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&ddesc));
@@ -3192,19 +3733,25 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         if (s_dlssgFailLogCount < 8) {
             ++s_dlssgFailLogCount;
             logMsg("[RDNA-MLFG] DLSSG-BRIDGE: ffxDispatch failed rc=%u (disp=%ux%u fmt=%u->ffx=%u outFmt=%u uav=%d depth=%p mv=%p hudless=%p mult=%dx)\n",
-                   (unsigned)drc, dispW, dispH, (unsigned)dispFmt, dlssg_bridge::dxgiToFfxFormat(dispFmt),
-                   (unsigned)outDesc.Format, outHasUav ? 1 : 0, depth, mvecs, hudless, targetMult);
+                   (unsigned)drc, dispW, dispH, (unsigned)dispFmt, bbFfxFmt,
+                   (unsigned)outDesc.Format, outHasUav ? 1 : 0, effDepth, effMvecs, effHudless, targetMult);
         }
+        finishFallbackPassthrough();
         return dlssg_bridge::NGX_FAIL_PLATFORM_ERROR;
     }
+    dlssg_bridge::g_dlssg.historyLost = false;
     if (fId == 1ULL) {
-        logMsg("[RDNA-MLFG] DLSSG-BRIDGE: First EvaluateFeature OK (disp=%ux%u fmt=%u->ffx=%u outFmt=%u uav=%d depthFmt=%u mvFmt=%u hudless=%d mult=%dx near=%.4g far=%.4g inv=%u inf=%u cam=%d)\n",
-               dispW, dispH, (unsigned)dispFmt, dlssg_bridge::dxgiToFfxFormat(dispFmt),
+        logMsg("[RDNA-MLFG] DLSSG-BRIDGE: First EvaluateFeature OK (disp=%ux%u fmt=%u->ffx=%u outFmt=%u uav=%d depthFmt=%u mvFmt=%u hudless=%d mult=%dx near=%.4g far=%.4g fov=%.3f inv=%u inf=%u mat=%d cam=%d conv=%d dist=%d tf=%u)\n",
+               dispW, dispH, (unsigned)dispFmt, bbFfxFmt,
                (unsigned)outDesc.Format, outHasUav ? 1 : 0,
-               depth ? (unsigned)depth->GetDesc().Format : 0u,
-               mvecs ? (unsigned)mvecs->GetDesc().Format : 0u,
-               hudless ? 1 : 0, targetMult,
-               ffxCamNear, ffxCamFar, depthInv ? 1u : 0u, infDepth ? 1u : 0u, camBasisOk ? 1 : 0);
+               effDepth ? (unsigned)effDepth->GetDesc().Format : 0u,
+               effMvecs ? (unsigned)effMvecs->GetDesc().Format : 0u,
+               effHudless ? 1 : 0, targetMult,
+               frustum.nearPlane, frustum.farPlane, frustum.verticalFov,
+               effDepthInv ? 1u : 0u, effInfDepth ? 1u : 0u,
+               frustum.fromMatrix ? 1 : 0, camBasisOk ? 1 : 0,
+               convertedAnyInput ? 1 : 0, distField ? 1 : 0,
+               ddesc.backbufferTransferFunction);
     }
 
     if (!outHasUav) {
@@ -3224,16 +3771,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     }
 
     // Streamline & DLSSG-via-Nvngx supply DLSSG.OutputReal and expect the real backbuffer copied into it!
-    if (outputReal && outputReal != backbuffer) {
-        const D3D12_RESOURCE_DESC realDesc = outputReal->GetDesc();
-        const D3D12_RESOURCE_STATES realState = (realDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-            ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-            : D3D12_RESOURCE_STATE_COMMON;
-        dlssg_bridge::safeCopyTexture(
-            InCmdList,
-            outputReal, realState, realState,
-            backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
+    copyRealOutputIfNeeded();
 
     dlssg_bridge::g_dlssg.lastFrameId = frameIdUI;
     dlssg_bridge::g_dlssg.lastMult = (uint32_t)targetMult;
@@ -3266,6 +3804,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
             {
                 std::lock_guard<std::mutex> lk(dlssg_bridge::g_dlssg.mtx);
                 dlssgDestroyFfxCtxLocked();
+                dlssg_bridge::releaseRegionConvertLocked();
                 if (dlssg_bridge::g_dlssg.device) {
                     dlssg_bridge::g_dlssg.device->Release();
                     dlssg_bridge::g_dlssg.device = nullptr;
@@ -3274,6 +3813,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
                 dlssg_bridge::g_dlssg.initialized = false;
             }
             if (g_zeroTouchMode) zero_touch::uninstall();
+            intel_xmx::shutdownHandoff();
             mfg::shutdownNoExcuseQC();
             mfg::uninstallDirectDxgiFactoryHook();
             mfg::OverlayInputBlocker::instance().detachAll();

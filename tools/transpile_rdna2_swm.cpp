@@ -13,6 +13,8 @@
 #include <queue>
 #include <functional>
 
+namespace {
+
 static const uint32_t SCRATCH_FP16_BASE = 58397248u;
 static const uint32_t INIT_FP8_START    = 10385664u;
 static const uint32_t INIT_FP16_BASE    = 10657152u;
@@ -1065,6 +1067,8 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
     }
     return true;
 }
+
+} // namespace
 
 int main(int argc, char** argv) {
     if (argc < 3) {

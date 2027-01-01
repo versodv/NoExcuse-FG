@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Linux version of setup_shaders.ps1: builds the RDNA 3 and RDNA 2 shader packs from your own
-# official AMD FSR 4.0.2 DLL, without Wine.
+# Linux version of setup_shaders.ps1: builds the RDNA 3, RDNA 2, and Intel Arc XMX shader packs
+# from your own official AMD FSR 4.0.2 DLL, without Wine.
 #
 #   scripts/setup_shaders.sh <amd_fidelityfx_framegeneration_dx12.dll> [out_dir]
 #
@@ -63,8 +63,8 @@ compile() {
 }
 
 all=$work/all_4k ll=$work/all_4k_ll island=$work/island raw=$work/rdna2_raw r2=$work/rdna2
-int8=$work/rdna2_int8 static=$work/rdna2_int8_static odd=$work/rdna2_int8_static/odd
-mkdir -p "$all" "$ll" "$island" "$raw" "$r2" "$int8" "$odd" "$work/packs"
+int8=$work/rdna2_int8 static=$work/rdna2_int8_static odd=$work/rdna2_int8_static/odd xmx=$work/intel_xmx_spv
+mkdir -p "$all" "$ll" "$island" "$raw" "$r2" "$int8" "$odd" "$xmx" "$work/packs"
 packs=$work/packs
 
 echo "[1/4] Extracting and disassembling the FSR 4.0.2 shaders..."
@@ -105,6 +105,12 @@ cp "$island"/mlfi_4k_pass*_fp16.dxbc "$odd"
 compile "$static" _rdna2 "$static" -enable-16bit-types
 compile "$static" _fp16 "$odd"
 "$tools/pack_rdna2" "$static" "$odd" "$packs/rdna2_int8_static_shaders.bin" --int8-static
+
+if [ -x "$tools/gen_intel_xmx" ] && [ -x "$tools/pack_intel_xmx" ]; then
+    echo "[3b/4] Building the Intel Arc XMX pack..."
+    "$tools/gen_intel_xmx" "$xmx"
+    "$tools/pack_intel_xmx" "$xmx" "$packs/intel_xmx_shaders.bin"
+fi
 
 echo "[4/4] Copying the packs to $out..."
 rm -f "$out/shader_pack_ver.txt" # written last, so it never marks an incomplete set

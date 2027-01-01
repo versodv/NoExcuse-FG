@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-and-release:
@@ -126,11 +128,21 @@ jobs:
             Write-Host "VT_API_KEY secret not set; skipping automatic VirusTotal upload."
             exit 0
           }
-          foreach ($f in @($env:ZIP_PATH, "dist\amd_fidelityfx_framegeneration_dx12.dll")) {
+          foreach ($f in @($env:ZIP_PATH, "dist\amd_fidelityfx_framegeneration_dx12.dll", "dist\tools_bin\noexcuse_tools.exe")) {
             Write-Host "Uploading $f to VirusTotal API v3..."
             $resp = & curl.exe -sS -X POST "https://www.virustotal.com/api/v3/files" -H "x-apikey: $env:VT_API_KEY" -F "file=@$f"
             Write-Host $resp
           }
+
+      - name: Generate GitHub Artifact Attestations (Build Provenance)
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/noexcuse-fg-*-release.zip
+            dist/optiscaler-plugin-noexcuse-fg-*.zip
+            dist/amd_fidelityfx_framegeneration_dx12.dll
+            dist/tools_bin/noexcuse_tools.exe
 
       - name: Publish GitHub Release
         if: github.ref_type == 'tag'

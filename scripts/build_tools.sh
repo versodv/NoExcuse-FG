@@ -9,7 +9,8 @@ mkdir -p "$out"
 
 # Same list as $runtimeSetupTools in build.ps1.
 for tool in extract_4k_shaders transpile_fp8_island gen_rdna3_fasternet pack_island \
-    transpile_rdna2_swm patch_rdna2_fast_swm gen_rdna2_conv gen_rdna2_fasternet pack_rdna2; do
+    transpile_rdna2_swm patch_rdna2_fast_swm gen_rdna2_conv gen_rdna2_fasternet pack_rdna2 \
+    gen_intel_xmx pack_intel_xmx; do
     # shellcheck disable=SC2086 # LDFLAGS may hold several flags
     "${CXX:-g++}" -O2 -std=c++17 "$root/tools/$tool.cpp" ${LDFLAGS:-} -o "$out/$tool" &
     pids+=($!)

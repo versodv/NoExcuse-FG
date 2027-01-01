@@ -171,11 +171,11 @@ static bool mockSliderInt(const char* label, int32_t* value, int32_t minV, int32
     g_optiHost.sliderIntCalls++;
     if (!label || !value || !g_optiHost.simulateEdits) return false;
     if (strstr(label, "Target Output FPS")) {
-        *value = std::clamp(180, minV, maxV);
+        *value = std::clamp(200, minV, maxV);
         return true;
     }
     if (strstr(label, "Manual VRR Hz")) {
-        *value = std::clamp(144, minV, maxV);
+        *value = std::clamp(165, minV, maxV);
         return true;
     }
     return false;
@@ -360,9 +360,9 @@ static bool runFazATest(HMODULE hDll) {
     bool pass2Ok = true;
     pass2Ok &= checkCond(g_optiHost.setIntCalls >= 4 &&
                          g_optiHost.ints["FgMode"] == 0 &&
-                         g_optiHost.ints["DfgTargetFps"] == 180 &&
+                         g_optiHost.ints["DfgTargetFps"] == 200 &&
                          g_optiHost.ints["VrrMode"] == 0 &&
-                         g_optiHost.ints["ManualVrrHz"] == 144,
+                         g_optiHost.ints["ManualVrrHz"] == 165,
                          "FazA.DrawPass2.SetIntAndSliders");
     pass2Ok &= checkCond(g_optiHost.setBoolCalls >= 4 &&
                          g_optiHost.bools["DfgAuto"] == false &&
@@ -1360,6 +1360,151 @@ int main() {
                       stReal.avgG > 160.0 && stReal.avgR < 80.0 &&
                       SUCCEEDED(gpu.dev->GetDeviceRemovedReason()),
                       "FazB.B7c.StreamlineOutputReal+InfDepth+IncompatHudless", slMsg);
+        }
+
+        // ---- B7d: CameraViewToClip projection matrix frustum extraction & finite near/far normalization ----
+        {
+            // Build row-vector RH reversed-Z infinite perspective matrix (vFov=60 deg, aspect=16/9, near=0.25)
+            const float vFovRad = 60.0f * 0.017453292519943295f;
+            const float yScale  = 1.0f / std::tan(vFovRad * 0.5f);
+            const float xScale  = yScale / (16.0f / 9.0f);
+            float projRevInf[4][4] = {
+                { xScale, 0.0f,   0.0f, 0.0f  },
+                { 0.0f,   yScale, 0.0f, 0.0f  },
+                { 0.0f,   0.0f,   0.0f, -1.0f },
+                { 0.0f,   0.0f,   0.25f, 0.0f }
+            };
+            MockNgxParam pMat;
+            pMat.vtbl->SetUI(&pMat, "DLSSG.OrthoProjection", 0u);
+            pMat.vtbl->SetPtr(&pMat, "DLSSG.CameraViewToClip", projRevInf);
+            // Deliberately pass bogus separate Near/Far/FOV to confirm matrix takes precedence
+            pMat.vtbl->SetF(&pMat, "DLSSG.CameraNear", 5.0f);
+            pMat.vtbl->SetF(&pMat, "DLSSG.CameraFar", 50.0f);
+            pMat.vtbl->SetF(&pMat, "DLSSG.CameraFOV", 120.0f);
+            CameraFrustum frMat = resolveFfxFrustum(&pMat, false);
+            const bool matOk = frMat.fromMatrix && frMat.inverted && frMat.infinite &&
+                               std::fabs(frMat.nearPlane - 0.25f) < 1e-4f &&
+                               std::fabs(frMat.farPlane - 1.25f) < 1e-4f &&
+                               std::fabs(frMat.verticalFov - vFovRad) < 1e-3f;
+
+            // Identity matrix must be rejected -> fallback to separate values
+            float projIdent[4][4] = {
+                { 1,0,0,0 }, { 0,1,0,0 }, { 0,0,1,0 }, { 0,0,0,1 }
+            };
+            MockNgxParam pFb;
+            pFb.vtbl->SetPtr(&pFb, "DLSSG.CameraViewToClip", projIdent);
+            pFb.vtbl->SetF(&pFb, "DLSSG.CameraNear", 0.2f);
+            pFb.vtbl->SetF(&pFb, "DLSSG.CameraFar", 0.0f); // infinite
+            pFb.vtbl->SetF(&pFb, "DLSSG.CameraFOV", 90.0f);
+            CameraFrustum frFb = resolveFfxFrustum(&pFb, true);
+            const bool fbOk = !frFb.fromMatrix && frFb.inverted && frFb.infinite &&
+                              std::fabs(frFb.nearPlane - 0.2f) < 1e-4f &&
+                              std::fabs(frFb.farPlane - 1.2f) < 1e-4f &&
+                              std::fabs(frFb.verticalFov - 1.5707963f) < 1e-3f;
+
+            char frMsg[160];
+            snprintf(frMsg, sizeof(frMsg), "mat(near=%.2f,far=%.2f,fov=%.3f,inv=%d,inf=%d) fb(near=%.2f,far=%.2f,inf=%d)",
+                     frMat.nearPlane, frMat.farPlane, frMat.verticalFov, frMat.inverted ? 1 : 0, frMat.infinite ? 1 : 0,
+                     frFb.nearPlane, frFb.farPlane, frFb.infinite ? 1 : 0);
+            checkCond(matOk && fbOk, "FazB.B7d.FrustumMatrixExtractionAndInfinitePlanes", frMsg);
+        }
+
+        // ---- B7e: Real GPU RegionConvert (non-zero Depth/MV subrects, mismatched MV size, SRGB/R11G11B10 HUDLess, DistortionField) ----
+        {
+            ID3D12Resource* texHudR11 = gpu.createTex2D(DISP_W, DISP_H, DXGI_FORMAT_R11G11B10_FLOAT,
+                                                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            ID3D12Resource* texDist   = gpu.createTex2D(320, 180, DXGI_FORMAT_R16G16_FLOAT,
+                                                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            bool okConv = (texHudR11 && texDist);
+            if (okConv) {
+                std::vector<uint32_t> distZero(320 * 180, 0u);
+                okConv &= gpu.uploadTexture(texDist, D3D12_RESOURCE_STATE_COPY_DEST, distZero.data(), 320 * 4);
+                std::vector<uint32_t> hudZero(DISP_W * DISP_H, 0u);
+                okConv &= gpu.uploadTexture(texHudR11, D3D12_RESOURCE_STATE_COPY_DEST, hudZero.data(), DISP_W * 4);
+            }
+            PixelStats stSub{};
+            for (int f = 1; f <= 3 && okConv; ++f) {
+                okConv &= uploadDispInputs(120 + f, 80, 140, 210, 200, 180, 90, false, false);
+                const UINT fid = frameSeq++;
+                // Non-zero subrect offset on Depth (32,16,640x360) + mismatched MVecs subrect (16,8,320x180) + R11G11B10 HUDLess + DistortionField
+                setupCommonNgxEvalParams(&mockParam, texBackbuffer, texOutUav, texDepthDisp, texMvDisp, texHudR11,
+                                         DISP_W, DISP_H, 640, 360, 1u, 1u, fid, (f == 1) ? 1u : 0u);
+                ngxSetUI(&mockParam, "DLSSG.DepthSubrectBaseX", 32u);
+                ngxSetUI(&mockParam, "DLSSG.DepthSubrectBaseY", 16u);
+                ngxSetUI(&mockParam, "DLSSG.DepthSubrectWidth", 640u);
+                ngxSetUI(&mockParam, "DLSSG.DepthSubrectHeight", 360u);
+                ngxSetUI(&mockParam, "DLSSG.MVecsSubrectBaseX", 16u);
+                ngxSetUI(&mockParam, "DLSSG.MVecsSubrectBaseY", 8u);
+                ngxSetUI(&mockParam, "DLSSG.MVecsSubrectWidth", 320u);
+                ngxSetUI(&mockParam, "DLSSG.MVecsSubrectHeight", 180u);
+                mockParam.vtbl->SetD3D12(&mockParam, "DLSSG.BidirectionalDistortionField", texDist);
+                okConv &= evalOnce(&mockParam, texOutUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                   true, (f == 3), &stSub);
+            }
+            if (texDist)   texDist->Release();
+            if (texHudR11) texHudR11->Release();
+            char cMsg[160];
+            snprintf(cMsg, sizeof(cMsg), "subrect_dist_nz=%llu/%llu devRem=0x%08lX",
+                     (unsigned long long)stSub.nonZeroPixels, (unsigned long long)stSub.totalPixels,
+                     gpu.dev->GetDeviceRemovedReason());
+            checkCond(okConv && stSub.nonZeroPixels > (stSub.totalPixels / 2) &&
+                      SUCCEEDED(gpu.dev->GetDeviceRemovedReason()),
+                      "FazB.B7e.Subrect+MismatchedMV+R11Hudless+DistortionField", cMsg);
+        }
+
+        // ---- B7f: EnableInterp=0, Missing Depth/MVs (no stale extraRing leak), and FlipMeter InterpolationTime ----
+        {
+            // First populate 4x extraRing with bright red scene
+            bool okState = true;
+            for (int f = 1; f <= 2 && okState; ++f) {
+                okState &= uploadDispInputs(140 + f, 230, 20, 20, 240, 30, 30, false, false);
+                const UINT fid = frameSeq++;
+                for (UINT idx = 1; idx <= 3; ++idx) {
+                    setupCommonNgxEvalParams(&mockParam, texBackbuffer, texOutUav, texDepthDisp, texMvDisp, nullptr,
+                                             DISP_W, DISP_H, DISP_W, DISP_H, 3u, idx, fid, (f == 1) ? 1u : 0u);
+                    okState &= evalOnce(&mockParam, texOutUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, false, false, nullptr);
+                }
+            }
+            // Now send EnableInterp=0 with bright BLUE backbuffer -> index 1 AND index 2 must both be BLUE (no red leak!)
+            okState &= uploadDispInputs(145, 20, 30, 235, 20, 30, 235, false, false);
+            PixelStats stDis1{}, stDis2{};
+            const UINT fidDis = frameSeq++;
+            setupCommonNgxEvalParams(&mockParam, texBackbuffer, texOutUav, texDepthDisp, texMvDisp, nullptr,
+                                     DISP_W, DISP_H, DISP_W, DISP_H, 3u, 1u, fidDis, 0u);
+            ngxSetUI(&mockParam, "DLSSG.EnableInterp", 0u);
+            okState &= evalOnce(&mockParam, texOutUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true, true, &stDis1);
+            ngxSetUI(&mockParam, "DLSSG.MultiFrameIndex", 2u);
+            okState &= evalOnce(&mockParam, texOutUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true, true, &stDis2);
+
+            // Now send Depth=nullptr with bright GREEN backbuffer -> must return NGX_SUCCESS & output GREEN
+            okState &= uploadDispInputs(146, 20, 220, 30, 20, 220, 30, false, false);
+            PixelStats stNoDepth{};
+            setupCommonNgxEvalParams(&mockParam, texBackbuffer, texOutUav, nullptr, texMvDisp, nullptr,
+                                     DISP_W, DISP_H, DISP_W, DISP_H, 1u, 1u, frameSeq++, 0u);
+            okState &= evalOnce(&mockParam, texOutUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true, true, &stNoDepth);
+
+            // Resume with valid inputs + FlipMeter constant-rate FrameInterpolation.InterpolationTime = 0.30
+            PixelStats stCustomT{};
+            for (int f = 1; f <= 2 && okState; ++f) {
+                okState &= uploadDispInputs(150 + f, 180, 150, 90, 220, 190, 120, false, false);
+                setupCommonNgxEvalParams(&mockParam, texBackbuffer, texOutUav, texDepthDisp, texMvDisp, nullptr,
+                                         DISP_W, DISP_H, DISP_W, DISP_H, 1u, 1u, frameSeq++, 0u);
+                mockParam.vtbl->SetF(&mockParam, "FrameInterpolation.InterpolationTime", 0.30f);
+                okState &= evalOnce(&mockParam, texOutUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true, (f == 2), &stCustomT);
+            }
+
+            const bool disOk = (stDis1.avgB > 180.0 && stDis1.avgR < 60.0 && stDis2.avgB > 180.0 && stDis2.avgR < 60.0);
+            const bool noDepthOk = (stNoDepth.avgG > 170.0 && stNoDepth.avgR < 60.0);
+            const bool customTOk = (stCustomT.nonZeroPixels > (stCustomT.totalPixels / 2));
+            char stMsg[192];
+            snprintf(stMsg, sizeof(stMsg), "dis2_rgb=(%.0f,%.0f,%.0f) noDepth_rgb=(%.0f,%.0f,%.0f) customT_nz=%llu devRem=0x%08lX",
+                     stDis2.avgR, stDis2.avgG, stDis2.avgB,
+                     stNoDepth.avgR, stNoDepth.avgG, stNoDepth.avgB,
+                     (unsigned long long)stCustomT.nonZeroPixels,
+                     gpu.dev->GetDeviceRemovedReason());
+            checkCond(okState && disOk && noDepthOk && customTOk &&
+                      SUCCEEDED(gpu.dev->GetDeviceRemovedReason()),
+                      "FazB.B7f.EnableInterp0+MissingDepth+FlipMeterCustomT", stMsg);
         }
 
         // ---- B8: ReleaseFeature -> Shutdown1 -> 4-arg Init/Shutdown -> FreeLibrary (DLL_PROCESS_DETACH) ----

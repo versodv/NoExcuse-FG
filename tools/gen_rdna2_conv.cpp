@@ -9,6 +9,8 @@
 #include <vector>
 #include "../src/rdna2_int8_layout.h"
 
+namespace {
+
 static uint32_t initFp16Off(uint32_t origOff) {
     return 10657152u + 2u * (origOff - 10385664u);
 }
@@ -3496,6 +3498,8 @@ static std::string gen145_static(const rdna2_int8::ArenaLayout& arena) {
     os << "}\n";
     return os.str();
 }
+
+} // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {

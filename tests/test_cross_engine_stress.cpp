@@ -30,6 +30,8 @@
 #include "noexcuse_qc.h"
 #include "mfg_pass190_shaders.h"
 #include "dlssg_bridge.h"
+#include "optiscaler_plugin.h"
+#include "fsr31_mfg.h"
 
 struct FfxCreateSCForHwnd {
     ffxCreateContextDescHeader       header;
@@ -7053,6 +7055,754 @@ static int case_diablo4_static_camera_vfx_projectile_and_cursor_3x() {
     return (SUCCEEDED(devRem) && vfxOk && curOk && flow3dOk) ? 0 : 52;
 }
 
+// =========================================================================
+// CASE 53: Intel Arc XMX (ForceVulkanXMX=1) DX12<->Vulkan Timeline Handoff
+//          Verifies 31-pass FP8 island [156..186] in 1 Vulkan CoopMat CB,
+//          75% Neural Scale, 4X MFG, and mid-stream reset with zero GPU hang.
+// =========================================================================
+static int case_intel_xmx_vulkan_handoff_4x_and_reset() {
+    writeIni("[Settings]\nFrameGenMode=4\nAutoVrrCap=2\nForceVulkanXMX=1\nNeuralScale=75\n");
+    const uint32_t W = 1920, H = 1080;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    g_capturedOut0 = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    std::vector<uint8_t> bb(W * H * 4, 175);
+    bool presentFailed = false;
+    for (int f = 1; f <= 16; ++f) {
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        if (f == 13) { g_cbForceReset = false; g_captureNextNonResetOut0 = true; }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = true;
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, f, W, H, d, mv, W, H, (f == 1 || f == 9));
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(8);
+    }
+    env.waitQueue(env.cq);
+    bool nonBlack = false;
+    if (!g_captureNextNonResetOut0) {
+        auto rb = env.readbackTex(g_capturedOut0, D3D12_RESOURCE_STATE_COPY_SOURCE, 4);
+        size_t o = ((size_t)(H / 2) * W + (W / 2)) * 4;
+        nonBlack = (rb[o+0] > 40 && rb[o+1] > 40 && rb[o+2] > 40);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_capturedOut0->Release(); g_capturedOut0 = nullptr;
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    if (log.find("ForceVulkanXMX=1 requested but Vulkan CoopMat probe failed") != std::string::npos) {
+        printf("[CASE53 intel_xmx_vulkan_handoff_4x_and_reset] SKIP (Vulkan CoopMat unavailable on host GPU) devRem=0x%08lX\n",
+               (unsigned long)devRem);
+        return (presentFailed || FAILED(devRem)) ? 53 : 0;
+    }
+    const bool hasBridge  = (log.find("INTEL-XMX: Vulkan bridge READY") != std::string::npos);
+    const bool hasHandoff = (log.find("INTEL-XMX: First DX12<->Vulkan timeline handoff ACTIVE (31 passes in 1 Vulkan CB") != std::string::npos);
+    const bool hasLabel   = (log.find("Backend=INTEL ARC [XMX-SCALE75]") != std::string::npos);
+    printf("[CASE53 intel_xmx_vulkan_handoff_4x_and_reset] bridge=%d handoff31=%d label75=%d captured=%d nonBlack=%d devRem=0x%08lX\n",
+           hasBridge ? 1 : 0, hasHandoff ? 1 : 0, hasLabel ? 1 : 0,
+           !g_captureNextNonResetOut0 ? 1 : 0, nonBlack ? 1 : 0, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || !nonBlack || !hasBridge || !hasHandoff || !hasLabel) ? 53 : 0;
+}
+
+// =========================================================================
+// CASE 54: OptiScaler v10+ AntiLag2::deinit UAF & SaveSettings Spam Guard
+//   1) Proves OptiPlugin drawTab emits ZERO SaveSettings/INI writes when idle,
+//      when a widget returns true without changing its value, or mid-slider drag,
+//      and writes exactly once on ItemDeactivatedAfterEdit and on Save Settings click.
+//   2) Proves non-native (OptiScaler-hooked) AL2 PrivateData is NEVER cached or
+//      vtable-patched by NoExcuse-QC, and freeing its backing memory page
+//      (VirtualFree -> simulating AntiLag2::deinit -> LatencyFleX switch) +
+//      toggling FG OFF->ON causes zero Access Violation (0xC0000005).
+// =========================================================================
+static std::atomic<int> g_c54FakeAl2Calls{0};
+static HRESULT STDMETHODCALLTYPE c54FakeAl2Update(void*, void*) {
+    g_c54FakeAl2Calls.fetch_add(1, std::memory_order_relaxed);
+    return S_OK;
+}
+struct C54MockOptiState {
+    OptiDrawTabFn drawFn = nullptr;
+    void* drawUser = nullptr;
+    int saveCalls = 0;
+    int phase = 0; // 0=idle, 1=buggyNoopCombo, 2=sliderDrag, 3=sliderRelease, 4=clickSave
+    int dragVal = 60;
+    bool lastWasBaseCap = false;
+};
+static C54MockOptiState g_c54Opti{};
+static bool c54RegisterTab(OptiPlugin*, const char*, const char*, OptiDrawTabFn draw, void* user) {
+    g_c54Opti.drawFn = draw; g_c54Opti.drawUser = user; return true;
+}
+static void c54NoopStr(const char*) {}
+static void c54NoopVoid(void) {}
+static void c54NoopBool(bool) {}
+static void c54NoopCol(float, float, float, float, const char*) {}
+static bool c54IsMenuOpen(void) { return true; }
+static bool c54ItemDeactivated(void) {
+    return (g_c54Opti.phase == 3 && g_c54Opti.lastWasBaseCap);
+}
+static bool c54Button(const char* label) {
+    g_c54Opti.lastWasBaseCap = false;
+    return (g_c54Opti.phase == 4 && label && strstr(label, "Save Settings") != nullptr);
+}
+static bool c54Checkbox(const char*, bool*) {
+    g_c54Opti.lastWasBaseCap = false;
+    return (g_c54Opti.phase == 1); // returns true WITHOUT changing *value
+}
+static bool c54SliderInt(const char* label, int32_t* val, int32_t, int32_t, const char*) {
+    const bool isBase = (label && strstr(label, "Base FPS Cap") != nullptr);
+    g_c54Opti.lastWasBaseCap = isBase;
+    if (isBase && g_c54Opti.phase == 2 && val) {
+        g_c54Opti.dragVal += 5;
+        *val = g_c54Opti.dragVal;
+        return true;
+    }
+    return false;
+}
+static bool c54Combo(const char*, int32_t*, const char* const*, int32_t, const bool*) {
+    g_c54Opti.lastWasBaseCap = false;
+    return (g_c54Opti.phase == 1); // returns true WITHOUT changing *current
+}
+static bool c54GetBool(OptiPlugin*, const char*, bool def) { return def; }
+static int32_t c54GetInt(OptiPlugin*, const char*, int32_t def) { return def; }
+static void c54SetBool(OptiPlugin*, const char*, bool) {}
+static void c54SetInt(OptiPlugin*, const char*, int32_t) {}
+static bool c54SaveSettings(OptiPlugin*) { g_c54Opti.saveCalls++; return true; }
+static void c54Log(OptiPlugin*, OptiLogLevel, const char*) {}
+static bool c54RegProvider(OptiPlugin*, const char*, OptiProviderKind, OptiGetProcFn, void*) { return true; }
+
+static int case_optiscaler_al2_uaf_and_savesettings_spam() {
+    writeIni("[Settings]\nFrameGenMode=4\nAutoVrrCap=2\nQueueCut=Auto\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    auto pOptiInit = (PFN_OptiPluginInit)GetProcAddress(g_api.h, "OptiPluginInit");
+    if (!pOptiInit) { printf("[CASE54] OptiPluginInit export missing!\n"); return 54; }
+
+    g_c54Opti = {};
+    OptiPluginApi api{};
+    api.size = sizeof(OptiPluginApi);
+    api.version = OPTI_PLUGIN_API_VERSION;
+    api.RegisterTab = c54RegisterTab;
+    api.Section = c54NoopStr;
+    api.Separator = c54NoopVoid;
+    api.SameLine = c54NoopVoid;
+    api.Spacing = c54NoopVoid;
+    api.Disabled = c54NoopBool;
+    api.ItemTooltip = c54NoopStr;
+    api.ItemDeactivatedAfterEdit = c54ItemDeactivated;
+    api.Text = c54NoopStr;
+    api.TextDisabled = c54NoopStr;
+    api.TextColored = c54NoopCol;
+    api.Button = c54Button;
+    api.Checkbox = c54Checkbox;
+    api.SliderInt = c54SliderInt;
+    api.Combo = c54Combo;
+    api.IsMenuOpen = c54IsMenuOpen;
+    api.GetBool = c54GetBool;
+    api.GetInt = c54GetInt;
+    api.SetBool = c54SetBool;
+    api.SetInt = c54SetInt;
+    api.SaveSettings = c54SaveSettings;
+    api.Log = c54Log;
+    api.RegisterProvider = c54RegProvider;
+
+    OptiPlugin* fakePlugin = reinterpret_cast<OptiPlugin*>(0x12345678);
+    if (!pOptiInit(&api, fakePlugin) || !g_c54Opti.drawFn) {
+        printf("[CASE54] OptiPluginInit failed!\n");
+        return 54;
+    }
+
+    // 1) SaveSettings spam guard checks
+    g_c54Opti.phase = 0;
+    for (int i = 0; i < 60; ++i) g_c54Opti.drawFn(g_c54Opti.drawUser);
+    const int savesAfterIdle = g_c54Opti.saveCalls;
+
+    g_c54Opti.phase = 1; // buggy widget returning true with no value change
+    for (int i = 0; i < 10; ++i) g_c54Opti.drawFn(g_c54Opti.drawUser);
+    const int savesAfterNoop = g_c54Opti.saveCalls;
+
+    g_c54Opti.phase = 2; // slider drag (ItemDeactivatedAfterEdit = false)
+    for (int i = 0; i < 5; ++i) g_c54Opti.drawFn(g_c54Opti.drawUser);
+    const int savesDuringDrag = g_c54Opti.saveCalls;
+
+    g_c54Opti.phase = 3; // slider released (ItemDeactivatedAfterEdit = true)
+    g_c54Opti.drawFn(g_c54Opti.drawUser);
+    const int savesAfterRelease = g_c54Opti.saveCalls;
+
+    g_c54Opti.phase = 4; // explicit Save Settings button click
+    g_c54Opti.drawFn(g_c54Opti.drawUser);
+    const int savesAfterClick = g_c54Opti.saveCalls;
+
+    // 2) Non-native AL2 deinit UAF guard check
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    std::vector<uint8_t> bb(W * H * 4, 150);
+
+    // Allocate fake non-native AL2 object & context on its own VirtualAlloc page so VirtualFree triggers instant AV on any UAF
+    struct FakeAl2Page {
+        void* vt[8];
+        void* objVtPtr;
+        void* ctxExtPtr;
+    };
+    auto* page = (FakeAl2Page*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    memset(page, 0, sizeof(FakeAl2Page));
+    page->vt[3] = reinterpret_cast<void*>(&c54FakeAl2Update);
+    page->objVtPtr = page->vt;
+    page->ctxExtPtr = &page->objVtPtr;
+
+    static const GUID kAl2Guid = { 0x5083AE5B, 0x8070, 0x4FCA, { 0x8E, 0xE5, 0x35, 0x82, 0xDD, 0x36, 0x7D, 0x13 } };
+    struct Al2Pd { void* pCtx; uint8_t enabled; uint8_t pad[7]; };
+    Al2Pd pd{}; pd.pCtx = &page->ctxExtPtr; pd.enabled = 1;
+    ffxSC->SetPrivateData(kAl2Guid, sizeof(pd), &pd);
+    g_c54FakeAl2Calls.store(0, std::memory_order_relaxed);
+
+    bool presentFailed = false;
+    bool vtUnpatched = true;
+    for (int f = 1; f <= 18; ++f) {
+        if (f == 9) {
+            // Verify NoExcuse-QC NEVER patched vt[3] of the non-native proxy before freeing it!
+            vtUnpatched = (page->vt[3] == reinterpret_cast<void*>(&c54FakeAl2Update));
+            // Simulate OptiScaler AntiLag2::deinit -> LatencyFleX switch: clear PrivateData & unmap page!
+            Al2Pd offPd{}; offPd.pCtx = nullptr; offPd.enabled = 0;
+            ffxSC->SetPrivateData(kAl2Guid, sizeof(offPd), &offPd);
+            VirtualFree(page, 0, MEM_RELEASE);
+            page = nullptr;
+        }
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+        const bool fgOn = !(f >= 9 && f <= 11); // FG OFF for 3 frames then FG ON
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb; cfg.frameGenerationEnabled = fgOn;
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        if (fgOn) dispatchPrep(env, f, W, H, d, mv, W, H, (f == 1 || f == 12));
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(8);
+    }
+    env.waitQueue(env.cq);
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    d->Release(); mv->Release(); env.cleanup();
+    if (page) VirtualFree(page, 0, MEM_RELEASE);
+
+    const bool savesOk = (savesAfterIdle == 0 && savesAfterNoop == 0 && savesDuringDrag == 0 &&
+                          savesAfterRelease == 1 && savesAfterClick == 2);
+    printf("[CASE54 optiscaler_al2_uaf_and_savesettings_spam] saves=%d/%d/%d/%d/%d vtUnpatched=%d fakeAl2Calls=%d devRem=0x%08lX\n",
+           savesAfterIdle, savesAfterNoop, savesDuringDrag, savesAfterRelease, savesAfterClick,
+           vtUnpatched ? 1 : 0, g_c54FakeAl2Calls.load(), (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || !savesOk || !vtUnpatched) ? 54 : 0;
+}
+
+// =========================================================================
+// CASE 55: Issue #20 — 3x/4x 3rd-person character silhouette ghosting (Depth=OFF, AntiGhost=0/1,
+// near-side character entry & blurry optical-flow overshoot) + Halo Guard (FgGuard=1, DepthAware=0)
+// automatic Z-depth capture & binding.
+static int case_issue20_3x4x_silhouette_and_haloguard_depth() {
+    const uint32_t W = 512, H = 256;
+    const uint32_t TX = 256, TY = 128;
+    GpuEnv env;
+    if (!env.init(W, H)) return 99;
+
+    D3D12_DESCRIPTOR_RANGE uavRange = {};
+    uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    uavRange.NumDescriptors = 9;
+    uavRange.BaseShaderRegister = 0;
+    D3D12_DESCRIPTOR_RANGE srvRange = {};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 9;
+    srvRange.BaseShaderRegister = 1;
+    D3D12_ROOT_PARAMETER params[5] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable = {1, &uavRange};
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = {1, &srvRange};
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[2].Descriptor = {0, 0};
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[3].Descriptor = {1, 0};
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[4].Constants = {2, 0, 8};
+    params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_STATIC_SAMPLER_DESC samp = {};
+    samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    samp.MaxLOD = D3D12_FLOAT32_MAX;
+    D3D12_ROOT_SIGNATURE_DESC rsd = {5, params, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob* sig = nullptr; ID3DBlob* err = nullptr;
+    if (FAILED(zero_touch::dynD3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) || !sig) {
+        if (err) err->Release();
+        env.cleanup(); return 98;
+    }
+    if (err) err->Release();
+    ID3D12RootSignature* rs = nullptr;
+    HRESULT hr = env.dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rs));
+    sig->Release();
+    if (FAILED(hr) || !rs) { env.cleanup(); return 97; }
+
+    ID3D12DescriptorHeap* heap = nullptr;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = 20;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(env.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) || !heap) {
+        rs->Release(); env.cleanup(); return 96;
+    }
+    const UINT inc = env.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    const uint64_t kScratchBytes = 2ull * 1024ull * 1024ull;
+    ID3D12Resource* scratchBuf   = env.mkBuf(kScratchBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* ghostMaskBuf = env.mkBuf(1024 * 64 * 8, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* rgb0   = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* rgb1   = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* hudUi  = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* flow0  = env.mkTex(W / 8, H / 8, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* flow1  = env.mkTex(W / 8, H / 8, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* splat0 = env.mkTex(W, H, DXGI_FORMAT_R32G32_UINT);
+    ID3D12Resource* splat1 = env.mkTex(W, H, DXGI_FORMAT_R32G32_UINT);
+    ID3D12Resource* dep0   = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* dep1   = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* outs[6] = {};
+    for (int i = 0; i < 6; ++i) outs[i] = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource* hudRaw = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    struct Cb0 {
+        uint32_t renderSize[2], displaySize[2];
+        int32_t  reset; uint32_t tf; int32_t hudlessAttached; int32_t flags;
+        float    minMaxLum[2], rectMin[2], rectMax[2];
+        uint32_t pad1[2];
+        float    dbgCol[3]; uint32_t pad2;
+    };
+    ID3D12Resource* cb0Buf = env.mkBuf(256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    {
+        Cb0 cb{};
+        cb.renderSize[0] = W; cb.renderSize[1] = H;
+        cb.displaySize[0] = W; cb.displaySize[1] = H;
+        cb.rectMax[0] = 1.0f; cb.rectMax[1] = 1.0f;
+        void* p = nullptr; cb0Buf->Map(0, nullptr, &p); memcpy(p, &cb, sizeof(cb)); cb0Buf->Unmap(0, nullptr);
+    }
+    ID3D12Resource* cb1Buf = env.mkBuf(2048, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    {
+        uint32_t ts[92 * 4] = {};
+        ts[70 * 4 + 0] = W / 8; ts[70 * 4 + 1] = H / 8;
+        ts[90 * 4 + 0] = W / 4; ts[90 * 4 + 1] = H / 4;
+        void* p = nullptr; cb1Buf->Map(0, nullptr, &p); memcpy(p, ts, sizeof(ts)); cb1Buf->Unmap(0, nullptr);
+    }
+
+    const SIZE_T cBase = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    const UINT64 gBase = heap->GetGPUDescriptorHandleForHeapStart().ptr;
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC bu = {};
+        bu.Format = DXGI_FORMAT_R32_TYPELESS; bu.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        bu.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        bu.Buffer.NumElements = (UINT)(kScratchBytes / 4);
+        env.dev->CreateUnorderedAccessView(scratchBuf, nullptr, &bu, {cBase + 0u * inc});
+        bu.Buffer.NumElements = (1024 * 64 * 8) / 4;
+        env.dev->CreateUnorderedAccessView(ghostMaskBuf, nullptr, &bu, {cBase + 7u * inc});
+        D3D12_UNORDERED_ACCESS_VIEW_DESC tu = {};
+        tu.Format = DXGI_FORMAT_R8G8B8A8_UNORM; tu.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        for (int i = 0; i < 5; ++i) env.dev->CreateUnorderedAccessView(outs[i], nullptr, &tu, {cBase + (1u + i) * inc});
+        env.dev->CreateUnorderedAccessView(hudRaw, nullptr, &tu, {cBase + 6u * inc});
+        env.dev->CreateUnorderedAccessView(outs[5], nullptr, &tu, {cBase + 8u * inc});
+        D3D12_SHADER_RESOURCE_VIEW_DESC ts = {};
+        ts.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        ts.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        ts.Texture2D.MipLevels = 1;
+        ts.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        env.dev->CreateShaderResourceView(rgb0,  &ts, {cBase + 9u * inc});
+        env.dev->CreateShaderResourceView(rgb1,  &ts, {cBase + 10u * inc});
+        env.dev->CreateShaderResourceView(hudUi, &ts, {cBase + 15u * inc});
+        ts.Format = DXGI_FORMAT_R16G16_FLOAT;
+        env.dev->CreateShaderResourceView(flow0, &ts, {cBase + 11u * inc});
+        env.dev->CreateShaderResourceView(flow1, &ts, {cBase + 12u * inc});
+        env.dev->CreateShaderResourceView(dep0,  &ts, {cBase + 16u * inc});
+        env.dev->CreateShaderResourceView(dep1,  &ts, {cBase + 17u * inc});
+        ts.Format = DXGI_FORMAT_R32G32_UINT;
+        env.dev->CreateShaderResourceView(splat0, &ts, {cBase + 13u * inc});
+        env.dev->CreateShaderResourceView(splat1, &ts, {cBase + 14u * inc});
+    }
+
+    auto mkPso = [&](const uint8_t* bc, size_t len) -> ID3D12PipelineState* {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = rs;
+        pd.CS = {bc, len};
+        ID3D12PipelineState* p = nullptr;
+        env.dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&p));
+        return p;
+    };
+    ID3D12PipelineState* psoM3 = mkPso(k_mfg_pass190_m3, sizeof(k_mfg_pass190_m3));
+    ID3D12PipelineState* psoM4 = mkPso(k_mfg_pass190_m4, sizeof(k_mfg_pass190_m4));
+    if (!psoM3 || !psoM4) {
+        if (psoM3) psoM3->Release(); if (psoM4) psoM4->Release();
+        heap->Release(); rs->Release(); env.cleanup(); return 95;
+    }
+
+    auto uploadMask = [&](float w0, float w1, float w2, float w3, float w4) {
+        const uint32_t mW = W / 4, mH = H / 4;
+        const uint32_t stride = 11544u;
+        std::vector<uint8_t> sc(kScratchBytes, 0u);
+        uint32_t k0 = (uint32_t)f32ToF16(w0) | ((uint32_t)f32ToF16(w1) << 16u);
+        uint32_t k1 = (uint32_t)f32ToF16(w2) | ((uint32_t)f32ToF16(w3) << 16u);
+        uint32_t k2 = (uint32_t)f32ToF16(w4);
+        for (uint32_t my = 0; my < mH; ++my) {
+            uint32_t rowOff = (my + 1u) * stride;
+            for (uint32_t mx = 0; mx < mW; ++mx) {
+                uint32_t off = rowOff + (mx + 1u) * 12u;
+                memcpy(sc.data() + off + 0, &k0, 4);
+                memcpy(sc.data() + off + 4, &k1, 4);
+                memcpy(sc.data() + off + 8, &k2, 4);
+            }
+        }
+        ID3D12Resource* up = env.mkBuf(kScratchBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* mp = nullptr; up->Map(0, nullptr, &mp); memcpy(mp, sc.data(), kScratchBytes); up->Unmap(0, nullptr);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER b1 = {}; b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b1.Transition = {scratchBuf, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
+        env.cl->ResourceBarrier(1, &b1);
+        env.cl->CopyBufferRegion(scratchBuf, 0, up, 0, kScratchBytes);
+        D3D12_RESOURCE_BARRIER b2 = {}; b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b2.Transition = {scratchBuf, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        env.cl->ResourceBarrier(1, &b2);
+        env.cl->Close();
+        ID3D12CommandList* l[] = {env.cl}; env.cq->ExecuteCommandLists(1, l); env.waitQueue(env.cq);
+        up->Release();
+    };
+
+    // Scene: Camera-locked dark 3rd-person head (x < 246, RGB 20,20,20, V=0) beside bright wall (x >= 246, RGB 230,230,230, V=+40 px/frame).
+    // At uv=(256,128):
+    //   - 3x t=1/3 (s0=0.667, s1=1.333): uvS0 = 256 - 13.3 = 242.7 (INSIDE DARK HEAD!), uvS1 = 256 + 26.7 = 282.7 (BRIGHT WALL!)
+    //   - 4x t=1/4 (s0=0.500, s1=1.500): uvS0 = 256 - 10.0 = 246.0 -> shift head edge to x < 248 so uvS0=246 is INSIDE DARK HEAD!
+    std::vector<uint8_t> img(W * H * 4, 255u);
+    std::vector<uint32_t> sp0Cpu(W * H * 2, 0u), sp1Cpu(W * H * 2, 0u);
+    std::vector<uint16_t> fl0Cpu((W / 8) * (H / 8) * 2, 0u), fl1Cpu((W / 8) * (H / 8) * 2, 0u);
+    const uint32_t pkSp0Wall = (uint32_t)f32ToF16( 20.0f / (float)W) | ((uint32_t)f32ToF16(0.0f) << 16u);
+    const uint32_t pkSp1Wall = (uint32_t)f32ToF16(-20.0f / (float)W) | ((uint32_t)f32ToF16(0.0f) << 16u);
+    const uint32_t pkSpZero  = (uint32_t)f32ToF16(0.0f) | ((uint32_t)f32ToF16(0.0f) << 16u);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const bool isHead = (x >= 160u && x < 249u);
+            const size_t i = (size_t)y * W + x;
+            img[i * 4 + 0] = img[i * 4 + 1] = img[i * 4 + 2] = isHead ? 20u : 230u;
+            sp0Cpu[i * 2 + 0] = isHead ? pkSpZero : pkSp0Wall; sp0Cpu[i * 2 + 1] = 1u;
+            sp1Cpu[i * 2 + 0] = isHead ? pkSpZero : pkSp1Wall; sp1Cpu[i * 2 + 1] = 1u;
+        }
+    }
+    // Intentionally blurry coarse optical flow: bleeds wall velocity (+40 px) across the head boundary!
+    const uint16_t hFl0Wall = f32ToF16(-20.0f / (float)W);
+    const uint16_t hFl1Wall = f32ToF16( 20.0f / (float)W);
+    for (size_t i = 0; i < (W / 8) * (H / 8); ++i) {
+        fl0Cpu[i * 2 + 0] = hFl0Wall; fl0Cpu[i * 2 + 1] = 0u;
+        fl1Cpu[i * 2 + 0] = hFl1Wall; fl1Cpu[i * 2 + 1] = 0u;
+    }
+    env.uploadRgba8(rgb0, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, img);
+    env.uploadRgba8(rgb1, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, img);
+    env.uploadRgba8(hudUi, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, img);
+    env.uploadBytes(splat0, W, H, 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sp0Cpu.data());
+    env.uploadBytes(splat1, W, H, 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sp1Cpu.data());
+    env.uploadBytes(flow0, W / 8, H / 8, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, fl0Cpu.data());
+    env.uploadBytes(flow1, W / 8, H / 8, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, fl1Cpu.data());
+
+    auto runOne = [&](ID3D12PipelineState* pso, uint32_t flags) -> uint8_t {
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        ID3D12DescriptorHeap* heaps[] = {heap};
+        env.cl->SetDescriptorHeaps(1, heaps);
+        env.cl->SetComputeRootSignature(rs);
+        env.cl->SetPipelineState(pso);
+        env.cl->SetComputeRootDescriptorTable(0, {gBase});
+        env.cl->SetComputeRootDescriptorTable(1, {gBase + 9ull * inc});
+        env.cl->SetComputeRootConstantBufferView(2, cb0Buf->GetGPUVirtualAddress());
+        env.cl->SetComputeRootConstantBufferView(3, cb1Buf->GetGPUVirtualAddress());
+        uint32_t mc[8] = {flags, 2u, 0, 0, 0, 0, 0, 0};
+        env.cl->SetComputeRoot32BitConstants(4, 8, mc, 0);
+        env.cl->Dispatch((W + 7) / 8, (H + 7) / 8, 1);
+        env.cl->Close();
+        ID3D12CommandList* l[] = {env.cl}; env.cq->ExecuteCommandLists(1, l); env.waitQueue(env.cq);
+        auto rb = env.readbackTex(outs[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+        return rb[((size_t)TY * W + TX) * 4u];
+    };
+
+    // Subtest A: Splat channel with bilinear-leaked w03 (ws0=0.35, ws1=0.65) -> near-side hits dark head (20), far-side hits wall (230)!
+    uploadMask(0.65f, 0.35f, 0.0f, 0.0f, 0.0f);
+    const uint8_t sp3NoAg = runOne(psoM3, 2u);        // 3x, noHud, AntiGhost=0
+    const uint8_t sp3Ag   = runOne(psoM3, 2u | 8u);   // 3x, noHud, AntiGhost=1
+    const uint8_t sp4NoAg = runOne(psoM4, 2u);        // 4x, noHud, AntiGhost=0
+    const uint8_t sp4Ag   = runOne(psoM4, 2u | 8u);   // 4x, noHud, AntiGhost=1
+
+    // Subtest B: Flow channel (w2=0.5, w3=0.5) where coarse flow blurs across head boundary, but 1x1 splat catches head entry!
+    uploadMask(0.0f, 0.0f, 0.50f, 0.50f, 0.0f);
+    const uint8_t fl3NoAg = runOne(psoM3, 2u);
+    const uint8_t fl4NoAg = runOne(psoM4, 2u);
+
+    HRESULT devRemA = env.dev->GetDeviceRemovedReason();
+    psoM3->Release(); psoM4->Release();
+    cb0Buf->Release(); cb1Buf->Release();
+    scratchBuf->Release(); ghostMaskBuf->Release();
+    rgb0->Release(); rgb1->Release(); hudUi->Release();
+    flow0->Release(); flow1->Release(); splat0->Release(); splat1->Release();
+    dep0->Release(); dep1->Release(); hudRaw->Release();
+    for (int i = 0; i < 6; ++i) outs[i]->Release();
+    heap->Release(); rs->Release(); env.cleanup();
+
+    // Subtest C: Live E2E Halo Guard (FgGuard=1, DepthAware=0) MUST capture & bind t8/t9 logZ depth!
+    DeleteFileA("rdna_mlfg.log");
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=3\nFrameGenMultiplier=3\nAutoVrrCap=2\n"
+             "DepthAwareMfg=0\nFgGuardMfg=1\nAntiGhostMfg=0\nHudFix=0\nDisableHudless=0\nEnablePacingStats=0\n");
+    GpuEnv env2;
+    bool fgGuardBoundZ = false, fgGuardUsedDm3 = false;
+    HRESULT devRemB = E_FAIL;
+    if (env2.init(1280, 720) && g_api.load()) {
+        DXGI_SWAP_CHAIN_DESC1 scd = {};
+        scd.Width = 1280; scd.Height = 720; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        scd.BufferCount = 3; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.SampleDesc.Count = 1; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+        FfxCreateSCForHwnd scC = {};
+        scC.header.type = 0x00030006ULL;
+        scC.swapchain = &ffxSC; scC.hwnd = env2.hwnd; scC.desc = &scd;
+        scC.dxgiFactory = env2.fac; scC.gameQueue = env2.cq;
+        if (g_api.create(&scCtx, &scC.header, nullptr) == 0 && ffxSC) {
+            ffxSC->SetMaximumFrameLatency(1);
+            { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+            ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env2.dev;
+            FfxCreateFG fgD = {};
+            fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+            fgD.flags = 0x8u; fgD.displaySize = {1280, 720}; fgD.maxRenderSize = {1280, 720};
+            fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+            if (g_api.create(&g_fgCtx, &fgD.header, nullptr) == 0 && g_fgCtx) {
+                ID3D12Resource* dTex  = env2.mkTex(1280, 720, DXGI_FORMAT_R32_FLOAT);
+                ID3D12Resource* mvTex = env2.mkTex(1280, 720, DXGI_FORMAT_R16G16_FLOAT);
+                for (int f = 1; f <= 16; ++f) {
+                    Sleep(16);
+                    FfxConfigureFG cfg = {};
+                    cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+                    cfg.frameGenerationCallback = (void*)commonFgCb;
+                    cfg.frameGenerationEnabled = true; cfg.allowAsyncWorkloads = false;
+                    cfg.generationRect = {0, 0, 1280, 720}; cfg.frameID = (uint64_t)f;
+                    g_api.config(&g_fgCtx, &cfg.header);
+                    env2.ca->Reset(); env2.cl->Reset(env2.ca, nullptr);
+                    FfxDispatchPrepV2 prep = {};
+                    prep.header.type = 0x0002000CULL; prep.frameID = (uint64_t)f;
+                    prep.commandList = env2.cl; prep.renderSize = {1280, 720};
+                    prep.motionVectorScale = {1.0f, 1.0f}; prep.frameTimeDelta = 16.0f;
+                    prep.reset = (f == 1); prep.cameraNear = 1000.0f; prep.cameraFar = 0.1f;
+                    prep.cameraFovAngleVertical = 1.0f; prep.viewSpaceToMetersFactor = 1.0f;
+                    prep.depth = mkRes(dTex, 1280, 720, FFX_API_SURFACE_FORMAT_R32_FLOAT, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                    prep.motionVectors = mkRes(mvTex, 1280, 720, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                    g_api.dispatch(&g_fgCtx, &prep.header);
+                    env2.cl->Close();
+                    ID3D12CommandList* l[] = {env2.cl}; env2.cq->ExecuteCommandLists(1, l); env2.waitQueue(env2.cq);
+                    ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+                }
+                devRemB = env2.dev->GetDeviceRemovedReason();
+                dTex->Release(); mvTex->Release();
+                g_api.destroy(&g_fgCtx, nullptr);
+            }
+            ffxSC->Release();
+            g_api.destroy(&scCtx, nullptr);
+        }
+        env2.cleanup();
+        std::string lg = readLogFile();
+        fgGuardBoundZ  = (lg.find("DEPTH-AWARE: Bound t8/t9 logZ") != std::string::npos);
+        fgGuardUsedDm3 = (lg.find("pass190_dm3") != std::string::npos || lg.find("pass190_clean_dm3") != std::string::npos);
+    }
+
+    const bool splatOk = (sp3NoAg >= 205u && sp3Ag >= 205u && sp4NoAg >= 205u && sp4Ag >= 205u);
+    const bool flowOk  = (fl3NoAg >= 205u && fl4NoAg >= 205u);
+    const bool ok = SUCCEEDED(devRemA) && SUCCEEDED(devRemB) && splatOk && flowOk && fgGuardBoundZ && fgGuardUsedDm3;
+    printf("[CASE55 issue20_3x4x_silhouette_and_haloguard_depth] splat(3x=%u/%u 4x=%u/%u ok=%d) "
+           "flow(3x=%u 4x=%u ok=%d) fgGuard(boundZ=%d dm3=%d) dr=0x%08lX/0x%08lX\n",
+           sp3NoAg, sp3Ag, sp4NoAg, sp4Ag, splatOk ? 1 : 0,
+           fl3NoAg, fl4NoAg, flowOk ? 1 : 0,
+           fgGuardBoundZ ? 1 : 0, fgGuardUsedDm3 ? 1 : 0,
+           (unsigned long)devRemA, (unsigned long)devRemB);
+    return ok ? 0 : 55;
+}
+
+// CASE 56: Universal FSR 3.1.6 MFG Fallback (PCI routing classifiers + live DX12 4x SM 6.0 fused multi-t + HUDLess)
+static int case_fsr31_mfg_fallback_routing_and_4x_adaptive() {
+    // 1. Verify PCI routing classifiers (legacy weak GPUs -> FSR 3.1 MFG; RTX 2000+ & RDNA 2/3/4 -> preserved!)
+    const bool amdLegacyOk =
+        fsr31_mfg::isLegacyAmdGpuPci(0x1002u, 0x67DFu) && // Polaris RX 480 / RX 580
+        fsr31_mfg::isLegacyAmdGpuPci(0x1002u, 0x731Fu) && // RDNA 1 RX 5700 XT
+        fsr31_mfg::isLegacyAmdGpuPci(0x1002u, 0x7340u) && // RDNA 1 RX 5500 XT
+        fsr31_mfg::isLegacyAmdGpuPci(0x1002u, 0x687Fu) && // Vega 56 / Vega 64
+        fsr31_mfg::isLegacyAmdGpuPci(0x1002u, 0x15D8u) && // Vega APU (Raven/Picasso)
+        !fsr31_mfg::isLegacyAmdGpuPci(0x1002u, 0x73BFu) && // RDNA 2 RX 6800 XT (NOT legacy)
+        !fsr31_mfg::isLegacyAmdGpuPci(0x1002u, 0x747Eu) && // RDNA 3 RX 7800 XT (NOT legacy)
+        !fsr31_mfg::isLegacyAmdGpuPci(0x1002u, 0x7550u);   // RDNA 4 RX 9070 XT (NOT legacy)
+
+    const bool nvRoutingOk =
+        fsr31_mfg::isLegacyNvidiaGpuPci(0x10DEu, 0x1C03u) && // Pascal GTX 1060 -> FSR 3.1 MFG
+        fsr31_mfg::isLegacyNvidiaGpuPci(0x10DEu, 0x1B80u) && // Pascal GTX 1080 -> FSR 3.1 MFG
+        fsr31_mfg::isLegacyNvidiaGpuPci(0x10DEu, 0x1F82u) && // Turing GTX 1650 -> FSR 3.1 MFG
+        fsr31_mfg::isLegacyNvidiaGpuPci(0x10DEu, 0x2182u) && // Turing GTX 1660 Ti -> FSR 3.1 MFG
+        fsr31_mfg::isLegacyNvidiaGpuPci(0x10DEu, 0x13C2u) && // Maxwell GTX 970 -> FSR 3.1 MFG
+        fsr31_mfg::isNvidiaRtx2000PlusPci(0x10DEu, 0x1F08u) && // Turing RTX 2060 -> reserved NVIDIA_TENSOR
+        fsr31_mfg::isNvidiaRtx2000PlusPci(0x10DEu, 0x2206u) && // Ampere RTX 3080 -> reserved NVIDIA_TENSOR
+        fsr31_mfg::isNvidiaRtx2000PlusPci(0x10DEu, 0x2684u) && // Ada RTX 4090 -> reserved NVIDIA_TENSOR
+        fsr31_mfg::isNvidiaRtx2000PlusPci(0x10DEu, 0x2B85u) && // Blackwell RTX 5090 -> reserved NVIDIA_TENSOR
+        !fsr31_mfg::isLegacyNvidiaGpuPci(0x10DEu, 0x1F08u) &&
+        !fsr31_mfg::isLegacyNvidiaGpuPci(0x10DEu, 0x2206u);
+
+    if (!amdLegacyOk || !nvRoutingOk) {
+        printf("[CASE56] PCI classifier check FAILED (amdLegacyOk=%d nvRoutingOk=%d)\n",
+               amdLegacyOk ? 1 : 0, nvRoutingOk ? 1 : 0);
+        return 56;
+    }
+
+    // 2. Live DX12 SwapChain 4x execution with MLFG_FORCE_FSR31_MFG=1
+    DeleteFileA("rdna_mlfg.log");
+    SetEnvironmentVariableA("MLFG_DISABLE_LOG", "0");
+    SetEnvironmentVariableA("MLFG_FORCE_FSR31_MFG", "1");
+    SetEnvironmentVariableA("MLFG_MULTIPLIER", "4");
+    SetEnvironmentVariableA("MLFG_AUTO_VRR_CAP", "2");
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=4\nFrameGenMultiplier=4\nAutoVrrCap=2\n"
+             "ForceFsr31Mfg=1\nHudFix=0\nDisableHudless=0\nEnablePacingStats=0\n");
+
+    GpuEnv env;
+    if (!env.init(1280, 720)) return 99;
+    if (!g_api.load()) { env.cleanup(); return 98; }
+
+    IDXGISwapChain4* sc4 = nullptr;
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = 1280; scd.Height = 720; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; scd.BufferCount = 3;
+    scd.SampleDesc.Count = 1; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+
+    FfxCreateSCForHwnd scCreate = {};
+    scCreate.header.type = 0x00030006ULL;
+    scCreate.swapchain = &sc4; scCreate.hwnd = env.hwnd;
+    scCreate.desc = &scd; scCreate.dxgiFactory = env.fac; scCreate.gameQueue = env.cq;
+    ffxContext scCtx = nullptr;
+    if (g_api.create(&scCtx, &scCreate.header, nullptr) != 0 || !sc4) { env.cleanup(); return 97; }
+
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL;
+    fgD.flags = 0x1u;
+    fgD.displaySize = {1280, 720}; fgD.maxRenderSize = {1280, 720};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    ffxCreateBackendDX12Desc be = {};
+    be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    be.device = env.dev;
+    fgD.header.pNext = &be.header;
+    g_fgCtx = nullptr;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        sc4->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 96;
+    }
+
+    ID3D12Resource* hudless = env.mkTex(1280, 720, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* depth   = env.mkTex(1280, 720, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv      = env.mkTex(1280, 720, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* present = env.mkTex(1280, 720, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* outTex  = env.mkTex(1280, 720, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+    FfxConfigureFG cfg = {};
+    cfg.header.type = 0x00020002ULL;
+    cfg.swapChain = sc4;
+    cfg.frameGenerationEnabled = true;
+    cfg.allowAsyncWorkloads = false;
+    cfg.HUDLessColor = mkRes(hudless, 1280, 720, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    cfg.generationRect = {0, 0, 1280, 720};
+
+    bool dispOk = true;
+    for (int f = 1; f <= 8; ++f) {
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f; prep.commandList = env.cl;
+        prep.renderSize = {1280, 720};
+        prep.motionVectorScale = {-1280.0f, -720.0f};
+        prep.frameTimeDelta = 16.666f; prep.reset = (f == 1);
+        prep.cameraNear = 0.1f; prep.cameraFar = 1000.0f; prep.cameraFovAngleVertical = 1.047f; prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(depth, 1280, 720, FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mv, 1280, 720, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.cameraUp[1] = 1.0f; prep.cameraRight[0] = 1.0f; prep.cameraForward[2] = 1.0f;
+        if (g_api.dispatch(&g_fgCtx, &prep.header) != 0) { dispOk = false; break; }
+
+        D3D12_RESOURCE_BARRIER bIn[3] = {};
+        bIn[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[0].Transition = {hudless, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        bIn[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[1].Transition = {present, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        bIn[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[2].Transition = {outTex,  0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        env.cl->ResourceBarrier(3, bIn);
+
+        FfxDispatchFG fd = {};
+        fd.header.type = 0x00020003ULL;
+        fd.commandList = env.cl;
+        fd.presentColor = mkRes(present, 1280, 720, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        fd.outputs[0]   = mkRes(outTex,  1280, 720, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 2, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        fd.numGeneratedFrames = 1; fd.reset = (f == 1);
+        fd.minMaxLuminance[0] = 0.0f; fd.minMaxLuminance[1] = 1000.0f;
+        fd.generationRect = {0, 0, 1280, 720}; fd.frameID = (uint64_t)f;
+        if (g_api.dispatch(&g_fgCtx, &fd.header) != 0) { dispOk = false; break; }
+
+        D3D12_RESOURCE_BARRIER bOut[3] = {};
+        bOut[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[0].Transition = {hudless, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+        bOut[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[1].Transition = {present, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+        bOut[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bOut[2].Transition = {outTex,  0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+        env.cl->ResourceBarrier(3, bOut);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    hudless->Release(); depth->Release(); mv->Release(); present->Release(); outTex->Release();
+    g_api.destroy(&g_fgCtx, nullptr);
+    sc4->Release();
+    g_api.destroy(&scCtx, nullptr);
+    env.cleanup();
+
+    bool logPathOk = false, logFiCap = false, logInpCap = false, logActive = false;
+    FILE* lf = fopen("rdna_mlfg.log", "rb");
+    if (lf) {
+        fseek(lf, 0, SEEK_END);
+        long lsz = ftell(lf);
+        fseek(lf, 0, SEEK_SET);
+        if (lsz > 0) {
+            std::string lg((size_t)lsz, '\0');
+            fread(&lg[0], 1, (size_t)lsz, lf);
+            logPathOk = (lg.find("path=FSR 3.1 [MFG]") != std::string::npos);
+            logFiCap  = (lg.find("Captured FSR 3.1.6 FrameInterpolation PSO") != std::string::npos);
+            logInpCap = (lg.find("Captured FSR 3.1.6 Inpainting PSO") != std::string::npos);
+            logActive = (lg.find("FSR31-MFG: Fused SM6.0 1-dispatch multi-t ACTIVE") != std::string::npos);
+        }
+        fclose(lf);
+    }
+
+    const bool ok = dispOk && SUCCEEDED(devRem) && logPathOk && logFiCap && logInpCap && logActive;
+    printf("[CASE56 fsr31_mfg_fallback_routing_and_4x_adaptive] pci(amd=%d nv=%d) disp=%d dr=0x%08lX log(path=%d fi=%d inp=%d active=%d)\n",
+           amdLegacyOk ? 1 : 0, nvRoutingOk ? 1 : 0, dispOk ? 1 : 0, (unsigned long)devRem,
+           logPathOk ? 1 : 0, logFiCap ? 1 : 0, logInpCap ? 1 : 0, logActive ? 1 : 0);
+    return ok ? 0 : 56;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -7075,6 +7825,182 @@ static int runSubprocess(const char* exePath, const char* caseName) {
     printf("-------------------- FINISHED: %s | exit=%ld (0x%08lX) --------------------\n",
            caseName, (long)(int32_t)code, (unsigned long)code);
     return (int)code;
+}
+
+// =========================================================================
+// CASE 57: OptiScaler + QueueCut False-Positive AL2 Active Fix & Idle Timeout
+// Verifies:
+//   1) Idle SwapChain PrivateData while native amdxc64.dll observer hook is attached
+//      (e.g. OptiScaler LowLatencyOutput=7) keeps QueueCut UNLOCKED (QC_PATH_PXY / QC_PATH_FENCE).
+//   2) Live AL2 tick (v1 eMode=1 or nullptr) immediately locks QueueCut Off (QC_PATH_NATIVE_AL2).
+//   3) CP2077-style pause menu (0x20 absent while nullptr ticks continue) keeps AL2 locked.
+//   4) Live switch to FPS Limiter (0 AL2 ticks for >=60 real frames & >=1500ms) unlocks QueueCut
+//      without restart; loading screen (<60 frames) does NOT unlock; resuming ticks re-locks.
+static int case_noexcuse_qc_idle_privdata_and_al2_timeout() {
+    MockAntiLagApi mockApi{};
+    IMockAntiLagApi* api = &mockApi;
+    void* origVt3 = (*(void***)api)[3];
+
+    mfg::NoExcuseQC qc;
+    qc.init(nullptr, mfg::QC_MODE_AUTO);
+    qc.setPipelineContext(true, false, false); // FFX-SC FG=ON
+
+    // 1) Attach native observer hook + idle PrivateData (OptiScaler LowLatencyOutput=7)
+    const bool attached = qc.attachExt(api, true);
+    qc.notifyExternalAl2State(true);
+    const bool idlePrivDataUnlocked = attached &&
+        !qc.gameAl2Enabled.load() && !qc.yieldedToNativeAl2.load() &&
+        (qc.activePath.load() == mfg::QC_PATH_PXY);
+
+    // 2) Live AL2 activation (v1 eMode=1) -> immediately locks QueueCut Off
+    mfg::Al2ApiDataV1 v1On{};
+    v1On.uiSize = sizeof(v1On);
+    v1On.uiVersion = 1u;
+    v1On.eMode = 1u;
+    invokeAl2Vtable(api, &v1On);
+    const bool liveAl2Locked = qc.gameAl2Enabled.load() && qc.yieldedToNativeAl2.load() &&
+                               (qc.activePath.load() == mfg::QC_PATH_NATIVE_AL2);
+
+    // 3) Pause-menu / loading-screen safety:
+    //    3a) Ongoing nullptr ticks keep AL2 locked across 80 frames (elapsed < 1500ms since each tick)
+    const uint64_t tBase = GetTickCount64();
+    bool pauseStayedLocked = true;
+    for (int f = 0; f < 80; ++f) {
+        invokeAl2Vtable(api, nullptr);
+        if (qc.tickAl2ActivityTimeout(tBase + (uint64_t)f * 10ULL)) {
+            pauseStayedLocked = false;
+        }
+    }
+    pauseStayedLocked &= qc.gameAl2Enabled.load();
+
+    //    3b) Loading screen (>2s elapsed, only 59 frames) does NOT unlock yet
+    bool loadScreenSafe = true;
+    for (int f = 0; f < (int)mfg::NoExcuseQC::kAl2IdleTimeoutFrames - 1; ++f) {
+        if (qc.tickAl2ActivityTimeout(tBase + 5000ULL + (uint64_t)f * 16ULL)) {
+            loadScreenSafe = false;
+        }
+    }
+    loadScreenSafe &= qc.gameAl2Enabled.load();
+
+    // 4) 60th idle frame past >=1500ms -> automatically unlocks QueueCut (live OptiScaler switch!)
+    const bool timedOut = qc.tickAl2ActivityTimeout(tBase + 6500ULL);
+    const bool unlockedAfterTimeout = timedOut &&
+        !qc.gameAl2Enabled.load() && !qc.yieldedToNativeAl2.load() &&
+        (qc.activePath.load() == mfg::QC_PATH_PXY);
+
+    // 5) Resuming live AL2 tick (nullptr) immediately re-locks QueueCut
+    invokeAl2Vtable(api, nullptr);
+    const bool relockedOnResume = qc.gameAl2Enabled.load() && qc.yieldedToNativeAl2.load() &&
+                                  (qc.activePath.load() == mfg::QC_PATH_NATIVE_AL2);
+
+    qc.shutdown();
+    const bool vtRestored = ((*(void***)&mockApi)[3] == origVt3);
+
+    printf("[CASE57 noexcuse_qc_idle_privdata_and_al2_timeout] idleUnlock=%d liveLock=%d pauseLock=%d loadSafe=%d timeoutUnlock=%d relock=%d vtRest=%d\n",
+           idlePrivDataUnlocked ? 1 : 0, liveAl2Locked ? 1 : 0, pauseStayedLocked ? 1 : 0,
+           loadScreenSafe ? 1 : 0, unlockedAfterTimeout ? 1 : 0, relockedOnResume ? 1 : 0,
+           vtRestored ? 1 : 0);
+    return (idlePrivDataUnlocked && liveAl2Locked && pauseStayedLocked && loadScreenSafe &&
+            unlockedAfterTimeout && relockedOnResume && vtRestored) ? 0 : 57;
+}
+
+// =========================================================================
+// CASE 58: Issue #24 Luma DX11-DX12 Interop Dual-SwapChain Shared Vtable + Idle AL2 DirectFallback Guard
+//   - Creates a second DXGI SwapChain (auxSC) sharing dxgi.dll's CDXGISwapChain vtable alongside
+//     ffxSC (realSC) in 3x MFG, mimicking Luma's hidden DX11 SwapChain + visible DX12 SwapChain.
+//   - Calls auxSC->Present() 4x per frame (~240 extra presents) and toggles FG OFF/ON mid-run
+//     (exercising deferredBurst reset on onConfigureFg transitions).
+//   - Verifies:
+//       1) auxSC->Present() does NOT pollute realSC totalRealPresents / telemetry counts.
+//       2) With Anti-Lag 2 idle (al2=0), DirectFallback 0x0C/0x04 keepalive is NOT fired.
+//       3) Zero MFG-STALL, zero device removal, and MFG LIVE 3x runs cleanly.
+// =========================================================================
+static int case_luma_dual_swapchain_shared_vtable_and_idle_al2_direct() {
+    writeIni("[Settings]\nFrameGenMode=3\nAutoVrrCap=2\nEnableOverlay=0\nQueueCut=0\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) {
+        env.cleanup();
+        return 98;
+    }
+
+    // Create a second SwapChain on a hidden auxiliary HWND that shares dxgi.dll's SwapChain vtable
+    HWND auxHwnd = CreateWindowExA(0, "STATIC", "LumaAuxSc", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
+    IDXGISwapChain1* auxSc1 = nullptr;
+    IDXGISwapChain4* auxSC  = nullptr;
+    if (auxHwnd) {
+        DXGI_SWAP_CHAIN_DESC1 asd = {};
+        asd.Width = 64; asd.Height = 64; asd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        asd.SampleDesc.Count = 1; asd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        asd.BufferCount = 2; asd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        asd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        if (SUCCEEDED(env.fac->CreateSwapChainForHwnd(env.cq, auxHwnd, &asd, nullptr, nullptr, &auxSc1)) && auxSc1) {
+            auxSc1->QueryInterface(IID_PPV_ARGS(&auxSC));
+            auxSc1->Release();
+        }
+    }
+    if (!auxSC) {
+        if (auxHwnd) DestroyWindow(auxHwnd);
+        g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+        env.cleanup();
+        return 97;
+    }
+
+    ID3D12Resource* hudless = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource* d       = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv      = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    std::vector<uint8_t> nonBlack(W * H * 4, 140);
+    env.uploadRgba8(hudless, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nonBlack);
+
+    bool presentFailed = false;
+    int auxPresentsDone = 0;
+    auto runFrame = [&](int f, bool fgOn, bool reset) {
+        for (int k = 0; k < 4; ++k) {
+            if (SUCCEEDED(auxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) auxPresentsDone++;
+        }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = fgOn;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = mkRes(hudless, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        if (fgOn) dispatchPrep(env, (uint64_t)f, W, H, d, mv, W, H, reset);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) presentFailed = true;
+        Sleep(10);
+    };
+
+    for (int f = 1; f <= 25 && !presentFailed; ++f) runFrame(f, true, f == 1);
+    for (int f = 26; f <= 30 && !presentFailed; ++f) runFrame(f, false, false);
+    for (int f = 31; f <= 65 && !presentFailed; ++f) runFrame(f, true, f == 31);
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    auxSC->Release();
+    if (auxHwnd) DestroyWindow(auxHwnd);
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    hudless->Release(); d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasLive3x       = (log.find("MFG LIVE 3x") != std::string::npos);
+    const bool hasDirectAl2Act = (log.find("Direct IAmdExtAntiLagApi fallback keepalive ACTIVE") != std::string::npos);
+    const size_t stallCnt      = countSubstr(log, "MFG-STALL");
+
+    // Parse the last realPresents=<N> from MFG LIVE lines; with 65 frames (~60 FG bursts at 3x),
+    // realPresents must stay well below (65*3 + 30 = 225) and MUST NOT include auxPresentsDone (~260)!
+    int lastRealPresents = -1;
+    size_t pos = 0;
+    while ((pos = log.find("realPresents=", pos)) != std::string::npos) {
+        lastRealPresents = atoi(log.c_str() + pos + 13);
+        pos += 13;
+    }
+    const bool realPresClean = (lastRealPresents > 0 && lastRealPresents < 240);
+
+    printf("[CASE58 luma_dual_swapchain_shared_vtable_and_idle_al2_direct] fgCb=%d auxPres=%d lastRealPres=%d live3x=%d directAl2=%d stalls=%zu devRem=0x%08lX\n",
+           g_fgCbCount.load(), auxPresentsDone, lastRealPresents, hasLive3x ? 1 : 0,
+           hasDirectAl2Act ? 1 : 0, stallCnt, (unsigned long)devRem);
+    return (!presentFailed && SUCCEEDED(devRem) && g_fgCbCount.load() > 0 &&
+            auxPresentsDone >= 200 && hasLive3x && realPresClean && !hasDirectAl2Act && stallCnt == 0) ? 0 : 58;
 }
 
 int main(int argc, char** argv) {
@@ -7133,6 +8059,12 @@ int main(int argc, char** argv) {
         if (strcmp(c, "tonemap_mismatch_hudless_autodetach_2x") == 0) return case_tonemap_mismatch_hudless_autodetach_2x();
         if (strcmp(c, "poe2_2x_fused_depth_haloguard_isometric") == 0) return case_poe2_2x_fused_depth_haloguard_isometric();
         if (strcmp(c, "diablo4_static_camera_vfx_projectile_and_cursor_3x") == 0) return case_diablo4_static_camera_vfx_projectile_and_cursor_3x();
+        if (strcmp(c, "intel_xmx_vulkan_handoff_4x_and_reset") == 0) return case_intel_xmx_vulkan_handoff_4x_and_reset();
+        if (strcmp(c, "optiscaler_al2_uaf_and_savesettings_spam") == 0) return case_optiscaler_al2_uaf_and_savesettings_spam();
+        if (strcmp(c, "issue20_3x4x_silhouette_and_haloguard_depth") == 0) return case_issue20_3x4x_silhouette_and_haloguard_depth();
+        if (strcmp(c, "fsr31_mfg_fallback_routing_and_4x_adaptive") == 0) return case_fsr31_mfg_fallback_routing_and_4x_adaptive();
+        if (strcmp(c, "noexcuse_qc_idle_privdata_and_al2_timeout") == 0) return case_noexcuse_qc_idle_privdata_and_al2_timeout();
+        if (strcmp(c, "luma_dual_swapchain_shared_vtable_and_idle_al2_direct") == 0) return case_luma_dual_swapchain_shared_vtable_and_idle_al2_direct();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -7191,9 +8123,15 @@ int main(int argc, char** argv) {
         "dlssg_bridge_inverted_infinite_depth_and_basis",
         "tonemap_mismatch_hudless_autodetach_2x",
         "poe2_2x_fused_depth_haloguard_isometric",
-        "diablo4_static_camera_vfx_projectile_and_cursor_3x"
+        "diablo4_static_camera_vfx_projectile_and_cursor_3x",
+        "intel_xmx_vulkan_handoff_4x_and_reset",
+        "optiscaler_al2_uaf_and_savesettings_spam",
+        "issue20_3x4x_silhouette_and_haloguard_depth",
+        "fsr31_mfg_fallback_routing_and_4x_adaptive",
+        "noexcuse_qc_idle_privdata_and_al2_timeout",
+        "luma_dual_swapchain_shared_vtable_and_idle_al2_direct"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (52 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (58 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

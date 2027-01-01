@@ -510,14 +510,25 @@ if ($isRdna4 -and !$ForceBuildPacks -and !$isCustomOutDir) {
 $TargetDir = if ($OutDir) { $OutDir } else { $LocalCache }
 New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 
-# 2. Locate tools_bin directory
+# 2. Locate tools_bin directory (supports consolidated noexcuse_tools.exe and legacy individual .exe files)
+$MultiCallExe = ""
 if (!$ToolsDir) {
-    foreach ($td in @((Join-Path $ScriptDir "tools_bin"), (Join-Path $ScriptDir "..\build\tools"))) {
-        if (Test-Path (Join-Path $td "extract_4k_shaders.exe")) { $ToolsDir = (Resolve-Path $td).Path; break }
+    foreach ($td in @((Join-Path $ScriptDir "tools_bin"), (Join-Path $ScriptDir "..\dist\tools_bin"), (Join-Path $ScriptDir "..\build\tools"))) {
+        if ((Test-Path (Join-Path $td "noexcuse_tools.exe")) -or (Test-Path (Join-Path $td "extract_4k_shaders.exe"))) {
+            $ToolsDir = (Resolve-Path $td).Path
+            break
+        }
     }
 }
-if (!$ToolsDir -or !(Test-Path (Join-Path $ToolsDir "extract_4k_shaders.exe"))) {
+if ($ToolsDir -and (Test-Path (Join-Path $ToolsDir "noexcuse_tools.exe"))) {
+    $MultiCallExe = (Resolve-Path (Join-Path $ToolsDir "noexcuse_tools.exe")).Path
+}
+if (!$MultiCallExe -and (!$ToolsDir -or !(Test-Path (Join-Path $ToolsDir "extract_4k_shaders.exe")))) {
     throw "Transpiler tools not found in 'tools_bin\'. Ensure you extracted the full release archive."
+}
+$MultiCallSubcommands = @()
+if ($MultiCallExe) {
+    $MultiCallSubcommands = @(& $MultiCallExe --list 2>$null | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 }
 
 # 3. Locate Microsoft dxc.exe (local -> Downloads/Desktop -> PATH -> Windows SDK -> %LOCALAPPDATA%\RDNA3-MLFG\dxc -> auto-download)
@@ -626,13 +637,27 @@ $R2RawDir   = Join-Path $WorkDir "rdna2_raw"
 $R2Dir      = Join-Path $WorkDir "rdna2"
 $R2Int8Dir  = Join-Path $WorkDir "rdna2_int8"
 $R2Int8SDir = Join-Path $WorkDir "rdna2_int8_static"
-foreach ($d in @($All4kDir, $All4kLlDir, $IslandDir, $R2RawDir, $R2Dir, $R2Int8Dir, $R2Int8SDir)) {
+$XmxSpvDir  = Join-Path $WorkDir "intel_xmx_spv"
+foreach ($d in @($All4kDir, $All4kLlDir, $IslandDir, $R2RawDir, $R2Dir, $R2Int8Dir, $R2Int8SDir, $XmxSpvDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
 function Invoke-Checked([string]$Exe, [string[]]$ArgsList) {
     & $Exe @ArgsList
     if ($LASTEXITCODE -ne 0) { throw "Tool failed (exit=$LASTEXITCODE): $Exe" }
+}
+
+function Invoke-SetupTool([string]$ToolName, [string[]]$ArgsList) {
+    if ($MultiCallExe) {
+        Invoke-Checked $MultiCallExe (@($ToolName) + $ArgsList)
+    } else {
+        Invoke-Checked (Join-Path $ToolsDir "$ToolName.exe") $ArgsList
+    }
+}
+
+function Test-SetupToolAvailable([string]$ToolName) {
+    if ($MultiCallExe) { return ($MultiCallSubcommands -contains $ToolName) }
+    return (Test-Path (Join-Path $ToolsDir "$ToolName.exe"))
 }
 
 function Invoke-DxcBatch([array]$Tasks, [int]$MaxJobs) {
@@ -681,7 +706,7 @@ function Invoke-DxcBatch([array]$Tasks, [int]$MaxJobs) {
 
 try {
     Write-Host "[1/4] Extracting mlfi_4k_* shaders & disassembling locally..." -ForegroundColor Cyan
-    Invoke-Checked (Join-Path $ToolsDir "extract_4k_shaders.exe") @($OrigDllAbs, $All4kDir)
+    Invoke-SetupTool "extract_4k_shaders" @($OrigDllAbs, $All4kDir)
 
     $extractedCount = (Get-ChildItem $All4kDir -Filter "mlfi_4k_pass*.dxbc" -ErrorAction SilentlyContinue).Count
     if ($extractedCount -lt 180) {
@@ -707,8 +732,8 @@ try {
     Invoke-DxcBatch $disTasks $Jobs
 
     Write-Host "[2/4] Building local RDNA 3 / 3.5 FP16 island pack (31 passes)..." -ForegroundColor Cyan
-    Invoke-Checked (Join-Path $ToolsDir "transpile_fp8_island.exe") @($All4kLlDir, $IslandDir)
-    Invoke-Checked (Join-Path $ToolsDir "gen_rdna3_fasternet.exe")  @($IslandDir, "1", "4")
+    Invoke-SetupTool "transpile_fp8_island" @($All4kLlDir, $IslandDir)
+    Invoke-SetupTool "gen_rdna3_fasternet"  @($IslandDir, "1", "4")
     $islTasks = foreach ($pn in $islandPasses) {
         [pscustomobject]@{
             Label   = "island pass$pn"
@@ -719,13 +744,13 @@ try {
     Invoke-DxcBatch $islTasks $Jobs
 
     $r3Out = Join-Path $TargetDir "rdna3_island.bin"
-    Invoke-Checked (Join-Path $ToolsDir "pack_island.exe") @($IslandDir, $r3Out)
+    Invoke-SetupTool "pack_island" @($IslandDir, $r3Out)
 
     Write-Host "[3/4] Building local RDNA 2 Pure-SM6.6 shader pack (93 passes)..." -ForegroundColor Cyan
-    Invoke-Checked (Join-Path $ToolsDir "transpile_rdna2_swm.exe")  @($All4kLlDir, $R2RawDir)
-    Invoke-Checked (Join-Path $ToolsDir "patch_rdna2_fast_swm.exe") @($R2RawDir, $R2Dir)
-    Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_conv.exe")       @($R2Dir)
-    Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_fasternet.exe")  @($R2Dir)
+    Invoke-SetupTool "transpile_rdna2_swm"  @($All4kLlDir, $R2RawDir)
+    Invoke-SetupTool "patch_rdna2_fast_swm" @($R2RawDir, $R2Dir)
+    Invoke-SetupTool "gen_rdna2_conv"       @($R2Dir)
+    Invoke-SetupTool "gen_rdna2_fasternet"  @($R2Dir)
     $r2Tasks = foreach ($pn in $wmmaPasses) {
         [pscustomobject]@{
             Label   = "rdna2 pass$pn"
@@ -736,12 +761,12 @@ try {
     Invoke-DxcBatch $r2Tasks $Jobs
 
     $r2Out = Join-Path $TargetDir "rdna2_shaders.bin"
-    Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Dir, $IslandDir, $r2Out)
+    Invoke-SetupTool "pack_rdna2" @($R2Dir, $IslandDir, $r2Out)
 
     Write-Host "[3b/4] Building experimental RDNA 2 INT8 DP4A (lossy) shader pack (47 INT8 + 46 FP16 passes)..." -ForegroundColor Cyan
     Copy-Item (Join-Path $R2Dir "*.dxbc") $R2Int8Dir -Force
-    Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_conv.exe")       @($R2Int8Dir, "--int8")
-    Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_fasternet.exe")  @($R2Int8Dir, "--int8")
+    Invoke-SetupTool "gen_rdna2_conv"       @($R2Int8Dir, "--int8")
+    Invoke-SetupTool "gen_rdna2_fasternet"  @($R2Int8Dir, "--int8")
     $r2Int8Passes = @(
         4,6,12,14,22,24,26,29,32,35,38,41,44,47,50,57,59,61,63,65,67,69,71,73,75,77,79,
         86,88,90,92,94,96,98,100,102,104,106,108,115,117,119,
@@ -758,15 +783,15 @@ try {
     Invoke-DxcBatch $r2Int8Tasks $Jobs
 
     $r2Int8Out = Join-Path $TargetDir "rdna2_int8_shaders.bin"
-    Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Int8Dir, $IslandDir, $r2Int8Out, "--int8")
+    Invoke-SetupTool "pack_rdna2" @($R2Int8Dir, $IslandDir, $r2Int8Out, "--int8")
 
     Write-Host "[3c/4] Building experimental RDNA 2 INT8-STATIC (aggressive PTQ) shader pack..." -ForegroundColor Cyan
     Copy-Item (Join-Path $R2Dir "*.dxbc") $R2Int8SDir -Force
     $R2Int8SOddDir = Join-Path $R2Int8SDir "odd"
     New-Item -ItemType Directory -Path $R2Int8SOddDir -Force | Out-Null
     Copy-Item (Join-Path $IslandDir "mlfi_4k_pass*_fp16.dxbc") $R2Int8SOddDir -Force
-    Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_conv.exe")       @($R2Int8SDir, "--int8-static")
-    Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_fasternet.exe")  @($R2Int8SDir, "--int8-static")
+    Invoke-SetupTool "gen_rdna2_conv"       @($R2Int8SDir, "--int8-static")
+    Invoke-SetupTool "gen_rdna2_fasternet"  @($R2Int8SDir, "--int8-static")
     $r2Int8STasks = @()
     foreach ($pn in $r2Int8Passes) {
         $r2Int8STasks += [pscustomobject]@{
@@ -785,7 +810,14 @@ try {
     Invoke-DxcBatch $r2Int8STasks $Jobs
 
     $r2Int8SOut = Join-Path $TargetDir "rdna2_int8_static_shaders.bin"
-    Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Int8SDir, $R2Int8SOddDir, $r2Int8SOut, "--int8-static")
+    Invoke-SetupTool "pack_rdna2" @($R2Int8SDir, $R2Int8SOddDir, $r2Int8SOut, "--int8-static")
+
+    $xmxOut = Join-Path $TargetDir "intel_xmx_shaders.bin"
+    if ((Test-SetupToolAvailable "gen_intel_xmx") -and (Test-SetupToolAvailable "pack_intel_xmx")) {
+        Write-Host "[3d/4] Building Intel Arc XMX (VK_KHR_cooperative_matrix) SPIR-V shader pack..." -ForegroundColor Cyan
+        Invoke-SetupTool "gen_intel_xmx"  @($XmxSpvDir)
+        Invoke-SetupTool "pack_intel_xmx" @($XmxSpvDir, $xmxOut)
+    }
 
     Write-Host "[4/4] Caching shader packs & FSR 4.0.2 core DLL in $LocalCache (shared across ALL games)..." -ForegroundColor Cyan
     if (!$NoCacheCopy) {
@@ -793,11 +825,13 @@ try {
         $r2Cache      = Join-Path $LocalCache "rdna2_shaders.bin"
         $r2Int8Cache  = Join-Path $LocalCache "rdna2_int8_shaders.bin"
         $r2Int8SCache = Join-Path $LocalCache "rdna2_int8_static_shaders.bin"
+        $xmxCache     = Join-Path $LocalCache "intel_xmx_shaders.bin"
         $coreCache    = Join-Path $LocalCache "fsr402_core.dll"
         if ([IO.Path]::GetFullPath($r3Out) -ne [IO.Path]::GetFullPath($r3Cache))            { Copy-Item $r3Out $r3Cache -Force }
         if ([IO.Path]::GetFullPath($r2Out) -ne [IO.Path]::GetFullPath($r2Cache))            { Copy-Item $r2Out $r2Cache -Force }
         if ([IO.Path]::GetFullPath($r2Int8Out) -ne [IO.Path]::GetFullPath($r2Int8Cache))    { Copy-Item $r2Int8Out $r2Int8Cache -Force }
         if ([IO.Path]::GetFullPath($r2Int8SOut) -ne [IO.Path]::GetFullPath($r2Int8SCache))  { Copy-Item $r2Int8SOut $r2Int8SCache -Force }
+        if ((Test-Path $xmxOut) -and ([IO.Path]::GetFullPath($xmxOut) -ne [IO.Path]::GetFullPath($xmxCache))) { Copy-Item $xmxOut $xmxCache -Force }
         if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache))     { Copy-Item $OrigDllAbs $coreCache -Force }
         Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.7.3" -NoNewline
     }
@@ -806,6 +840,9 @@ try {
     Write-Host "  - $r2Out" -ForegroundColor Green
     Write-Host "  - $r2Int8Out (Experimental Safe Dynamic INT8 DP4A: RDNA2Int8=1)" -ForegroundColor Green
     Write-Host "  - $r2Int8SOut (Experimental Aggressive Static INT8 DP4A: RDNA2Int8=2)" -ForegroundColor Green
+    if (Test-Path $xmxOut) {
+        Write-Host "  - $xmxOut (Intel Arc XMX Hardware Cooperative Matrix SPIR-V pack)" -ForegroundColor Green
+    }
     if (!$NoCacheCopy) {
         Write-Host "  - $(Join-Path $LocalCache 'fsr402_core.dll') (enables FSR 4.0.1/3.1.x & single-DLL games!)" -ForegroundColor Green
     }
