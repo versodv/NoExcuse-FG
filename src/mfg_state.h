@@ -323,12 +323,19 @@ struct EngineState {
     std::unordered_map<void*, std::unique_ptr<ContextPsos>> ctxPsos;
     ContextPsos* activeDispatchCtx = nullptr;
 
+    struct RetiredGpuResource {
+        ID3D12Resource* res = nullptr;
+        uint64_t        retireSeq = 0;
+        uint64_t        retireTick = 0;
+    };
+
     // 6-slot GPU texture ring holding subsequent generated frames in COMMON state (lazily allocated per active mode!):
     //   3x (1 layer):  [0]=t67                      (G0=t33 in outTex)
     //   4x (2 layers): [0]=t50, [1]=t75             (G0=t25 in outTex)
     //   5x (3 layers): [0]=t40, [1]=t60, [2]=t80    (G0=t20 in outTex)
     //   6x (4 layers): [0]=t33, [1]=t50, [2]=t67, [3]=t83 (G0=t17 in outTex)
     ID3D12Resource* extraRing[RING_SLOTS][MAX_EXTRA_FRAMES] = {};
+    std::vector<RetiredGpuResource> extraRetired;
     int             extraLayersAlloc = 0;
     UINT            extraW = 0, extraH = 0;
     DXGI_FORMAT     extraFmt = DXGI_FORMAT_UNKNOWN;
@@ -861,6 +868,10 @@ struct EngineState {
     uint32_t             depthSliceSeq = 0;
     static constexpr int DEPTH_RING_SLOTS = 8;
     ID3D12Resource*      depthRing[DEPTH_RING_SLOTS] = {};
+    std::vector<RetiredGpuResource> depthRetired;
+    uint64_t             depthFrameSeq = 0;
+    std::atomic<HANDLE>  depthPrewarmThread{nullptr};
+    std::atomic<bool>    depthTeardownCancel{false};
     uint64_t             depthSlotFrameId[DEPTH_RING_SLOTS] = {};
     uint64_t             depthSlotPrevFrameId[DEPTH_RING_SLOTS] = {};
     int                  depthSlotPrevIdx[DEPTH_RING_SLOTS] = {-1,-1,-1,-1,-1,-1,-1,-1};

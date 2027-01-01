@@ -8306,6 +8306,127 @@ static int case_noexcuse_qc_reflex_binding_and_override() {
     return allOk ? 0 : 59;
 }
 
+// =========================================================================
+// CASE 60: Issue #26 MSFS 2024 Async 3x + DepthAware/HaloGuard Mid-Flight Resolution Switch
+//          & Second FG Context (Zero SwapChain ResizeBuffers) -> Deferred Release Guard
+// =========================================================================
+static int case_msfs2024_depth_extra_res_switch_deferred_release() {
+    writeIni("[Settings]\nFrameGenMode=3\nAutoVrrCap=2\nDepthAwareMfg=1\nFgGuardMfg=1\nAntiGhostMfg=1\nQueueCut=Auto\n");
+    const uint32_t W1 = 1920, H1 = 1080;
+    const uint32_t W2 = 1280, H2 = 720;
+    const uint32_t W3 = 1600, H3 = 900;
+    GpuEnv env;
+    if (!env.init(W1, H1) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr;
+    IDXGISwapChain4* ffxSC = nullptr;
+    // Match MSFS 2024 fgFlags: ASYNC(0x1) | DEPTH_INVERTED(0x8) | HIGH_RES_MV(0x20) = 0x29
+    if (!setupBasicScAndFg(env, W1, H1, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC, 0x29u)) {
+        return 98;
+    }
+    ffxContext ctx1 = g_fgCtx;
+
+    ID3D12Resource* d1   = env.mkTex(W1, H1, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv1  = env.mkTex(W1, H1, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* hud1 = env.mkTex(W1, H1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* d2   = env.mkTex(W2, H2, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv2  = env.mkTex(W2, H2, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* hud2 = env.mkTex(W2, H2, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* d3   = env.mkTex(W3, H3, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv3  = env.mkTex(W3, H3, DXGI_FORMAT_R16G16_FLOAT);
+
+    bool allPresOk = true;
+    uint64_t fid = 1;
+
+    // Phase 1: Run 18 frames on ctx1 at 1920x1080 with Async=1, HUDLess=1, DepthAware=1, FgGuard=1 (3x)
+    // so depthRing (1920x1080) & extraRing (1920x1080) are actively bound on Direct + Async Compute queues!
+    for (int f = 0; f < 18; ++f, ++fid) {
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = true;
+        cfg.HUDLessColor = mkRes(hud1, W1, H1, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W1, (int)H1};
+        cfg.frameID = fid;
+        g_api.config(&g_fgCtx, &cfg.header);
+        dispatchPrep(env, fid, W1, H1, d1, mv1, W1, H1, f == 0);
+        HRESULT hrP = ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+        if (FAILED(hrP)) { allPresOk = false; break; }
+        Sleep(4);
+    }
+
+    // Phase 2: Without calling SwapChain->ResizeBuffers (exact MSFS 2024 pattern!), create a second FG context
+    // at 1280x720 while ctx1's Direct + Async Compute work is still in-flight, switch to ctx2, and also bounce
+    // render resolution (1280x720 -> 1600x900 -> 1280x720) to verify deferred release + age-out reclamation!
+    ffxContext ctx2 = nullptr;
+    {
+        FfxCreateFG fg2 = {};
+        fg2.header.type = 0x00020001ULL;
+        fg2.flags = 0x29u;
+        fg2.displaySize = {W2, H2};
+        fg2.maxRenderSize = {W2, H2};
+        fg2.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+        struct { ffxCreateContextDescHeader h; ID3D12Device* dev; } bd = {{0x00000002ULL, nullptr}, env.dev};
+        fg2.header.pNext = &bd.h;
+        if (g_api.create(&ctx2, &fg2.header, nullptr) != 0 || !ctx2) {
+            allPresOk = false;
+        }
+    }
+
+    if (ctx2) {
+        g_fgCtx = ctx2;
+        for (int f = 0; f < 28; ++f, ++fid) {
+            // Bounce render resolution at f==6 (1600x900) and f==10 (back to 1280x720), then run >=18 frames
+            // with >=500ms total elapsed time so deferred depthRetired entries cleanly reclaim!
+            const bool useR3 = (f >= 6 && f < 10);
+            const uint32_t rw = useR3 ? W3 : W2;
+            const uint32_t rh = useR3 ? H3 : H2;
+            ID3D12Resource* curD  = useR3 ? d3  : d2;
+            ID3D12Resource* curMv = useR3 ? mv3 : mv2;
+
+            FfxConfigureFG cfg = {};
+            cfg.header.type = 0x00020002ULL;
+            cfg.swapChain = ffxSC;
+            cfg.frameGenerationCallback = (void*)commonFgCb;
+            cfg.frameGenerationEnabled = true;
+            cfg.allowAsyncWorkloads = true;
+            cfg.HUDLessColor = mkRes(hud2, W2, H2, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            cfg.generationRect = {0, 0, (int)W2, (int)H2};
+            cfg.frameID = fid;
+            g_api.config(&g_fgCtx, &cfg.header);
+            dispatchPrep(env, fid, rw, rh, curD, curMv, rw, rh, f == 0);
+            HRESULT hrP = ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+            if (FAILED(hrP)) { allPresOk = false; break; }
+            Sleep(22);
+        }
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    if (ctx1) g_api.destroy(&ctx1, nullptr);
+    if (ctx2) g_api.destroy(&ctx2, nullptr);
+    g_fgCtx = nullptr;
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    d1->Release(); mv1->Release(); hud1->Release();
+    d2->Release(); mv2->Release(); hud2->Release();
+    d3->Release(); mv3->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool sawDepthActive  = (log.find("DEPTH-AWARE: ACTIVE") != std::string::npos);
+    const bool sawDepthBound   = (log.find("DEPTH-AWARE: Bound t8/t9 logZ") != std::string::npos);
+    const bool sawDeferredRes  = (log.find("DEPTH-AWARE: Resolution changed") != std::string::npos);
+    const bool noLazyErr       = (log.find("MFG ERROR: lazy clone") == std::string::npos);
+    const bool noDevRemErr     = (log.find("0x887A0005") == std::string::npos && log.find("0x887A0006") == std::string::npos);
+    const bool ok = allPresOk && SUCCEEDED(devRem) && sawDepthActive && sawDepthBound && sawDeferredRes && noLazyErr && noDevRemErr;
+    printf("[CASE60 msfs2024_depth_extra_res_switch_deferred_release] presOk=%d devRem=0x%08lX depthAct=%d depthBound=%d deferRes=%d noLazyErr=%d noDevRem=%d\n",
+           allPresOk ? 1 : 0, (unsigned long)devRem,
+           sawDepthActive ? 1 : 0, sawDepthBound ? 1 : 0, sawDeferredRes ? 1 : 0,
+           noLazyErr ? 1 : 0, noDevRemErr ? 1 : 0);
+    return ok ? 0 : 60;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 3 && strcmp(argv[1], "--case") == 0) {
@@ -8369,6 +8490,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "noexcuse_qc_idle_privdata_and_al2_timeout") == 0) return case_noexcuse_qc_idle_privdata_and_al2_timeout();
         if (strcmp(c, "luma_dual_swapchain_shared_vtable_and_idle_al2_direct") == 0) return case_luma_dual_swapchain_shared_vtable_and_idle_al2_direct();
         if (strcmp(c, "noexcuse_qc_reflex_binding_and_override") == 0) return case_noexcuse_qc_reflex_binding_and_override();
+        if (strcmp(c, "msfs2024_depth_extra_res_switch_deferred_release") == 0) return case_msfs2024_depth_extra_res_switch_deferred_release();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -8434,9 +8556,10 @@ int main(int argc, char** argv) {
         "fsr31_mfg_fallback_routing_and_4x_adaptive",
         "noexcuse_qc_idle_privdata_and_al2_timeout",
         "luma_dual_swapchain_shared_vtable_and_idle_al2_direct",
-        "noexcuse_qc_reflex_binding_and_override"
+        "noexcuse_qc_reflex_binding_and_override",
+        "msfs2024_depth_extra_res_switch_deferred_release"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (59 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (60 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

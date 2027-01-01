@@ -761,15 +761,55 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
     }
 }
 
-static void releaseExtraTextures() {
+static void drainRetiredExtraTexturesLocked(bool releaseAll) {
+    if (g_mfg.extraRetired.empty()) return;
+    if (releaseAll) {
+        for (auto& r : g_mfg.extraRetired) {
+            if (r.res) r.res->Release();
+        }
+        g_mfg.extraRetired.clear();
+        return;
+    }
+    const uint64_t curSeq = g_mfg.writeSlotSeq.load(std::memory_order_acquire);
+    const uint64_t nowTick = GetTickCount64();
+    const bool overCap = (g_mfg.extraRetired.size() > 64u);
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < g_mfg.extraRetired.size(); ++i) {
+        auto& r = g_mfg.extraRetired[i];
+        const bool agedOut = (curSeq >= r.retireSeq + 16ULL) && (nowTick >= r.retireTick + 500ULL);
+        const bool capDrop = overCap && (i < g_mfg.extraRetired.size() / 2u) && (curSeq >= r.retireSeq + 8ULL);
+        if (agedOut || capDrop) {
+            if (r.res) r.res->Release();
+        } else {
+            g_mfg.extraRetired[writeIdx++] = r;
+        }
+    }
+    g_mfg.extraRetired.resize(writeIdx);
+}
+
+static void releaseExtraTextures(bool deferRelease = false) {
+    const uint64_t retireSeq = g_mfg.writeSlotSeq.load(std::memory_order_acquire);
+    const uint64_t retireTick = GetTickCount64();
+    auto disposeRes = [&](ID3D12Resource*& res) {
+        if (!res) return;
+        if (deferRelease) {
+            g_mfg.extraRetired.push_back({ res, retireSeq, retireTick });
+        } else {
+            res->Release();
+        }
+        res = nullptr;
+    };
     for (int s = 0; s < RING_SLOTS; s++) {
         for (int i = 0; i < MAX_EXTRA_FRAMES; i++) {
-            if (g_mfg.extraRing[s][i]) { g_mfg.extraRing[s][i]->Release(); g_mfg.extraRing[s][i] = nullptr; }
+            disposeRes(g_mfg.extraRing[s][i]);
         }
-        if (g_mfg.g0RawRing[s]) { g_mfg.g0RawRing[s]->Release(); g_mfg.g0RawRing[s] = nullptr; }
+        disposeRes(g_mfg.g0RawRing[s]);
         g_mfg.g0RawFilled[s].store(false, std::memory_order_release);
     }
-    if (g_mfg.hudTex) { g_mfg.hudTex->Release(); g_mfg.hudTex = nullptr; }
+    disposeRes(g_mfg.hudTex);
+    if (!deferRelease) {
+        drainRetiredExtraTexturesLocked(true);
+    }
     g_mfg.hudDescLayers = 0;
     g_mfg.extraUavCapable = false;
     g_mfg.hudRawUavCapable = false;
@@ -1010,9 +1050,42 @@ static void clearDepthRingMetaLocked() {
     }
 }
 
+static void drainRetiredDepthTexturesLocked(bool releaseAll) {
+    if (g_mfg.depthRetired.empty()) return;
+    if (releaseAll) {
+        for (auto& r : g_mfg.depthRetired) {
+            if (r.res) r.res->Release();
+        }
+        g_mfg.depthRetired.clear();
+        return;
+    }
+    const uint64_t curSeq = g_mfg.depthFrameSeq;
+    const uint64_t nowTick = GetTickCount64();
+    const bool overCap = (g_mfg.depthRetired.size() > 32u);
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < g_mfg.depthRetired.size(); ++i) {
+        auto& r = g_mfg.depthRetired[i];
+        const bool agedOut = (curSeq >= r.retireSeq + 16ULL) && (nowTick >= r.retireTick + 500ULL);
+        const bool capDrop = overCap && (i < g_mfg.depthRetired.size() / 2u) && (curSeq >= r.retireSeq + 8ULL);
+        if (agedOut || capDrop) {
+            if (r.res) r.res->Release();
+        } else {
+            g_mfg.depthRetired[writeIdx++] = r;
+        }
+    }
+    g_mfg.depthRetired.resize(writeIdx);
+}
+
 static void releaseDepthCaptureResources() {
+    g_mfg.depthTeardownCancel.store(true, std::memory_order_release);
+    HANDLE prewarmH = g_mfg.depthPrewarmThread.exchange(nullptr, std::memory_order_acq_rel);
+    if (prewarmH) {
+        WaitForSingleObject(prewarmH, 2000);
+        CloseHandle(prewarmH);
+    }
     std::lock_guard<std::mutex> lk(g_mfg.depthMtx);
     clearDepthRingMetaLocked();
+    drainRetiredDepthTexturesLocked(true);
     for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
         if (g_mfg.depthRing[i]) { g_mfg.depthRing[i]->Release(); g_mfg.depthRing[i] = nullptr; }
     }
@@ -1025,7 +1098,9 @@ static void releaseDepthCaptureResources() {
     g_mfg.depthH = 0;
     g_mfg.depthSliceSeq = 0;
     g_mfg.depthWriteSeq = 0;
+    g_mfg.depthFrameSeq = 0;
     g_mfg.depthCaptureFailed.store(false, std::memory_order_release);
+    g_mfg.depthTeardownCancel.store(false, std::memory_order_release);
     g_mfg.depthCaptureLogged = false;
     g_mfg.depthMultiLogged = false;
 }
@@ -1113,6 +1188,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
 static bool ensureDepthCapturePipelineLocked(ID3D12Device* dev, uint32_t w, uint32_t h) {
     if (!dev || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return false;
     if (g_mfg.depthDev != dev) {
+        drainRetiredDepthTexturesLocked(true);
         for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
             if (g_mfg.depthRing[i]) { g_mfg.depthRing[i]->Release(); g_mfg.depthRing[i] = nullptr; }
         }
@@ -1183,10 +1259,25 @@ static bool ensureDepthCapturePipelineLocked(ID3D12Device* dev, uint32_t w, uint
         g_mfg.depthDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
     if (w == 0u || h == 0u) return true;
+    drainRetiredDepthTexturesLocked(false);
     if (g_mfg.depthW != w || g_mfg.depthH != h || !g_mfg.depthRing[0]) {
+        const uint32_t prevW = g_mfg.depthW;
+        const uint32_t prevH = g_mfg.depthH;
         clearDepthRingMetaLocked();
+        // Defer Release() of previous depthRing textures so in-flight Direct (kDepthLinHlsl)
+        // and Async Compute (pass190_multi t8/t9) command lists NEVER hit an unmapped GPU VA / TDR!
+        const uint64_t retireTick = GetTickCount64();
+        uint32_t retiredCnt = 0;
         for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
-            if (g_mfg.depthRing[i]) { g_mfg.depthRing[i]->Release(); g_mfg.depthRing[i] = nullptr; }
+            if (g_mfg.depthRing[i]) {
+                g_mfg.depthRetired.push_back({ g_mfg.depthRing[i], g_mfg.depthFrameSeq, retireTick });
+                g_mfg.depthRing[i] = nullptr;
+                retiredCnt++;
+            }
+        }
+        if (retiredCnt > 0 && prevW > 0 && prevH > 0 && g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] DEPTH-AWARE: Resolution changed %ux%u -> %ux%u (deferred release %u buffers)\n",
+                prevW, prevH, w, h, retiredCnt);
         }
         D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
         D3D12_RESOURCE_DESC td = {};
@@ -1202,6 +1293,8 @@ static bool ensureDepthCapturePipelineLocked(ID3D12Device* dev, uint32_t w, uint
             if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
                     D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.depthRing[i])))) {
                 for (int j = 0; j < i; ++j) { g_mfg.depthRing[j]->Release(); g_mfg.depthRing[j] = nullptr; }
+                g_mfg.depthW = 0;
+                g_mfg.depthH = 0;
                 g_mfg.depthCaptureFailed.store(true, std::memory_order_release);
                 return false;
             }
@@ -1217,9 +1310,11 @@ static std::atomic<bool> g_depthPrewarmInFlight{false};
 static DWORD WINAPI depthPrewarmThreadProc(LPVOID param) {
     auto* dev = reinterpret_cast<ID3D12Device*>(param);
     if (dev) {
-        {
+        if (!g_mfg.depthTeardownCancel.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(g_mfg.depthMtx);
-            ensureDepthCapturePipelineLocked(dev, 0u, 0u);
+            if (!g_mfg.depthTeardownCancel.load(std::memory_order_acquire)) {
+                ensureDepthCapturePipelineLocked(dev, 0u, 0u);
+            }
         }
         dev->Release();
     }
@@ -1228,12 +1323,14 @@ static DWORD WINAPI depthPrewarmThreadProc(LPVOID param) {
 }
 
 static void launchDepthPrewarmAsync(ID3D12Device* dev) {
-    if (!dev || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return;
+    if (!dev || g_mfg.depthCaptureFailed.load(std::memory_order_acquire) ||
+        g_mfg.depthTeardownCancel.load(std::memory_order_acquire)) return;
     if (g_depthPrewarmInFlight.exchange(true, std::memory_order_acq_rel)) return;
     dev->AddRef();
     HANDLE h = CreateThread(nullptr, 0, depthPrewarmThreadProc, dev, 0, nullptr);
     if (h) {
-        CloseHandle(h);
+        HANDLE prev = g_mfg.depthPrewarmThread.exchange(h, std::memory_order_acq_rel);
+        if (prev) CloseHandle(prev);
     } else {
         dev->Release();
         g_depthPrewarmInFlight.store(false, std::memory_order_release);
@@ -1289,6 +1386,7 @@ static void onPrepareDispatchDepth(const void* prepDesc) {
     }
 
     std::lock_guard<std::mutex> lk(g_mfg.depthMtx);
+    g_mfg.depthFrameSeq++;
     if (!ensureDepthCapturePipelineLocked(dev, capW, capH)) {
         dev->Release();
         return;
@@ -1967,8 +2065,16 @@ static void finishDestroyContext(void* ctx) {
         waitForActiveDispatchesZero(500);
         if (toRelease) releaseContextPsos(*toRelease);
         // Safe to release device-level resources now: AMD's origDestroyContext() has already
-        // finished draining both Direct and Async Compute queues before finishDestroyContext() runs!
+        // finished draining both Direct and Async Compute queues, and drainPresentQueueGpu()
+        // drains any in-flight Direct/Present command lists before releasing depth/extra/ts objects.
         if (allContextsGone) {
+            if (!g_mfg.scShuttingDown.load(std::memory_order_acquire)) {
+                drainPresentQueueGpu();
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_mfg.mtx);
+                drainRetiredExtraTexturesLocked(true);
+            }
             releaseDiagInspectorLocked();
             releaseDepthCaptureResources();
             g_mfg.tele.gpuTs.release();
@@ -2213,7 +2319,15 @@ static ID3D12PipelineState* getOrCreatePso(
     HRESULT hr = cp->origCreateComputePSO(cp->fgDevice, &d, IID_PPV_ARGS(&p));
     if (FAILED(hr) || !p) {
         ps->failedMask.fetch_or(bit, std::memory_order_release);
-        if (g_mfg.log) {
+        const bool isDevRemoved = (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DEVICE_RESET);
+        if (isDevRemoved) {
+            InterlockedExchange(&cp->prewarmCancel, 1);
+            if (g_mfg.log) {
+                const HRESULT reason = cp->fgDevice ? cp->fgDevice->GetDeviceRemovedReason() : S_OK;
+                g_mfg.log("[RDNA-MLFG] MFG ERROR: lazy clone %s pass190_%s failed hr=0x%08lX (deviceRemovedReason=0x%08lX; cancelling prewarm)\n",
+                    ps->is8k ? "8K" : "4K", spec.tag, hr, reason);
+            }
+        } else if (g_mfg.log) {
             g_mfg.log("[RDNA-MLFG] MFG ERROR: lazy clone %s pass190_%s failed hr=0x%08lX\n",
                 ps->is8k ? "8K" : "4K", spec.tag, hr);
         }
@@ -2303,6 +2417,7 @@ static bool hudFixFormatOk(DXGI_FORMAT f) {
 
 static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int neededLayers) {
     if (!dev || !refOut) return false;
+    drainRetiredExtraTexturesLocked(false);
     neededLayers = std::clamp(neededLayers, 1, MAX_EXTRA_FRAMES);
     D3D12_RESOURCE_DESC rd = refOut->GetDesc();
     // Enable UAV on ALL games whose output format supports UAV -> powers fused 1-dispatch pass190_multi (zero CopyResource!)
@@ -2311,11 +2426,20 @@ static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int n
     if (g_mfg.extraW != (UINT)rd.Width || g_mfg.extraH != rd.Height ||
         (g_mfg.extraFmt != wantFmt && g_mfg.extraFmt != rd.Format) ||
         (needUav && g_mfg.extraLayersAlloc > 0 && !g_mfg.extraUavCapable)) {
+        const bool hadAlloc = (g_mfg.extraLayersAlloc > 0 || g_mfg.extraW > 0);
+        const UINT prevW = g_mfg.extraW;
+        const UINT prevH = g_mfg.extraH;
         const bool wasResizing = g_mfg.scResizing.exchange(true, std::memory_order_seq_cst);
         waitForActiveRealPresentsZero(500);
         drainPresentQueueGpu();
-        releaseExtraTextures();
+        // Defer Release() of previous extraRing/g0RawRing/hudTex so in-flight AMD Async Compute
+        // pass190_multi dispatches NEVER fault on an unmapped VRAM page during resolution switches!
+        releaseExtraTextures(/*deferRelease=*/hadAlloc);
         if (!wasResizing) g_mfg.scResizing.store(false, std::memory_order_seq_cst);
+        if (hadAlloc && prevW > 0 && prevH > 0 && g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] MFG: Extra ring resized %ux%u -> %ux%u (deferred release active)\n",
+                prevW, prevH, (UINT)rd.Width, rd.Height);
+        }
     }
     if (g_mfg.extraLayersAlloc >= neededLayers && g_mfg.extraRing[0][neededLayers - 1]) {
         return true;

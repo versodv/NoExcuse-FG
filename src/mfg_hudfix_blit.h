@@ -563,6 +563,7 @@ static bool ensureDeferredRealSaveTex(ID3D12Resource* bb) {
         return true;
     }
     if (g_mfg.deferredRealSaveTex) {
+        drainPresentQueueGpu();
         g_mfg.deferredRealSaveTex->Release();
         g_mfg.deferredRealSaveTex = nullptr;
     }
