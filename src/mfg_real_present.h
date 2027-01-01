@@ -13,14 +13,20 @@ static HRESULT handleRealPresent(
     const DXGI_PRESENT_PARAMETERS* present1Params)
 {
     static thread_local bool tls_inRealPresent = false;
+    auto callOrigRaw = [&](UINT si, UINT fl) -> HRESULT {
+        if (present1Params && g_mfg.origPresent1) {
+            return g_mfg.origPresent1((IDXGISwapChain1*)sc, si, fl, present1Params);
+        }
+        return g_mfg.origPresent(sc, si, fl);
+    };
+    // Shared DXGI SwapChain vtable guard (e.g. Luma DX11-DX12 Interop hidden DX11 SwapChain):
+    // pass non-realSC SwapChains straight through without mutating realSC telemetry or pacing state.
+    if (sc != (IDXGISwapChain*)g_mfg.realSC) {
+        return callOrigRaw(syncInterval, flags);
+    }
     auto callOrig = [&](UINT si, UINT fl) -> HRESULT {
         g_mfg.totalRealPresents.fetch_add(1, std::memory_order_relaxed);
-        HRESULT hrP;
-        if (present1Params && g_mfg.origPresent1) {
-            hrP = g_mfg.origPresent1((IDXGISwapChain1*)sc, si, fl, present1Params);
-        } else {
-            hrP = g_mfg.origPresent(sc, si, fl);
-        }
+        HRESULT hrP = callOrigRaw(si, fl);
         // Record true PresentMon-grade present-to-present output frametime across ALL presents (FG=OFF & FG=ON!)
         if (SUCCEEDED(hrP) && !(fl & DXGI_PRESENT_TEST) && g_mfg.qpcFreq.QuadPart > 0) {
             LARGE_INTEGER pq{};
@@ -46,7 +52,7 @@ static HRESULT handleRealPresent(
         return hrP;
     };
 
-    if (sc != (IDXGISwapChain*)g_mfg.realSC || tls_inRealPresent || (flags & DXGI_PRESENT_TEST) ||
+    if (tls_inRealPresent || (flags & DXGI_PRESENT_TEST) ||
         g_mfg.scShuttingDown.load(std::memory_order_seq_cst) ||
         g_mfg.scResizing.load(std::memory_order_seq_cst)) {
         return callOrig(syncInterval, flags);
@@ -58,6 +64,11 @@ static HRESULT handleRealPresent(
         return callOrig(syncInterval, flags);
     }
     ScopedBoolGuard realReentryGuard(tls_inRealPresent);
+    if (g_mfg.requestDeferredBurstReset.exchange(false, std::memory_order_acq_rel)) {
+        g_mfg.deferredBurst.active = false;
+        g_mfg.deferredBurst.al2Ext = nullptr;
+        g_mfg.deferredBurst.al2IsNonNative = false;
+    }
 
     const uint64_t nowTick = GetTickCount64();
     const bool fgActive = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire) &&
@@ -249,7 +260,7 @@ static HRESULT handleRealPresent(
         Al2Source al2Src = Al2Source::None;
         bool al2Native = false;
         void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true, &al2Native);
-        if (al2Ext && shouldMarkAl2Keepalive(al2Native) && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
+        if (al2Ext && shouldMarkAl2Keepalive(al2Native, al2Src) && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
             markAmdAntiLag2InterpolatedG0(al2Ext, al2Src);
         }
         maybeAllowTearingRetry(true);
@@ -452,7 +463,7 @@ static HRESULT handleRealPresent(
             Al2Source al2Src = Al2Source::None;
             bool al2Native = false;
             void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true, &al2Native);
-            if (al2Ext && shouldMarkAl2Keepalive(al2Native) && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
+            if (al2Ext && shouldMarkAl2Keepalive(al2Native, al2Src) && (al2Src == Al2Source::ProxyScPrivData || al2Src == Al2Source::DirectFallback)) {
                 markAmdAntiLag2InterpolatedG0(al2Ext, al2Src);
             }
             LARGE_INTEGER c0{}, c1{};
@@ -1279,7 +1290,7 @@ static HRESULT handleRealPresent(
             Al2Source al2Src = Al2Source::None;
             bool al2Native = false;
             void* al2Ext = resolveAmdAntiLag2Ext(sc, &al2Src, true, &al2Native);
-            if (al2Ext && shouldMarkAl2Keepalive(al2Native) && al2Src != Al2Source::RealScPrivData) {
+            if (al2Ext && shouldMarkAl2Keepalive(al2Native, al2Src) && al2Src != Al2Source::RealScPrivData) {
                 markAmdAntiLag2InterpolatedG0(al2Ext, al2Src);
             }
         } else if (sc != g_mfg.al2NegCachedSc || !g_mfg.qc.hookInstalled.load(std::memory_order_relaxed)) {

@@ -7904,6 +7904,105 @@ static int case_noexcuse_qc_idle_privdata_and_al2_timeout() {
             unlockedAfterTimeout && relockedOnResume && vtRestored) ? 0 : 57;
 }
 
+// =========================================================================
+// CASE 58: Issue #24 Luma DX11-DX12 Interop Dual-SwapChain Shared Vtable + Idle AL2 DirectFallback Guard
+//   - Creates a second DXGI SwapChain (auxSC) sharing dxgi.dll's CDXGISwapChain vtable alongside
+//     ffxSC (realSC) in 3x MFG, mimicking Luma's hidden DX11 SwapChain + visible DX12 SwapChain.
+//   - Calls auxSC->Present() 4x per frame (~240 extra presents) and toggles FG OFF/ON mid-run
+//     (exercising deferredBurst reset on onConfigureFg transitions).
+//   - Verifies:
+//       1) auxSC->Present() does NOT pollute realSC totalRealPresents / telemetry counts.
+//       2) With Anti-Lag 2 idle (al2=0), DirectFallback 0x0C/0x04 keepalive is NOT fired.
+//       3) Zero MFG-STALL, zero device removal, and MFG LIVE 3x runs cleanly.
+// =========================================================================
+static int case_luma_dual_swapchain_shared_vtable_and_idle_al2_direct() {
+    writeIni("[Settings]\nFrameGenMode=3\nAutoVrrCap=2\nEnableOverlay=0\nQueueCut=0\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) {
+        env.cleanup();
+        return 98;
+    }
+
+    // Create a second SwapChain on a hidden auxiliary HWND that shares dxgi.dll's SwapChain vtable
+    HWND auxHwnd = CreateWindowExA(0, "STATIC", "LumaAuxSc", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
+    IDXGISwapChain1* auxSc1 = nullptr;
+    IDXGISwapChain4* auxSC  = nullptr;
+    if (auxHwnd) {
+        DXGI_SWAP_CHAIN_DESC1 asd = {};
+        asd.Width = 64; asd.Height = 64; asd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        asd.SampleDesc.Count = 1; asd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        asd.BufferCount = 2; asd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        asd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        if (SUCCEEDED(env.fac->CreateSwapChainForHwnd(env.cq, auxHwnd, &asd, nullptr, nullptr, &auxSc1)) && auxSc1) {
+            auxSc1->QueryInterface(IID_PPV_ARGS(&auxSC));
+            auxSc1->Release();
+        }
+    }
+    if (!auxSC) {
+        if (auxHwnd) DestroyWindow(auxHwnd);
+        g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+        env.cleanup();
+        return 97;
+    }
+
+    ID3D12Resource* hudless = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource* d       = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv      = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    std::vector<uint8_t> nonBlack(W * H * 4, 140);
+    env.uploadRgba8(hudless, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nonBlack);
+
+    bool presentFailed = false;
+    int auxPresentsDone = 0;
+    auto runFrame = [&](int f, bool fgOn, bool reset) {
+        for (int k = 0; k < 4; ++k) {
+            if (SUCCEEDED(auxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) auxPresentsDone++;
+        }
+        FfxConfigureFG cfg = {}; cfg.header.type = 0x00020002ULL; cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = fgOn;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = mkRes(hudless, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W, (int)H}; cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+        if (fgOn) dispatchPrep(env, (uint64_t)f, W, H, d, mv, W, H, reset);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) presentFailed = true;
+        Sleep(10);
+    };
+
+    for (int f = 1; f <= 25 && !presentFailed; ++f) runFrame(f, true, f == 1);
+    for (int f = 26; f <= 30 && !presentFailed; ++f) runFrame(f, false, false);
+    for (int f = 31; f <= 65 && !presentFailed; ++f) runFrame(f, true, f == 31);
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    auxSC->Release();
+    if (auxHwnd) DestroyWindow(auxHwnd);
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    hudless->Release(); d->Release(); mv->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasLive3x       = (log.find("MFG LIVE 3x") != std::string::npos);
+    const bool hasDirectAl2Act = (log.find("Direct IAmdExtAntiLagApi fallback keepalive ACTIVE") != std::string::npos);
+    const size_t stallCnt      = countSubstr(log, "MFG-STALL");
+
+    // Parse the last realPresents=<N> from MFG LIVE lines; with 65 frames (~60 FG bursts at 3x),
+    // realPresents must stay well below (65*3 + 30 = 225) and MUST NOT include auxPresentsDone (~260)!
+    int lastRealPresents = -1;
+    size_t pos = 0;
+    while ((pos = log.find("realPresents=", pos)) != std::string::npos) {
+        lastRealPresents = atoi(log.c_str() + pos + 13);
+        pos += 13;
+    }
+    const bool realPresClean = (lastRealPresents > 0 && lastRealPresents < 240);
+
+    printf("[CASE58 luma_dual_swapchain_shared_vtable_and_idle_al2_direct] fgCb=%d auxPres=%d lastRealPres=%d live3x=%d directAl2=%d stalls=%zu devRem=0x%08lX\n",
+           g_fgCbCount.load(), auxPresentsDone, lastRealPresents, hasLive3x ? 1 : 0,
+           hasDirectAl2Act ? 1 : 0, stallCnt, (unsigned long)devRem);
+    return (!presentFailed && SUCCEEDED(devRem) && g_fgCbCount.load() > 0 &&
+            auxPresentsDone >= 200 && hasLive3x && realPresClean && !hasDirectAl2Act && stallCnt == 0) ? 0 : 58;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 3 && strcmp(argv[1], "--case") == 0) {
@@ -7965,6 +8064,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "issue20_3x4x_silhouette_and_haloguard_depth") == 0) return case_issue20_3x4x_silhouette_and_haloguard_depth();
         if (strcmp(c, "fsr31_mfg_fallback_routing_and_4x_adaptive") == 0) return case_fsr31_mfg_fallback_routing_and_4x_adaptive();
         if (strcmp(c, "noexcuse_qc_idle_privdata_and_al2_timeout") == 0) return case_noexcuse_qc_idle_privdata_and_al2_timeout();
+        if (strcmp(c, "luma_dual_swapchain_shared_vtable_and_idle_al2_direct") == 0) return case_luma_dual_swapchain_shared_vtable_and_idle_al2_direct();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -8028,9 +8128,10 @@ int main(int argc, char** argv) {
         "optiscaler_al2_uaf_and_savesettings_spam",
         "issue20_3x4x_silhouette_and_haloguard_depth",
         "fsr31_mfg_fallback_routing_and_4x_adaptive",
-        "noexcuse_qc_idle_privdata_and_al2_timeout"
+        "noexcuse_qc_idle_privdata_and_al2_timeout",
+        "luma_dual_swapchain_shared_vtable_and_idle_al2_direct"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (57 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (58 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

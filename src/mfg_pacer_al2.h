@@ -1041,7 +1041,14 @@ static bool isUsableAmdAntiLag2Ext(void* pExt, bool* outIsNative = nullptr, char
            ((*(void***)pExt)[3] != nullptr);
 }
 
-static inline bool shouldMarkAl2Keepalive(bool isNative) {
+static inline bool shouldMarkAl2Keepalive(bool isNative, Al2Source src = Al2Source::RealScPrivData) {
+    // When our native amdxc64.dll passive observer is installed and confirms Anti-Lag 2 is
+    // idle/off (no live game AL2 ticks), do not send unsolicited DirectFallback 0x0C/0x04 pokes.
+    if (src == Al2Source::DirectFallback &&
+        g_mfg.qc.hookInstalled.load(std::memory_order_acquire) &&
+        !g_mfg.qc.gameAl2Enabled.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (isNative) return true;
     // Never poke a non-native OptiScaler/fakenvapi proxy vtable when our native amdxc64.dll
     // passive observer confirms Anti-Lag 2 is idle/off (zero UAF or state-feedback risk).
@@ -1186,6 +1193,9 @@ static void markAmdAntiLag2InterpolatedG0(void* pExt, Al2Source src) {
     if (!pExt) return;
     if (g_mfg.qc.amdDelagBypassed.load(std::memory_order_acquire)) return;
     if (src == Al2Source::DirectFallback && g_mfg.al2DirectMarkFailed) return;
+    if (src == Al2Source::DirectFallback &&
+        g_mfg.qc.hookInstalled.load(std::memory_order_acquire) &&
+        !g_mfg.qc.gameAl2Enabled.load(std::memory_order_acquire)) return;
     alignas(16) uint8_t pkt[0xB0] = {};
     *(uint32_t*)(pkt + 0x00) = 0xB0u;
     *(uint32_t*)(pkt + 0x04) = 2u;
@@ -1214,6 +1224,9 @@ static void markAmdAntiLag2ExtraSubFrame(void* pExt, Al2Source src = Al2Source::
     if (!pExt) return;
     if (g_mfg.qc.amdDelagBypassed.load(std::memory_order_acquire)) return;
     if (src == Al2Source::DirectFallback && g_mfg.al2DirectMarkFailed) return;
+    if (src == Al2Source::DirectFallback &&
+        g_mfg.qc.hookInstalled.load(std::memory_order_acquire) &&
+        !g_mfg.qc.gameAl2Enabled.load(std::memory_order_acquire)) return;
     alignas(16) uint8_t pkt[0xB0] = {};
     *(uint32_t*)(pkt + 0x00) = 0xB0u;
     *(uint32_t*)(pkt + 0x04) = 2u;

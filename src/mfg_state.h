@@ -562,6 +562,7 @@ struct EngineState {
         float     ratioAtDisp = 0.0f;
         int64_t   adaptTargetStepT = 0;
     } deferredBurst;
+    std::atomic<bool> requestDeferredBurstReset{false};
 
     // Live telemetry & diagnostics
     std::atomic<float> liveBaseFps{0.0f};

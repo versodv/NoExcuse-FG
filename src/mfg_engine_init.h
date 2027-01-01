@@ -448,6 +448,7 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.haveRealTarget = false;
         g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
         g_mfg.requestPacerReset.store(2, std::memory_order_release);
+        g_mfg.requestDeferredBurstReset.store(true, std::memory_order_release);
         g_mfg.vrrNextProxyQpc = 0;
         g_mfg.lastGamePresentQpc = 0;
         g_mfg.dfgUpSinceTick = 0;
